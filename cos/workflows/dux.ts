@@ -457,7 +457,7 @@ When finished, call t3_submit_output with JSON matching this shape:
 export default workflow(
   "dux",
   {
-    version: 13,
+    version: 14,
     payload: DuxPayload,
     returns: DuxResult,
     concurrency: 4,

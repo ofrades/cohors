@@ -63,6 +63,12 @@ request (chat or the board's Settings page), globally or per role.
 
 ## Starting workflow runs
 
+**Loading workflow edits.** The server caches workflows at startup. After
+editing one, arm `cos/bin/t3-restart-when-idle <this-thread-id> "<reason>"`
+detached (`setsid nohup … &`). It waits until no run is active, restarts T3
+Code and messages this thread; then confirm the version with
+`t3 workflow show <run> --json`. Do not ask the rex to restart.
+
 When starting a dux workflow run (`t3 workflow start dux --key <task>-r<n> --input '...'`):
 
 1. Build the payload with these fields: `taskKey`, `project` (short name),

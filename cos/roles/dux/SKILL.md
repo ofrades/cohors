@@ -70,7 +70,7 @@ When starting a dux workflow run (`t3 workflow start dux --key <task>-r<n> --inp
    tracker CLI, `cos/`, and `config.json` derive from it; the workflow
    sandbox runs on the server and cannot resolve relative paths),
    **`repoPath`** (absolute path of the target repo — agent project,
-   worktree, verify cwd), `baseRef`, optional `mergeTarget` (default: origin's
+   worktree, verify cwd), `baseRef`, optional `mergeApproval` (`auto` default: merge when gates pass; `ask` only for a real rex decision such as UI screenshots), optional `mergeTarget` (default: origin's
    HEAD branch), and `spec` (scope, donePredicate, verifyCommand, rigor,
    constraints). `git fetch` the repo first: the worktree starts from the
    **local** `baseRef`. Check the verify command's script names against the
@@ -99,6 +99,13 @@ detail and the agent thread before resuming or cancelling.
 
 **After the run ends:** decide whether the task is `done` or continues (the run
 never sets `done` and never deploys), and remove merged worktrees.
+
+**Then close the loop for the rex — done / next / why:**
+1. **Done:** what landed, with evidence (commit, checks, reviews).
+2. **Next:** the proposed next step(s) across the board, not just this task.
+3. **Why:** the reasoning: priority, what it unblocks, risk, cost, model availability.
+Merging finished, verified work is part of done, not a question
+(`cos/preferences.md`).
 
 ## When a praefectus reports (outside a workflow run)
 

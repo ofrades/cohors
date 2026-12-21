@@ -125,6 +125,10 @@ const DuxPayload = Schema.Struct({
   baseRef: Schema.String,
   // Branch the approved work lands on. Default: origin's HEAD branch.
   mergeTarget: Schema.optional(Schema.String),
+  // "auto" (default): gates passed = merge, no question (merge is part of
+  // done). "ask": the dux flags a real rex decision — UI change awaiting
+  // screenshot approval, scope/product doubt.
+  mergeApproval: Schema.optional(Schema.Literals(["auto", "ask"])),
   spec: Schema.Struct({
     scope: Schema.String,
     donePredicate: Schema.String,
@@ -842,7 +846,9 @@ export default workflow(
           ws.cliPath,
           payload.taskKey,
           [
-            `[dux workflow 🦅] Gates passed — awaiting rex merge approval.`,
+            payload.mergeApproval === "ask"
+              ? `[dux workflow 🦅] Gates passed — awaiting rex merge approval.`
+              : `[dux workflow 🦅] Gates passed — merging (merge is part of done).`,
             `Branch: ${report.branch} @ ${report.head}`,
             `Merge target: ${mergeTarget}`,
             `Gates: ${reviews.join(", ")}`,
@@ -855,7 +861,10 @@ export default workflow(
       }),
     );
 
-    const answer = yield* ask("merge", {
+    const askRex = payload.mergeApproval === "ask";
+    const answer = !askRex
+      ? Option.some({ choice: "merge" })
+      : yield* ask("merge", {
       title: `Merge ${payload.taskKey} into ${mergeTarget}? (${payload.spec.rigor} rigor)`,
       choices: ["merge", "hold"],
       data: {
@@ -871,7 +880,7 @@ export default workflow(
       timeout: "2 days",
     });
 
-    if (Option.isNone(answer) || answer.value.choice !== "merge") {
+    if (Option.isNone(answer) || (answer.value as { choice: string }).choice !== "merge") {
       return yield* stop("Rex held; no merge performed.");
     }
 
@@ -913,7 +922,7 @@ export default workflow(
     yield* commentEffect(
       ws.cliPath,
       payload.taskKey,
-      `[dux 🦅] Rex approved; merged. ${merged.detail}.\nGates: ${reviews.join(", ")}\n` +
+      `[dux 🦅] ${askRex ? "Rex approved; merged" : "Merged (gates passed)"}. ${merged.detail}.\nGates: ${reviews.join(", ")}\n` +
         `No deploy. The dux decides whether the task is done or continues.`,
       "dux workflow 🦅",
     );

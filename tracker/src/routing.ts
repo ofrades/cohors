@@ -52,6 +52,7 @@ export interface WorkflowModel {
 export interface WorkflowModelsResult {
   models: {
     praefectus?: WorkflowModel;
+    praefectusFallback?: WorkflowModel;
     quaesitor?: WorkflowModel;
     provocator?: WorkflowModel;
   };
@@ -95,6 +96,8 @@ export function buildWorkflowModels(config: CohorsConfig): WorkflowModelsResult 
 
   const author = config.routing.praefectus;
   if (author) models.praefectus = toWorkflowModel(author);
+  const fallback = config.routing.praefectusFallback;
+  if (fallback) models.praefectusFallback = toWorkflowModel(fallback);
 
   for (const role of ["quaesitor", "provocator"] as const) {
     const selection = config.routing[role];

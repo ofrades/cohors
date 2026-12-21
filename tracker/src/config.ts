@@ -28,6 +28,7 @@ export interface RoleModelSelection {
 export const MODEL_ROLES = [
   "dux",
   "praefectus",
+  "praefectusFallback",
   "miles",
   "explorator",
   "quaesitor",

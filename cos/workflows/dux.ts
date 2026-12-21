@@ -140,6 +140,8 @@ const DuxPayload = Schema.Struct({
   models: Schema.optional(
     Schema.Struct({
       praefectus: Schema.optional(ModelSelection),
+      // Used once when the praefectus provider hits a quota or rate limit.
+      praefectusFallback: Schema.optional(ModelSelection),
       quaesitor: Schema.optional(ModelSelection),
       provocator: Schema.optional(ModelSelection),
     }),
@@ -464,7 +466,7 @@ When finished, call t3_submit_output with JSON matching this shape:
 export default workflow(
   "dux",
   {
-    version: 15,
+    version: 16,
     payload: DuxPayload,
     returns: DuxResult,
     concurrency: 4,
@@ -646,34 +648,80 @@ export default workflow(
     const praefectusThreadId =
       threadInfo !== null && !shouldRotate ? threadInfo.threadId : undefined;
 
-    const praefectus = yield* within(
+    const praefectusOptions = {
+      project: payload.repoPath,
+      title: `🛡️ ${payload.taskKey} praefectus`,
+      brief: praefectusBrief(payload, ws),
+      returns: PraefectusReport,
+      ...(praefectusThreadId
+        ? { thread: praefectusThreadId }
+        : {
+            // Local ref: the dux fetches before starting, and work-in-progress
+            // branches (rescued or unpushed) exist only locally.
+            workspace: {
+              type: "worktree" as const,
+              baseRef: payload.baseRef,
+              startFromOrigin: false,
+            },
+          }),
+      // Model only applies to fresh threads — a continuing thread keeps
+      // how it started (enforced by the runtime).
+      ...(!praefectusThreadId && payload.models?.praefectus
+        ? { model: payload.models.praefectus }
+        : {}),
+      runtimeMode: "full-access",
+      timeout: "4 hours",
+    };
+    // `.try` returns a failure instead of pausing, so a quota error can move
+    // to another provider.
+    const first = yield* within(
       "praefecti",
       { limit: 4 },
-      agent("praefectus", {
-        project: payload.repoPath,
-        title: `🛡️ ${payload.taskKey} praefectus`,
-        brief: praefectusBrief(payload, ws),
-        returns: PraefectusReport,
-        ...(praefectusThreadId
-          ? { thread: praefectusThreadId }
-          : {
-              // Local ref: the dux fetches before starting, and work-in-progress
-              // branches (rescued or unpushed) exist only locally.
-              workspace: {
-                type: "worktree" as const,
-                baseRef: payload.baseRef,
-                startFromOrigin: false,
-              },
-            }),
-        // Model only applies to fresh threads — a continuing thread keeps
-        // how it started (enforced by the runtime).
-        ...(!praefectusThreadId && payload.models?.praefectus
-          ? { model: payload.models.praefectus }
-          : {}),
-        runtimeMode: "full-access",
-        timeout: "4 hours",
-      }),
+      agent.try("praefectus", praefectusOptions),
     );
+
+    let authorModel = payload.models?.praefectus;
+    const fallbackModel = payload.models?.praefectusFallback;
+    let praefectus;
+    if (first.outcome === "done") {
+      praefectus = first;
+    } else if (fallbackModel && /quota|rate.?limit|usage limit/i.test(first.reason)) {
+      yield* commentEffect(
+        ws.cliPath,
+        payload.taskKey,
+        `[dux workflow 🦅] Praefectus provider limit: ${first.reason}\n` +
+          `Retrying on fallback ${fallbackModel.instanceId}/${fallbackModel.model}.`,
+        "dux workflow 🦅",
+      );
+      authorModel = fallbackModel;
+      // Fresh thread and worktree: a thread cannot change provider.
+      praefectus = yield* within(
+        "praefecti",
+        { limit: 4 },
+        agent("praefectus-fallback", {
+          project: payload.repoPath,
+          title: `🛡️ ${payload.taskKey} praefectus (fallback)`,
+          brief:
+            praefectusBrief(payload, ws) +
+            "\n\nAn earlier attempt stopped on a provider limit. Check origin for a branch it pushed before starting over.",
+          returns: PraefectusReport,
+          workspace: { type: "worktree" as const, baseRef: payload.baseRef, startFromOrigin: false },
+          model: fallbackModel,
+          runtimeMode: "full-access",
+          timeout: "4 hours",
+        }),
+      );
+    } else {
+      // Any other failure: ask once more; a second failure pauses the run.
+      praefectus = yield* agent("praefectus-retry", {
+        ...(first.thread ? { thread: first.thread } : praefectusOptions),
+        brief: first.thread
+          ? "Finish the task and call t3_submit_output with the result. Do not redo finished work."
+          : praefectusOptions.brief,
+        returns: PraefectusReport,
+        timeout: "4 hours",
+      });
+    }
 
     // Update thread store (best-effort audit — must not block the pipeline).
     yield* step(
@@ -794,10 +842,18 @@ export default workflow(
     );
 
     // ─── Reviewer independence check ────────────────────────────────────
-    const authorModel = payload.models?.praefectus;
+    // A reviewer that matches the author (possible after a fallback) is
+    // swapped for the quaesitor's model.
+    const provocatorModel =
+      payload.models?.provocator &&
+      authorModel &&
+      payload.models.provocator.instanceId === authorModel.instanceId &&
+      payload.models.provocator.model === authorModel.model
+        ? payload.models.quaesitor
+        : payload.models?.provocator;
     if (authorModel) {
       for (const role of ["quaesitor", "provocator"] as const) {
-        const reviewer = payload.models?.[role];
+        const reviewer = role === "provocator" ? provocatorModel : payload.models?.[role];
         if (
           reviewer &&
           reviewer.instanceId === authorModel.instanceId &&
@@ -875,7 +931,7 @@ export default workflow(
         ),
         returns: ReviewVerdict,
         workspace: reviewWorkspace,
-        ...(payload.models?.provocator ? { model: payload.models.provocator } : {}),
+        ...(provocatorModel ? { model: provocatorModel } : {}),
         runtimeMode: "full-access",
         timeout: "2 hours",
       });

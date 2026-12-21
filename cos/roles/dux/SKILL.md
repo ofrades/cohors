@@ -65,12 +65,19 @@ request (chat or the board's Settings page), globally or per role.
 
 When starting a dux workflow run (`t3 workflow start dux --payload '...'`):
 
-1. Run `bun run tracker/src/cli.ts resolve-models` — it reads the concrete
+1. Build the payload with these fields: `taskKey`, `project` (short name),
+   **`workspaceRoot`** (absolute path of the coordination workspace — the
+   tracker CLI, `cos/`, and `config.json` derive from it; the workflow
+   sandbox runs on the server and cannot resolve relative paths),
+   **`repoPath`** (absolute path of the target repo — agent project,
+   worktree, verify cwd), `baseRef`, and `spec` (scope, donePredicate,
+   verifyCommand, rigor, constraints).
+2. Run `bun run tracker/src/cli.ts resolve-models` — it reads the concrete
    selections from `config.json` → `routing` and prints a `{"models": {...}}`
-   JSON fragment (options converted to the workflow's array shape).
-2. Merge that fragment into the payload. Roles without a selection are
-   omitted and use the T3 Code default.
-3. Check stderr for warnings (reviewer independence) and act on them.
+   JSON fragment (options converted to the workflow's array shape). Merge it
+   into the payload as `models`.
+3. Roles without a selection are omitted and use the T3 Code default.
+   Check stderr for warnings (reviewer independence) and act on them.
 
 See `cos/routing/policy.md` for the full flow and snapshot format.
 

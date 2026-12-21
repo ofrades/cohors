@@ -8,12 +8,13 @@ const execFileAsync = promisify(execFile);
 const { workflow, agent, ask, step, within, title, stop, store } = T3;
 
 // ─── Configuration ──────────────────────────────────────────────────────────
-// Install-time paths come from env vars (set once in .env).
-// Runtime thresholds are read from tracker/data/config.json (editable via
-// the board's Settings page), with env vars taking precedence.
-const TRACKER_CLI_PATH = process.env.TRACKER_CLI_PATH ?? "./tracker/src/cli.ts";
-const COS_ROOT = process.env.COS_ROOT ?? "./cos";
-const WORKSPACE_ROOT = process.env.WORKSPACE_ROOT ?? ".";
+// The workflow sandbox runs on the T3 server, whose cwd and env we do not
+// control — relative defaults and server env vars are unreliable here.
+// Instead the payload carries `workspaceRoot` (the coordination workspace,
+// known to the dux session that starts the run). All paths derive from it;
+// env vars remain as explicit overrides. `repoPath` stays the TARGET repo
+// (agent project, worktree, verify cwd) — in multi-repo campaigns the
+// tracker and cos/ live in the workspace, not the target repo.
 
 interface FileConfig {
   duxRotationThreshold?: number;
@@ -21,8 +22,16 @@ interface FileConfig {
   defaultBaseRef?: string;
 }
 
-function loadFileConfig(): FileConfig {
-  const path = join(WORKSPACE_ROOT, "tracker", "data", "config.json");
+interface WorkspacePaths {
+  cliPath: string;
+  cosRoot: string;
+  config: FileConfig;
+  duxRotationThreshold: number;
+  praefectusRotationThreshold: number;
+}
+
+function loadFileConfig(workspaceRoot: string): FileConfig {
+  const path = join(workspaceRoot, "tracker", "data", "config.json");
   if (!existsSync(path)) return {};
   try {
     return JSON.parse(readFileSync(path, "utf8")) as FileConfig;
@@ -30,8 +39,6 @@ function loadFileConfig(): FileConfig {
     return {};
   }
 }
-
-const fileConfig = loadFileConfig();
 
 function resolveNumber(
   envVar: string,
@@ -46,23 +53,31 @@ function resolveNumber(
   return fileValue ?? fallback;
 }
 
+function resolveWorkspace(workspaceRoot: string): WorkspacePaths {
+  const config = loadFileConfig(workspaceRoot);
+  return {
+    cliPath:
+      process.env.TRACKER_CLI_PATH ??
+      join(workspaceRoot, "tracker", "src", "cli.ts"),
+    cosRoot: process.env.COS_ROOT ?? join(workspaceRoot, "cos"),
+    config,
+    duxRotationThreshold: resolveNumber(
+      "DUX_ROTATION_THRESHOLD",
+      config.duxRotationThreshold,
+      5,
+    ),
+    praefectusRotationThreshold: resolveNumber(
+      "PRAEFECTUS_ROTATION_THRESHOLD",
+      config.praefectusRotationThreshold,
+      1,
+    ),
+  };
+}
+
 // ─── Rotation enforcement ─────────────────────────────────────────────────
-const ROTATION_THRESHOLD = resolveNumber(
-  "DUX_ROTATION_THRESHOLD",
-  fileConfig.duxRotationThreshold,
-  5,
-);
+// Thresholds resolve per-run from the workspace config (see resolveWorkspace).
 const rotationCounter = store.entry("dux/tasks-since-rotation", Schema.Number);
 const rotationRequired = store.entry("dux/rotation-required", Schema.Boolean);
-
-// ─── Praefectus thread tracking ───────────────────────────────────────────
-// Fresh thread per task (threshold = 1). Store tracks latest thread ID per
-// project for audit. Set higher for thread reuse across tasks.
-const PRAEFECTUS_ROTATION_THRESHOLD = resolveNumber(
-  "PRAEFECTUS_ROTATION_THRESHOLD",
-  fileConfig.praefectusRotationThreshold,
-  1,
-);
 
 const PraefectusThreadInfo = Schema.Struct({
   threadId: Schema.String,
@@ -98,6 +113,10 @@ const ModelSelection = Schema.Struct({
 const DuxPayload = Schema.Struct({
   taskKey: Schema.String,
   project: Schema.String,
+  // Coordination workspace root — tracker CLI, cos/, config.json derive
+  // from here. Supplied by the dux session that starts the run.
+  workspaceRoot: Schema.String,
+  // Target repo for the work: agent project, worktree, verify cwd.
   repoPath: Schema.String,
   baseRef: Schema.String,
   spec: Schema.Struct({
@@ -142,19 +161,20 @@ const DuxResult = Schema.Struct({
 // ─── Helpers (plain async functions, wrapped in Effect at call site) ───────
 
 async function postTaskComment(
+  cliPath: string,
   taskKey: string,
   body: string,
   author: string,
 ): Promise<void> {
   await execFileAsync("bun", [
-    "run", TRACKER_CLI_PATH, "comment", taskKey,
+    "run", cliPath, "comment", taskKey,
     "--body", body, "--author", author, "--kind", "agent",
   ]);
 }
 
 /** Effect-wrapped comment posting for use inside Effect.gen bodies. */
-function commentEffect(taskKey: string, body: string, author: string) {
-  return Effect.tryPromise(() => postTaskComment(taskKey, body, author));
+function commentEffect(cliPath: string, taskKey: string, body: string, author: string) {
+  return Effect.tryPromise(() => postTaskComment(cliPath, taskKey, body, author));
 }
 
 async function runVerifyCommand(
@@ -177,9 +197,9 @@ async function runVerifyCommand(
 }
 
 /** Build a campaign state summary from tracker overview. */
-async function buildCampaignState(): Promise<string> {
+async function buildCampaignState(cliPath: string): Promise<string> {
   try {
-    const { stdout } = await execFileAsync("bun", ["run", TRACKER_CLI_PATH, "overview", "--json"]);
+    const { stdout } = await execFileAsync("bun", ["run", cliPath, "overview", "--json"]);
     const data = JSON.parse(stdout) as {
       groups?: Record<string, Array<{ task?: { key: string } }>>;
     };
@@ -215,10 +235,10 @@ const praefectusBrief = (payload: {
     rigor: string;
     constraints: string;
   };
-}) => `You are the praefectus 🛡️ for task ${payload.taskKey}.
+}, paths: { cliPath: string; cosRoot: string }) => `You are the praefectus 🛡️ for task ${payload.taskKey}.
 
 Read first:
-- ${COS_ROOT}/roles/praefectus/SKILL.md
+- ${paths.cosRoot}/roles/praefectus/SKILL.md
 - The repo's AGENTS.md
 
 Spec (from the dux 🦅):
@@ -231,13 +251,13 @@ Spec (from the dux 🦅):
 Your job:
 1. Refine the spec into a full Contract comment on the task:
    Contract: scope, done predicate, rigor, files, verify command, branch.
-   Post it via: bun run ${TRACKER_CLI_PATH} comment ${payload.taskKey} --body "..." --author "praefectus 🛡️" --kind agent
+   Post it via: bun run ${paths.cliPath} comment ${payload.taskKey} --body "..." --author "praefectus 🛡️" --kind agent
 2. If the done predicate cannot be stated as true/false, report Outcome: needs decision.
 3. Do the work. Shell first. For read-only recon, use git log, git show,
    git diff, grep, head, cat, find. Do not modify files during recon.
 4. Run the verify command: ${payload.spec.verifyCommand}
 5. Push the branch. Set the task to in_review:
-   bun run ${TRACKER_CLI_PATH} update ${payload.taskKey} --status in_review
+   bun run ${paths.cliPath} update ${payload.taskKey} --status in_review
 6. Report back with the PraefectusReport shape.
 
 Do not merge, deploy, or communicate externally. Those are the dux's boundaries.
@@ -316,7 +336,7 @@ When finished, call t3_submit_output with JSON matching this shape:
 export default workflow(
   "dux",
   {
-    version: 9,
+    version: 10,
     payload: DuxPayload,
     returns: DuxResult,
     concurrency: 4,
@@ -327,6 +347,7 @@ export default workflow(
     },
     onEnd: (payload, end) =>
       Effect.gen(function* () {
+        const ws = resolveWorkspace(payload.workspaceRoot);
         // Post end-of-run comment. onEnd has store access directly,
         // no step() wrapper needed.
         const comment = [
@@ -335,7 +356,7 @@ export default workflow(
           `Task: ${payload.taskKey} · Rigor: ${payload.spec.rigor}`,
         ].filter(Boolean).join("\n");
         yield* Effect.tryPromise(() =>
-          postTaskComment(payload.taskKey, comment, "dux workflow 🦅"),
+          postTaskComment(ws.cliPath, payload.taskKey, comment, "dux workflow 🦅"),
         );
 
         // Increment rotation counter on successful completion.
@@ -343,7 +364,7 @@ export default workflow(
           const current = yield* rotationCounter.get;
           const count = Option.getOrElse(current, () => 0) + 1;
           yield* rotationCounter.set(count);
-          if (count >= ROTATION_THRESHOLD) {
+          if (count >= ws.duxRotationThreshold) {
             yield* rotationRequired.set(true);
           }
         }
@@ -351,6 +372,7 @@ export default workflow(
   },
   Effect.fn(function* (payload, run) {
     yield* title(`🦅 ${payload.taskKey} · ${payload.spec.rigor}`);
+    const ws = resolveWorkspace(payload.workspaceRoot);
 
     // ─── Gate 0: Rotation enforcement ───────────────────────────────────
     const needsRotation = yield* step(
@@ -378,8 +400,8 @@ export default workflow(
         "campaign-state",
         { returns: Schema.Void },
         Effect.tryPromise(async () => {
-          const state = await buildCampaignState();
-          await postTaskComment(payload.taskKey, state, "dux workflow 🦅");
+          const state = await buildCampaignState(ws.cliPath);
+          await postTaskComment(ws.cliPath, payload.taskKey, state, "dux workflow 🦅");
         }),
       );
 
@@ -388,7 +410,7 @@ export default workflow(
         choices: ["rotate now", "continue anyway"],
         data: {
           tasksSinceRotation: count,
-          threshold: ROTATION_THRESHOLD,
+          threshold: ws.duxRotationThreshold,
           message:
             `The dux thread has processed ${count} tasks. ` +
             "Start a new dux thread, then re-invoke this workflow.",
@@ -414,6 +436,7 @@ export default workflow(
         }),
       );
       yield* commentEffect(
+        ws.cliPath,
         payload.taskKey,
         `[dux workflow 🦅] Rotation overridden by rex after ${count} tasks. Counter reset.`,
         "dux workflow 🦅",
@@ -436,6 +459,7 @@ export default workflow(
     );
     if (!specValid) {
       yield* commentEffect(
+        ws.cliPath,
         payload.taskKey,
         `[dux 🦅] Spec rejected: done predicate or verify command is not falsifiable.\n` +
           `Done predicate: "${payload.spec.donePredicate}"\n` +
@@ -458,7 +482,7 @@ export default workflow(
 
     const shouldRotate =
       threadInfo !== null &&
-      threadInfo.tasksOnThread >= PRAEFECTUS_ROTATION_THRESHOLD;
+      threadInfo.tasksOnThread >= ws.praefectusRotationThreshold;
 
     const praefectusThreadId =
       threadInfo !== null && !shouldRotate ? threadInfo.threadId : undefined;
@@ -468,7 +492,7 @@ export default workflow(
       { limit: 4 },
       agent("praefectus", {
         project: payload.repoPath,
-        brief: praefectusBrief(payload),
+        brief: praefectusBrief(payload, ws),
         returns: PraefectusReport,
         ...(praefectusThreadId
           ? { thread: praefectusThreadId }
@@ -515,6 +539,7 @@ export default workflow(
           if (shouldRotate && threadInfo !== null) {
             yield* Effect.tryPromise(() =>
               postTaskComment(
+                ws.cliPath,
                 payload.taskKey,
                 `[dux workflow 🦅] Praefectus 🛡️ rotated for ${payload.project}: ` +
                   `old ${threadInfo.threadId.slice(0, 8)} (${threadInfo.tasksOnThread} tasks) ` +
@@ -562,6 +587,7 @@ export default workflow(
           reviewer.model === authorModel.model
         ) {
           yield* commentEffect(
+            ws.cliPath,
             payload.taskKey,
             `[dux 🦅] Warning: ${role} model (${reviewer.instanceId}/${reviewer.model}) ` +
               `is identical to the author's — review is not independent.`,
@@ -595,6 +621,7 @@ export default workflow(
       reviews.push(`quaesitor: ${review.value.verdict} (${review.value.severity})`);
       if (review.value.verdict === "fail") {
         yield* commentEffect(
+          ws.cliPath,
           payload.taskKey,
           `[dux 🦅] Quaesitor ⚖️ rejected:\n${review.value.findings}`,
           "dux workflow 🦅",
@@ -626,6 +653,7 @@ export default workflow(
       reviews.push(`provocator: ${challenge.value.verdict} (${challenge.value.severity})`);
       if (challenge.value.verdict === "fail" && challenge.value.severity === "high") {
         yield* commentEffect(
+          ws.cliPath,
           payload.taskKey,
           `[dux 🦅] Provocator 🥊 broke it (high severity):\n${challenge.value.findings}`,
           "dux workflow 🦅",
@@ -650,6 +678,7 @@ export default workflow(
       );
       if (!verifyResult.passed) {
         yield* commentEffect(
+          ws.cliPath,
           payload.taskKey,
           `[dux 🦅] Final verify FAILED.\nCommand: ${payload.spec.verifyCommand}\nOutput:\n${verifyResult.output}`,
           "dux workflow 🦅",
@@ -658,6 +687,7 @@ export default workflow(
       }
       reviews.push(`dux final verify: pass (${payload.spec.verifyCommand})`);
       yield* commentEffect(
+        ws.cliPath,
         payload.taskKey,
         `[dux 🦅] Final verify PASSED.\nCommand: ${payload.spec.verifyCommand}\nOutput (tail):\n${verifyResult.output}`,
         "dux workflow 🦅",
@@ -684,6 +714,7 @@ export default workflow(
     }
 
     yield* commentEffect(
+      ws.cliPath,
       payload.taskKey,
       `[dux 🦅] Rex approved merge.\nReviews: ${reviews.join(", ")}\nBranch: ${report.branch}`,
       "dux workflow 🦅",

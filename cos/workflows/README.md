@@ -15,7 +15,8 @@ Gate 2: Praefectus agent (fresh worktree from the LOCAL baseRef). Work only:
         Blocked/needs decision → rex ask; "resume" sends the same thread back.
 Gate 3: Workflow verify in the praefectus worktree at the reported head
         (one fix round on the same thread, then stop)
-Gate 4: Quaesitor review (medium+high) — own worktree at the head
+Gate 4: Quaesitor review (medium+high) — own worktree at the head; a rejection
+        gets one fix round, verify and a second review
 Gate 5: Provocator adversarial pass (high) — own worktree at the head; a medium fail gets one fix round + verify
 Gate 6: in_review wakes the dux only for a merge ask (mergeApproval = "ask")
 Gate 7: Merge — fast-forward push of the verified head; if the target moved,

@@ -522,7 +522,7 @@ When finished, call t3_submit_output with JSON matching this shape:
 export default workflow(
   "dux",
   {
-    version: 20,
+    version: 21,
     payload: DuxPayload,
     returns: DuxResult,
     concurrency: 4,
@@ -931,44 +931,89 @@ export default workflow(
       }
     }
 
-    // Reviewers get their own worktree at the exact head under review.
-    const reviewedHead = report.head;
-    const reviewWorkspace = {
-      type: "worktree" as const,
-      baseRef: report.head,
-      startFromOrigin: false,
+    // Reviewers get their own worktree at the exact head under review. A fix
+    // round moves the head, so every reviewed head is kept for cleanup.
+    const reviewedHeads: string[] = [];
+    const reviewWorkspace = () => {
+      reviewedHeads.push(report.head);
+      return { type: "worktree" as const, baseRef: report.head, startFromOrigin: false };
     };
 
     // ─── Gate 4: Quaesitor review (medium + high rigor) ─────────────────
     if (payload.spec.rigor === "medium" || payload.spec.rigor === "high") {
-      const review = yield* agent("quaesitor", {
-        project: payload.repoPath,
-        title: `⚖️ ${payload.taskKey} quaesitor`,
-        brief: quaesitorBrief(
-          {
-            taskKey: payload.taskKey,
-            branch: report.branch,
-            mergeTarget,
-            donePredicate: payload.spec.donePredicate,
-            verifyCommand: payload.spec.verifyCommand,
-          },
-          report,
-        ),
-        returns: ReviewVerdict,
-        workspace: reviewWorkspace,
-        ...(payload.models?.quaesitor ? { model: payload.models.quaesitor } : {}),
-        runtimeMode: "full-access",
-        timeout: "2 hours",
-      });
+      // A rejection gets one fix round, the verify command and a second
+      // review. A second rejection stops the run.
+      const reviewOnce = (name: string, earlier: string) =>
+        agent(name, {
+          project: payload.repoPath,
+          title: `⚖️ ${payload.taskKey} quaesitor`,
+          brief:
+            quaesitorBrief(
+              {
+                taskKey: payload.taskKey,
+                branch: report.branch,
+                mergeTarget,
+                donePredicate: payload.spec.donePredicate,
+                verifyCommand: payload.spec.verifyCommand,
+              },
+              report,
+            ) + earlier,
+          returns: ReviewVerdict,
+          workspace: reviewWorkspace(),
+          ...(payload.models?.quaesitor ? { model: payload.models.quaesitor } : {}),
+          runtimeMode: "full-access",
+          timeout: "2 hours",
+        });
+      let review = yield* reviewOnce("quaesitor", "");
+      if (review.value.verdict === "fail") {
+        const findings = review.value.findings;
+        yield* commentEffect(
+          ws.cliPath,
+          payload.taskKey,
+          `[dux 🦅] Quaesitor ⚖️ rejected, one fix round:\n${findings}`,
+          "dux workflow 🦅",
+        );
+        const fix = yield* agent("praefectus-review-fix", {
+          thread: praefectus.thread,
+          brief:
+            `The quaesitor rejected ${payload.taskKey} at ${report.head}.\n` +
+            `Findings:\n${findings}\n\n` +
+            `Fix what is real within the contract's scope, commit, push, and call t3_submit_output ` +
+            `again with the same shape (new head). If a finding is wrong, say why in your evidence. ` +
+            `Same rules: foreground only, no reviews, no status changes.`,
+          returns: PraefectusReport,
+          timeout: "2 hours",
+        });
+        if (fix.value.outcome !== "done") {
+          return yield* stop(`Praefectus ${fix.value.outcome} on the review fix.`);
+        }
+        report = fix.value;
+        const rechecked = yield* verifyIn("verify-after-review", report.worktree, report.head);
+        if (!rechecked.passed) {
+          yield* commentEffect(
+            ws.cliPath,
+            payload.taskKey,
+            `[dux 🦅] Verify FAILED after the review fix.\nOutput:\n${rechecked.output}`,
+            "dux workflow 🦅",
+          );
+          return yield* stop(`Verify failed after the review fix: ${payload.spec.verifyCommand}`);
+        }
+        reviews.push(`fix after quaesitor: verify pass at ${report.head.slice(0, 10)}`);
+        review = yield* reviewOnce(
+          "quaesitor-recheck",
+          `\n\nA first review rejected an earlier head with these findings; check each:\n${findings}\n` +
+            `The author's answer: ${report.evidence}`,
+        );
+      }
       reviews.push(`quaesitor: ${review.value.verdict} (${review.value.severity})`);
       if (review.value.verdict === "fail") {
         yield* commentEffect(
           ws.cliPath,
           payload.taskKey,
-          `[dux 🦅] Quaesitor ⚖️ rejected:\n${review.value.findings}`,
+          `[dux 🦅] Quaesitor ⚖️ rejected again:\n${review.value.findings}`,
           "dux workflow 🦅",
         );
-        return yield* stop(`Quaesitor rejected: ${review.value.findings}`);
+        return yield* stop(`Quaesitor rejected twice: ${review.value.findings}`);
       }
       yield* commentEffect(
         ws.cliPath,
@@ -992,7 +1037,7 @@ export default workflow(
           report,
         ),
         returns: ReviewVerdict,
-        workspace: reviewWorkspace,
+        workspace: reviewWorkspace(),
         ...(provocatorModel ? { model: provocatorModel } : {}),
         runtimeMode: "full-access",
         timeout: "2 hours",
@@ -1125,7 +1170,7 @@ export default workflow(
       "cleanup",
       { returns: Schema.Array(Schema.String) },
       Effect.tryPromise(() =>
-        cleanupAfterMerge(payload.repoPath, [reviewedHead, report.head, merged.head], report.branch).catch((error: unknown) => [
+        cleanupAfterMerge(payload.repoPath, [...reviewedHeads, report.head, merged.head], report.branch).catch((error: unknown) => [
           `cleanup failed: ${String((error as Error)?.message ?? error)}`,
         ]),
       ),

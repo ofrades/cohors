@@ -107,6 +107,13 @@ never sets `done` and never deploys), and remove merged worktrees.
 Merging finished, verified work is part of done, not a question
 (`cos/preferences.md`).
 
+**Lesson loop (RSI).** At each run end, file 0–2 `rsi` tasks on HOM for what
+worked or failed: `create --project HOM --label rsi`, description with
+*Observed / Proposal / Why / Cost*. Present them to the rex as a table, not
+prose. The rex accepts (todo → the dux ships it), rejects (cancelled, reason
+kept) or amends. Preference changes land in `cos/preferences.md` only on the
+rex's word; mechanics (gates, scripts, routing) ship once accepted.
+
 ## When a praefectus reports (outside a workflow run)
 
 From it you get only a **Summary** or a **Decision**:

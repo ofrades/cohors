@@ -1,0 +1,7 @@
+{
+  "sources": [
+    { "label": "cohors", "path": "/home/ofrades/Work/scratch/cohors-public", "prefix": "HOM" },
+    { "label": "mohshoo", "path": "/home/ofrades/Work/ofrades/mohshoo", "prefix": "MOH" },
+    { "label": "tesourofieis", "path": "/home/ofrades/Work/ofrades/tesourofieis", "prefix": "TES" }
+  ]
+}

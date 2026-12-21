@@ -81,6 +81,14 @@ When starting a dux workflow run (`t3 workflow start dux --payload '...'`):
 
 See `cos/routing/policy.md` for the full flow and snapshot format.
 
+**After the run ends:** check `t3 workflow questions` for pending approvals and
+relay them to the rex **in chat with evidence** (the workflow's ask channel does
+not reach the rex's UI). When the rex answers in chat, signal the run
+(`t3 workflow signal --run <id> --wait <name> '{"choice":"..."}'`). Then settle
+the run's agent threads (`t3_thread_organize` action `settle`) so the sidebar
+shows only live work. The dux performs the actual git merge on the rex's word
+and sets the task to `done`.
+
 ## When a praefectus reports
 
 From it you get only a **Summary** or a **Decision**:

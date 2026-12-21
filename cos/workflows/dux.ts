@@ -340,7 +340,7 @@ When finished, call t3_submit_output with JSON matching this shape:
 export default workflow(
   "dux",
   {
-    version: 11,
+    version: 12,
     payload: DuxPayload,
     returns: DuxResult,
     concurrency: 4,
@@ -496,6 +496,7 @@ export default workflow(
       { limit: 4 },
       agent("praefectus", {
         project: payload.repoPath,
+        title: `🛡️ ${payload.taskKey} praefectus`,
         brief: praefectusBrief(payload, ws),
         returns: PraefectusReport,
         ...(praefectusThreadId
@@ -608,6 +609,7 @@ export default workflow(
     if (payload.spec.rigor === "medium" || payload.spec.rigor === "high") {
       const review = yield* agent("quaesitor", {
         project: payload.repoPath,
+        title: `⚖️ ${payload.taskKey} quaesitor`,
         brief: quaesitorBrief(
           {
             taskKey: payload.taskKey,
@@ -641,6 +643,7 @@ export default workflow(
     if (payload.spec.rigor === "high") {
       const challenge = yield* agent("provocator", {
         project: payload.repoPath,
+        title: `🥊 ${payload.taskKey} provocator`,
         brief: provocatorBrief(
           {
             taskKey: payload.taskKey,

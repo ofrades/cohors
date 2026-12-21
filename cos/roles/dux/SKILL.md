@@ -63,13 +63,9 @@ request (chat or the board's Settings page), globally or per role.
 
 ## Starting workflow runs
 
-**Loading workflow edits — hot reload.** Nothing to do: the systemd path unit
-`cohors-workflow-hotreload.path` (units in `cos/systemd/`) watches
-`cos/workflows/`. After an edit settles (60 s) and every workflow builds, it
-waits until no run is active, restarts T3 Code and wakes this thread
-(`tracker/data/coordinator.json`). On waking, confirm the loaded version with
-`t3 workflow show <run> --json`. Log: `~/.local/state/cohors/t3-restart.log`.
-Never ask the rex to restart.
+**Loading workflow edits.** Nothing to do: new runs pick up the edited file
+without a T3 Code restart; runs already started keep their version. Check with
+`t3 workflow show <run> --json` → `run.version`. Never ask the rex to restart.
 
 When starting a dux workflow run (`t3 workflow start dux --key <task>-r<n> --input '...'`):
 

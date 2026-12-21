@@ -16,7 +16,7 @@ Gate 2: Praefectus agent (fresh worktree from the LOCAL baseRef). Work only:
 Gate 3: Workflow verify in the praefectus worktree at the reported head
         (one fix round on the same thread, then stop)
 Gate 4: Quaesitor review (medium+high) — own worktree at the head
-Gate 5: Provocator adversarial pass (high) — own worktree at the head
+Gate 5: Provocator adversarial pass (high) — own worktree at the head; a medium fail gets one fix round + verify
 Gate 6: Workflow sets in_review (notifies the dux); rex merge ask only if mergeApproval = "ask"
 Gate 7: Merge — fast-forward push of the verified head; if the target moved,
         rebase, re-run verify, then push (conflict or failed verify stops)

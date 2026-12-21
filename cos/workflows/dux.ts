@@ -522,7 +522,7 @@ When finished, call t3_submit_output with JSON matching this shape:
 export default workflow(
   "dux",
   {
-    version: 18,
+    version: 19,
     payload: DuxPayload,
     returns: DuxResult,
     concurrency: 4,
@@ -927,6 +927,7 @@ export default workflow(
     }
 
     // Reviewers get their own worktree at the exact head under review.
+    const reviewedHead = report.head;
     const reviewWorkspace = {
       type: "worktree" as const,
       baseRef: report.head,
@@ -1007,6 +1008,37 @@ export default workflow(
         `[dux 🦅] Provocator 🥊 ${challenge.value.verdict} (${challenge.value.severity}):\n${challenge.value.findings}`,
         "dux workflow 🦅",
       );
+
+      // A medium fail gets one fix round, checked by the verify command only.
+      // High stopped above; low stays a note.
+      if (challenge.value.verdict === "fail" && challenge.value.severity === "medium") {
+        const fix = yield* agent("praefectus-challenge-fix", {
+          thread: praefectus.thread,
+          brief:
+            `The provocator failed ${payload.taskKey} at ${report.head} (medium severity).\n` +
+            `Findings:\n${challenge.value.findings}\n\n` +
+            `Fix what is real within the contract's scope, commit, push, and call t3_submit_output ` +
+            `again with the same shape (new head). If a finding is wrong, say why in your evidence. ` +
+            `Same rules: foreground only, no reviews, no status changes.`,
+          returns: PraefectusReport,
+          timeout: "2 hours",
+        });
+        if (fix.value.outcome !== "done") {
+          return yield* stop(`Praefectus ${fix.value.outcome} on the provocator fix.`);
+        }
+        report = fix.value;
+        const rechecked = yield* verifyIn("verify-after-challenge", report.worktree, report.head);
+        if (!rechecked.passed) {
+          yield* commentEffect(
+            ws.cliPath,
+            payload.taskKey,
+            `[dux 🦅] Verify FAILED after the provocator fix.\nOutput:\n${rechecked.output}`,
+            "dux workflow 🦅",
+          );
+          return yield* stop(`Verify failed after the provocator fix: ${payload.spec.verifyCommand}`);
+        }
+        reviews.push(`fix after provocator: verify pass at ${report.head.slice(0, 10)}, not re-reviewed`);
+      }
     }
 
     // ─── Gate 6: Hand to the dux, then rex merge approval ───────────────
@@ -1085,7 +1117,7 @@ export default workflow(
       "cleanup",
       { returns: Schema.Array(Schema.String) },
       Effect.tryPromise(() =>
-        cleanupAfterMerge(payload.repoPath, [report.head, merged.head], report.branch).catch((error: unknown) => [
+        cleanupAfterMerge(payload.repoPath, [reviewedHead, report.head, merged.head], report.branch).catch((error: unknown) => [
           `cleanup failed: ${String((error as Error)?.message ?? error)}`,
         ]),
       ),

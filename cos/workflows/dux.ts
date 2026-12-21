@@ -240,8 +240,14 @@ async function missingVerifyScripts(repoPath: string, command: string): Promise<
   return missing;
 }
 
-async function git(cwd: string, args: string[]): Promise<string> {
-  const { stdout } = await execFileAsync("git", args, { cwd, timeout: 120_000 });
+// Pushes run the target repo's pre-push hooks (Mohshoo's gate takes minutes),
+// so the default is generous; the run's own agent timeouts bound it anyway.
+async function git(cwd: string, args: string[], timeoutMs = 45 * 60_000): Promise<string> {
+  const { stdout } = await execFileAsync("git", args, {
+    cwd,
+    timeout: timeoutMs,
+    maxBuffer: 1024 * 1024 * 20,
+  });
   return stdout.trim();
 }
 
@@ -250,6 +256,48 @@ async function resolveMergeTarget(repoPath: string, explicit: string | undefined
   if (explicit) return explicit.replace(/^origin\//, "");
   const ref = await git(repoPath, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]);
   return ref.replace(/^origin\//, "");
+}
+
+/**
+ * After a merge: remove every clean worktree of this repo sitting at the merged
+ * head (praefectus and reviewers), delete their local branches, and delete the
+ * feature branch on origin. Dirty or diverged worktrees are kept and reported.
+ */
+async function cleanupAfterMerge(
+  repoPath: string,
+  head: string,
+  branch: string,
+): Promise<string[]> {
+  const notes: string[] = [];
+  const listing = await git(repoPath, ["worktree", "list", "--porcelain"], 60_000);
+  const entries = listing.split("\n\n").map((block) => {
+    const path = /^worktree (.+)$/m.exec(block)?.[1];
+    const at = /^HEAD (\w+)$/m.exec(block)?.[1];
+    const ref = /^branch refs\/heads\/(.+)$/m.exec(block)?.[1];
+    return { path, at, ref };
+  });
+  for (const entry of entries) {
+    if (!entry.path || entry.at !== head || entry.path === repoPath) continue;
+    const dirty = await git(entry.path, ["status", "--porcelain"], 60_000).catch(() => "?");
+    if (dirty) {
+      notes.push(`kept ${entry.path} (uncommitted changes)`);
+      continue;
+    }
+    await git(repoPath, ["worktree", "remove", entry.path], 120_000);
+    notes.push(`removed worktree ${entry.path}`);
+    if (entry.ref) {
+      await git(repoPath, ["branch", "-D", entry.ref], 60_000).catch(() => "");
+      notes.push(`deleted local branch ${entry.ref}`);
+    }
+  }
+  try {
+    await git(repoPath, ["push", "--no-verify", "origin", "--delete", branch], 120_000);
+    notes.push(`deleted origin/${branch}`);
+  } catch {
+    notes.push(`origin/${branch} not deleted (absent or protected)`);
+  }
+  await git(repoPath, ["worktree", "prune"], 60_000).catch(() => "");
+  return notes;
 }
 
 async function setStatus(cliPath: string, taskKey: string, status: string): Promise<void> {
@@ -919,9 +967,22 @@ export default workflow(
       return yield* stop(`Merge failed: ${merged.detail}`);
     }
 
+    // ─── Cleanup: worktrees and branches of the merged work ─────────────
+    // Best effort: a failed cleanup is reported, never fails a landed merge.
+    const cleanup = yield* step(
+      "cleanup",
+      { returns: Schema.Array(Schema.String) },
+      Effect.tryPromise(() =>
+        cleanupAfterMerge(payload.repoPath, report.head, report.branch).catch((error: unknown) => [
+          `cleanup failed: ${String((error as Error)?.message ?? error)}`,
+        ]),
+      ),
+    );
+
     yield* commentEffect(
       ws.cliPath,
       payload.taskKey,
+      `Cleanup:\n- ${cleanup.join("\n- ")}\n` +
       `[dux 🦅] ${askRex ? "Rex approved; merged" : "Merged (gates passed)"}. ${merged.detail}.\nGates: ${reviews.join(", ")}\n` +
         `No deploy. The dux decides whether the task is done or continues.`,
       "dux workflow 🦅",

@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 
 import {
   catchUpPendingComments,
@@ -11,6 +12,7 @@ import {
   writeCoordinatorHandle,
   type CoordinatorHandle,
 } from "./coordinator";
+import { loadConfig } from "./config";
 import {
   getDataDir,
   parseLabels,
@@ -30,6 +32,7 @@ import {
 } from "./format";
 import { agentContext, commentIdentity } from "./identity";
 import { overviewFor } from "./overview";
+import { resolveModels, type CapabilitiesSnapshot } from "./resolver";
 import { isTaskPriority, isTaskStatus, type TaskPriority } from "./types";
 
 type Flags = Record<string, string | boolean>;
@@ -222,6 +225,9 @@ Usage:
   home-tasks labels [--project PROJ] | label list [--project PROJ]
   home-tasks label create --project PROJ --name bug [--color red]
   home-tasks export
+  home-tasks resolve-models
+                    resolve routing preferences to concrete models using
+                    tracker/data/capabilities.json; outputs a payload fragment
   home-tasks serve [--port 4680] [--open] [--tailscale]
   home-tasks open [KEY] [--port 4680]
   home-tasks init
@@ -305,6 +311,40 @@ async function main(): Promise<void> {
     case "counts": {
       const counts = load().counts();
       print(asJson ? counts : formatCounts(counts), asJson);
+      return;
+    }
+
+    case "resolve-models": {
+      // Resolve routing preferences to concrete models using the
+      // capabilities snapshot saved by the dux session at
+      // tracker/data/capabilities.json. Output is a JSON fragment to
+      // merge into the dux workflow payload's "models" field.
+      const directory = getDataDir();
+      const snapshotPath = join(directory, "capabilities.json");
+      let snapshot: CapabilitiesSnapshot;
+      try {
+        snapshot = JSON.parse(readFileSync(snapshotPath, "utf8")) as CapabilitiesSnapshot;
+      } catch {
+        throw new Error(
+          `No capabilities snapshot at ${snapshotPath}.\n` +
+            "The dux session saves it after calling orchestrator_capabilities.\n" +
+            "See cos/routing/policy.md for the snapshot format.",
+        );
+      }
+      if (!Array.isArray(snapshot.models)) {
+        throw new Error(`Invalid snapshot at ${snapshotPath}: "models" must be an array.`);
+      }
+      const config = loadConfig(directory);
+      const resolved = resolveModels(config, snapshot);
+      for (const warning of resolved.warnings) {
+        console.error(`warning: ${warning}`);
+      }
+      // Payload fragment: only include roles that resolved to a model.
+      const models: Record<string, unknown> = {};
+      if (resolved.praefectus) models.praefectus = resolved.praefectus;
+      if (resolved.quaesitor) models.quaesitor = resolved.quaesitor;
+      if (resolved.provocator) models.provocator = resolved.provocator;
+      console.log(JSON.stringify({ models }, null, 2));
       return;
     }
 

@@ -50,10 +50,10 @@ describe("config", () => {
 
   test("saveConfig merges routing partially", () => {
     const dir = tempDir();
-    saveConfig(dir, { routing: { ...DEFAULT_CONFIG.routing, miles: "frontier" } });
+    saveConfig(dir, { routing: { ...DEFAULT_CONFIG.routing, workers: ["mistral"] } });
     const config = loadConfig(dir);
-    expect(config.routing.miles).toBe("frontier");
-    expect(config.routing.dux).toBe("frontier"); // default preserved
+    expect(config.routing.workers).toEqual(["mistral"]);
+    expect(config.routing.coordination).toEqual([]); // default preserved
     cleanup();
   });
 

@@ -523,45 +523,24 @@
       </div>
     </div>
     <div class="section">
-      <div class="section-title">Routing preferences</div>
+      <div class="section-title">Model routing</div>
       <p style="color:var(--faint);font-size:10px;margin:0 0 8px;line-height:1.5">
-        Preferred provider family per role band. Actual provider setup is managed in T3 Code.
+        Ordered matchers, one per line. Case-insensitive substrings matched against
+        <code>instanceId/model</code> from your capabilities snapshot. First match wins.
+        Empty = T3 Code default. Reviewers always get a different model than the author.
+        Resolve with <code>home-tasks resolve-models</code>.
       </p>
-      <div class="row">
-        <div class="field">
-          <label for="cfgRouteMiles">Miles / Explorator</label>
-          <select class="select" id="cfgRouteMiles">
-            <option value="fast">fast</option>
-            <option value="independent">independent</option>
-            <option value="frontier">frontier</option>
-          </select>
-        </div>
-        <div class="field">
-          <label for="cfgRouteQuaesitor">Quaesitor / Provocator</label>
-          <select class="select" id="cfgRouteQuaesitor">
-            <option value="fast">fast</option>
-            <option value="independent">independent</option>
-            <option value="frontier">frontier</option>
-          </select>
-        </div>
+      <div class="field">
+        <label for="cfgRouteWorkers">Workers (miles, explorator)</label>
+        <textarea class="textarea" id="cfgRouteWorkers" placeholder="mistral&#10;deepseek&#10;glm&#10;haiku"></textarea>
       </div>
-      <div class="row">
-        <div class="field">
-          <label for="cfgRouteDux">Dux</label>
-          <select class="select" id="cfgRouteDux">
-            <option value="fast">fast</option>
-            <option value="independent">independent</option>
-            <option value="frontier">frontier</option>
-          </select>
-        </div>
-        <div class="field">
-          <label for="cfgRoutePraefectus">Praefectus</label>
-          <select class="select" id="cfgRoutePraefectus">
-            <option value="fast">fast</option>
-            <option value="independent">independent</option>
-            <option value="frontier">frontier</option>
-          </select>
-        </div>
+      <div class="field">
+        <label for="cfgRouteReviewers">Reviewers (quaesitor, provocator)</label>
+        <textarea class="textarea" id="cfgRouteReviewers" placeholder="mistral&#10;deepseek&#10;glm"></textarea>
+      </div>
+      <div class="field">
+        <label for="cfgRouteCoordination">Coordination (dux, praefectus)</label>
+        <textarea class="textarea" id="cfgRouteCoordination" placeholder="neon&#10;opus&#10;astra&#10;helium"></textarea>
       </div>
     </div>
     <div class="modal-actions">
@@ -1191,10 +1170,9 @@ async function openSettings() {
     $("cfgPraefectusRotation").value = config.praefectusRotationThreshold;
     $("cfgBaseRef").value = config.defaultBaseRef;
     $("cfgRefresh").value = config.boardRefreshSeconds;
-    $("cfgRouteMiles").value = config.routing.miles;
-    $("cfgRouteQuaesitor").value = config.routing.quaesitor;
-    $("cfgRouteDux").value = config.routing.dux;
-    $("cfgRoutePraefectus").value = config.routing.praefectus;
+    $("cfgRouteWorkers").value = (config.routing.workers || []).join("\n");
+    $("cfgRouteReviewers").value = (config.routing.reviewers || []).join("\n");
+    $("cfgRouteCoordination").value = (config.routing.coordination || []).join("\n");
     $("settingsModal").classList.add("open");
   } catch (error) {
     toast(error.message);
@@ -1206,18 +1184,16 @@ function closeSettings() {
 }
 
 async function saveSettings() {
+  const lines = (id) => $(id).value.split("\n").map((s) => s.trim()).filter(Boolean);
   const body = {
     duxRotationThreshold: Number($("cfgDuxRotation").value) || 5,
     praefectusRotationThreshold: Number($("cfgPraefectusRotation").value) || 1,
     defaultBaseRef: $("cfgBaseRef").value.trim() || "main",
     boardRefreshSeconds: Number($("cfgRefresh").value) || 30,
     routing: {
-      miles: $("cfgRouteMiles").value,
-      explorator: $("cfgRouteMiles").value,
-      quaesitor: $("cfgRouteQuaesitor").value,
-      provocator: $("cfgRouteQuaesitor").value,
-      dux: $("cfgRouteDux").value,
-      praefectus: $("cfgRoutePraefectus").value,
+      workers: lines("cfgRouteWorkers"),
+      reviewers: lines("cfgRouteReviewers"),
+      coordination: lines("cfgRouteCoordination"),
     },
   };
   try {

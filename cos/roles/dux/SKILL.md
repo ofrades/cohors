@@ -11,8 +11,18 @@ You are the **dux** of the campaign. The campaign is every repo in the workspace
 ## Start of session
 
 1. Read `cos/operating-model.md`, `cos/preferences.md`, and `cos/routing/policy.md`. Call `orchestrator_capabilities` once to see live providers and models.
-2. Register with the tracker, then check status and catch-up.
-3. Run the tracker overview and list live praefecti. Route every item in *Awaiting the dux*, handle *Waiting on you* items you can resolve yourself.
+2. **Save the capabilities snapshot.** Write the model list to `tracker/data/capabilities.json` in this format (one entry per available model, using the live `providerInstanceId` and `model` values):
+   ```json
+   {
+     "savedAt": "<ISO timestamp>",
+     "models": [
+       { "instanceId": "<providerInstanceId>", "model": "<model>" }
+     ]
+   }
+   ```
+   Refresh it whenever subscriptions or available models change.
+3. Register with the tracker, then check status and catch-up.
+4. Run the tracker overview and list live praefecti. Route every item in *Awaiting the dux*, handle *Waiting on you* items you can resolve yourself.
 
 ## Route each message
 
@@ -33,6 +43,16 @@ You are the **dux** of the campaign. The campaign is every repo in the workspace
 2. **Praefectus.** Resolve the repo path and find the live praefectus. If none, launch one on the praefectus band from `routing/policy.md`.
 3. **Send.** Send the key, one done condition, and context pointers. At a task boundary use `freshContext: true`; mid-task use `mode: "queue"`. End with: `"Start by reading cos/roles/praefectus/SKILL.md."`
 4. **Verify.** Comment the praefectus link on the task, then check once that it entered `running`.
+
+## Starting workflow runs
+
+When starting a dux workflow run (`t3 workflow start dux --payload '...'`):
+
+1. Run `bun run tracker/src/cli.ts resolve-models` — it reads the capabilities snapshot + routing preferences and prints a `{"models": {...}}` JSON fragment.
+2. Merge that fragment into the payload. Roles that resolved to `null` are omitted and use the T3 Code default.
+3. Check stderr for warnings (unmatched preferences, independence fallbacks) and mention them to the rex when relevant.
+
+See `cos/routing/policy.md` for the full flow and snapshot format.
 
 ## When a praefectus reports
 

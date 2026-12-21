@@ -21,14 +21,22 @@ export interface CohorsConfig {
   defaultBaseRef: string;
   /** Board auto-refresh interval in seconds. */
   boardRefreshSeconds: number;
-  /** Routing preferences: role band → preferred provider family. */
+  /**
+   * Model routing preferences. Each list is ordered matchers —
+   * case-insensitive substrings matched against "{instanceId}/{model}"
+   * from the capabilities snapshot. First available match wins.
+   * Empty list = no preference = T3 Code default model.
+   *
+   * Reviewers (quaesitor/provocator) are always resolved to a *different
+   * model* than the author (praefectus) — same provider is fine.
+   */
   routing: {
-    miles: string;
-    explorator: string;
-    quaesitor: string;
-    provocator: string;
-    dux: string;
-    praefectus: string;
+    /** miles, explorator — routine execution. */
+    workers: string[];
+    /** quaesitor, provocator — must differ from the author's model. */
+    reviewers: string[];
+    /** dux, praefectus — coordination and orchestration. */
+    coordination: string[];
   };
 }
 
@@ -38,12 +46,9 @@ export const DEFAULT_CONFIG: CohorsConfig = {
   defaultBaseRef: "main",
   boardRefreshSeconds: 30,
   routing: {
-    miles: "fast",
-    explorator: "fast",
-    quaesitor: "independent",
-    provocator: "independent",
-    dux: "frontier",
-    praefectus: "frontier",
+    workers: [],
+    reviewers: [],
+    coordination: [],
   },
 };
 

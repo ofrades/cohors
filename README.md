@@ -167,7 +167,7 @@ Config has two layers:
 | Praefectus rotation | `1` | Tasks per praefectus thread (1 = fresh per task) |
 | Default base ref | `main` | Git ref for worktree creation |
 | Board refresh interval | `30s` | Auto-refresh interval for the board UI |
-| Routing preferences | see settings | Preferred provider family per role band |
+| Model routing | empty | Ordered matcher lists per role group (workers / reviewers / coordination) — see `cos/routing/policy.md` |
 
 Environment variables (`DUX_ROTATION_THRESHOLD`, `PRAEFECTUS_ROTATION_THRESHOLD`, `DEFAULT_BASE_REF`) override file config values. The workflow reads `config.json` at startup.
 

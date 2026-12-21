@@ -79,6 +79,22 @@ function praefectusThreadStore(project: string) {
 
 const Rigor = Schema.Literals(["low", "medium", "high"]);
 
+// Model selection as accepted by agent(): { instanceId, model, options? }.
+// Resolved OUTSIDE the workflow (the sandbox cannot discover models) by
+// `home-tasks resolve-models` and supplied via payload. See cos/routing/policy.md.
+const ModelSelection = Schema.Struct({
+  instanceId: Schema.String,
+  model: Schema.String,
+  options: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        id: Schema.String,
+        value: Schema.Union([Schema.String, Schema.Boolean]),
+      }),
+    ),
+  ),
+});
+
 const DuxPayload = Schema.Struct({
   taskKey: Schema.String,
   project: Schema.String,
@@ -91,6 +107,14 @@ const DuxPayload = Schema.Struct({
     rigor: Rigor,
     constraints: Schema.String,
   }),
+  // Optional resolved models. When absent, T3 Code picks its default.
+  models: Schema.optional(
+    Schema.Struct({
+      praefectus: Schema.optional(ModelSelection),
+      quaesitor: Schema.optional(ModelSelection),
+      provocator: Schema.optional(ModelSelection),
+    }),
+  ),
 });
 
 const PraefectusReport = Schema.Struct({
@@ -455,6 +479,11 @@ export default workflow(
                 startFromOrigin: true,
               },
             }),
+        // Model only applies to fresh threads — a continuing thread keeps
+        // how it started (enforced by the runtime).
+        ...(!praefectusThreadId && payload.models?.praefectus
+          ? { model: payload.models.praefectus }
+          : {}),
         runtimeMode: "full-access",
         timeout: "4 hours",
       }),
@@ -519,6 +548,29 @@ export default workflow(
 
     const reviews: string[] = [];
 
+    // ─── Reviewer independence check ────────────────────────────────────
+    // Reviewers must use a different MODEL than the author (same provider
+    // is fine). The resolver enforces this; this is a defense-in-depth
+    // check on the payload itself.
+    const authorModel = payload.models?.praefectus;
+    if (authorModel) {
+      for (const role of ["quaesitor", "provocator"] as const) {
+        const reviewer = payload.models?.[role];
+        if (
+          reviewer &&
+          reviewer.instanceId === authorModel.instanceId &&
+          reviewer.model === authorModel.model
+        ) {
+          yield* commentEffect(
+            payload.taskKey,
+            `[dux 🦅] Warning: ${role} model (${reviewer.instanceId}/${reviewer.model}) ` +
+              `is identical to the author's — review is not independent.`,
+            "dux workflow 🦅",
+          );
+        }
+      }
+    }
+
     // ─── Gate 3: Quaesitor review (medium + high rigor) ─────────────────
     // runtimeMode: "full-access" — read-only intent enforced by brief,
     // not by runtime restrictions. Needs to run verify commands without
@@ -536,6 +588,7 @@ export default workflow(
           report,
         ),
         returns: ReviewVerdict,
+        ...(payload.models?.quaesitor ? { model: payload.models.quaesitor } : {}),
         runtimeMode: "full-access",
         timeout: "2 hours",
       });
@@ -566,6 +619,7 @@ export default workflow(
           report,
         ),
         returns: ReviewVerdict,
+        ...(payload.models?.provocator ? { model: payload.models.provocator } : {}),
         runtimeMode: "full-access",
         timeout: "2 hours",
       });

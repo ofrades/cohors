@@ -1323,8 +1323,13 @@ async function retriggerOnboarding(role) {
       headers: { "content-type": "application/json" },
       body: JSON.stringify(role ? { role } : {}),
     });
-    if (result.ok) toast(`Onboarding requested${role ? ` for ${role}` : ""} — the dux will start the interview`);
-    else toast(`Coordinator not reachable: ${result.result && result.result.note ? result.result.note : "unknown"}`);
+    const scope = role ? ` for ${role}` : "";
+    if (result.delivered) {
+      toast(`Onboarding requested${scope} — sent to the dux`);
+    } else {
+      // Durable queue is the source of truth; direct send is best-effort.
+      toast(`Onboarding request queued${scope} — the dux picks it up at next catch-up`);
+    }
   } catch (error) {
     toast(error.message);
   }

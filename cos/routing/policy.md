@@ -41,7 +41,12 @@ first dux session (or retrigger)          tracker                 consumers
 
 Runs at first dux session when `config.json` → `routing` is empty, and
 retriggered on rex request — in chat, or from the board's Settings page
-(global or per role; the button notifies the coordinator thread).
+(global or per role). Board retrigger buttons write a **durable request**
+to `tracker/data/onboarding-queue.json` (the board server cannot send
+thread messages reliably); the dux checks the queue at session start /
+catch-up via `home-tasks onboarding pending` and clears it with
+`onboarding clear` after the interview. A coordinator-thread nudge is
+sent best-effort on top.
 
 1. **Discover**: call `orchestrator_capabilities`, save `providers` as-is
    to `tracker/data/capabilities.json` (with `savedAt`). The snapshot keeps

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { postComment, sendToCoordinator } from "./coordinator";
 import { loadConfig, saveConfig, MODEL_ROLES, type CohorsConfig, type ModelRole } from "./config";
 import { getDataDir, Store, withWriteLock } from "./data";
+import { requestOnboarding } from "./onboarding";
 import { parseSnapshot } from "./routing";
 import {
   buildOverview,
@@ -193,13 +194,31 @@ export async function startServer(options: {
           if (role !== undefined && !MODEL_ROLES.includes(role as ModelRole)) {
             return json({ error: `unknown role: ${role}` }, 400);
           }
-          const scope = role ? `role "${role}"` : "all roles";
-          const result = await sendToCoordinator(
-            getDataDir(),
+          const scope = role ?? "global";
+          const directory = getDataDir();
+          // Durable first: the board server is not a provider thread run,
+          // so direct T3 sends are unreliable (parent_not_active). The
+          // dux picks queued requests up at session start / catch-up.
+          const queue = requestOnboarding(directory, {
+            scope,
+            source: "board-settings",
+          });
+          // Best-effort wake: if the coordinator is reachable, nudge it.
+          const sent = await sendToCoordinator(
+            directory,
             `[cohors board] Rex requested model onboarding retrigger for ${scope}. ` +
               `Start the onboarding interview for ${scope} per cos/roles/dux/SKILL.md.`,
           );
-          return json({ ok: "to" in result, result });
+          const delivered = "to" in sent;
+          return json({
+            ok: true,
+            queued: true,
+            delivered,
+            pending: queue.length,
+            note: delivered
+              ? undefined
+              : "Queued durably — the dux will pick it up at next session start or catch-up.",
+          });
         }
         if (url.pathname === "/api/board") {
           return json(await boardData(url.searchParams.get("project") ?? undefined));

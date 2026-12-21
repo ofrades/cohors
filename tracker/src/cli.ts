@@ -30,6 +30,7 @@ import {
   formatShow,
 } from "./format";
 import { agentContext, commentIdentity } from "./identity";
+import { clearOnboarding, pendingOnboarding } from "./onboarding";
 import { overviewFor } from "./overview";
 import { buildWorkflowModels } from "./routing";
 import { isTaskPriority, isTaskStatus, type TaskPriority } from "./types";
@@ -227,6 +228,8 @@ Usage:
   home-tasks resolve-models
                     build the dux workflow payload's "models" fragment from
                     config.json routing (filled by onboarding / Settings)
+  home-tasks onboarding pending   list queued onboarding requests
+  home-tasks onboarding clear [--scope ROLE]   clear after the interview
   home-tasks serve [--port 4680] [--open] [--tailscale]
   home-tasks open [KEY] [--port 4680]
   home-tasks init
@@ -332,6 +335,39 @@ async function main(): Promise<void> {
       }
       console.log(JSON.stringify({ models }, null, 2));
       return;
+    }
+
+    case "onboarding": {
+      // Durable onboarding request queue. The dux checks `pending` at
+      // session start / catch-up, runs the interview, then `clear`s.
+      const sub = positional[1] ?? "pending";
+      const directory = getDataDir();
+      if (sub === "pending") {
+        const queue = pendingOnboarding(directory);
+        if (asJson) {
+          console.log(JSON.stringify(queue, null, 2));
+        } else if (queue.length === 0) {
+          console.log("No pending onboarding requests.");
+        } else {
+          for (const req of queue) {
+            console.log(
+              `${req.scope} — requested ${req.requestedAt} via ${req.source}`,
+            );
+          }
+        }
+        return;
+      }
+      if (sub === "clear") {
+        const scope = text(flags, "scope");
+        const remaining = clearOnboarding(directory, scope);
+        console.log(
+          scope
+            ? `Cleared onboarding requests for "${scope}". ${remaining.length} remaining.`
+            : "Cleared all onboarding requests.",
+        );
+        return;
+      }
+      throw new Error(`Unknown onboarding subcommand: ${sub} (expected pending|clear)`);
     }
 
     case "create": {

@@ -28,17 +28,25 @@ T3 Code watches `~/.t3/workflows/` and reloads on change.
 
 ## Configuration
 
-Set environment variables (see `.env.example`):
+**Install-time paths** (`.env`, set once):
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `TRACKER_CLI_PATH` | `./tracker/src/cli.ts` | Path to tracker CLI |
 | `COS_ROOT` | `./cos` | Path to cos/ directory |
-| `DUX_ROTATION_THRESHOLD` | `5` | Tasks before dux rotation required |
-| `PRAEFECTUS_ROTATION_THRESHOLD` | `1` | Tasks per praefectus thread |
+| `WORKSPACE_ROOT` | `.` | Root for resolving config.json |
+
+**Runtime thresholds** — read from `tracker/data/config.json` (editable via
+the board's Settings page), with env vars as override:
+
+| Setting | Env var override | Default | Description |
+|---------|-----------------|---------|-------------|
+| Dux rotation threshold | `DUX_ROTATION_THRESHOLD` | `5` | Tasks before dux rotation required |
+| Praefectus rotation | `PRAEFECTUS_ROTATION_THRESHOLD` | `1` | Tasks per praefectus thread |
+| Default base ref | `DEFAULT_BASE_REF` | `main` | Git ref for worktrees |
 
 ## Requirements
 
 - T3 Code with Workflows enabled (Settings → Labs → Workflows)
 - Bun runtime
-- Node built-ins available in workflow sandbox (`node:child_process`)
+- Node built-ins available in workflow sandbox (`node:child_process`, `node:fs`)

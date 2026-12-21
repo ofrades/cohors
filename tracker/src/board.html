@@ -393,6 +393,7 @@
     </div>
     <button class="button ghost" id="toggleDone" type="button">Show done</button>
     <button class="button ghost" id="manageProjects" type="button">Projects</button>
+    <button class="button ghost" id="openSettings" type="button">Settings</button>
     <button class="button primary" id="newTask" type="button">New task</button>
   </div>
 </header>
@@ -490,6 +491,82 @@
     <div class="modal-actions">
       <button class="button ghost" id="cancelProjects" type="button">Close</button>
       <button class="button primary" id="createProject" type="button">Add project</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="settingsModal">
+  <div class="modal-card">
+    <h2>Settings</h2>
+    <div class="section">
+      <div class="section-title">Workflow</div>
+      <div class="row">
+        <div class="field">
+          <label for="cfgDuxRotation">Dux rotation threshold</label>
+          <input class="input" id="cfgDuxRotation" type="number" min="1" max="100">
+        </div>
+        <div class="field">
+          <label for="cfgPraefectusRotation">Praefectus rotation</label>
+          <input class="input" id="cfgPraefectusRotation" type="number" min="1" max="100">
+        </div>
+      </div>
+      <div class="field">
+        <label for="cfgBaseRef">Default base ref</label>
+        <input class="input" id="cfgBaseRef" autocomplete="off" placeholder="main">
+      </div>
+    </div>
+    <div class="section">
+      <div class="section-title">Board</div>
+      <div class="field">
+        <label for="cfgRefresh">Refresh interval (seconds)</label>
+        <input class="input" id="cfgRefresh" type="number" min="5" max="300">
+      </div>
+    </div>
+    <div class="section">
+      <div class="section-title">Routing preferences</div>
+      <p style="color:var(--faint);font-size:10px;margin:0 0 8px;line-height:1.5">
+        Preferred provider family per role band. Actual provider setup is managed in T3 Code.
+      </p>
+      <div class="row">
+        <div class="field">
+          <label for="cfgRouteMiles">Miles / Explorator</label>
+          <select class="select" id="cfgRouteMiles">
+            <option value="fast">fast</option>
+            <option value="independent">independent</option>
+            <option value="frontier">frontier</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="cfgRouteQuaesitor">Quaesitor / Provocator</label>
+          <select class="select" id="cfgRouteQuaesitor">
+            <option value="fast">fast</option>
+            <option value="independent">independent</option>
+            <option value="frontier">frontier</option>
+          </select>
+        </div>
+      </div>
+      <div class="row">
+        <div class="field">
+          <label for="cfgRouteDux">Dux</label>
+          <select class="select" id="cfgRouteDux">
+            <option value="fast">fast</option>
+            <option value="independent">independent</option>
+            <option value="frontier">frontier</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="cfgRoutePraefectus">Praefectus</label>
+          <select class="select" id="cfgRoutePraefectus">
+            <option value="fast">fast</option>
+            <option value="independent">independent</option>
+            <option value="frontier">frontier</option>
+          </select>
+        </div>
+      </div>
+    </div>
+    <div class="modal-actions">
+      <button class="button ghost" id="cancelSettings" type="button">Cancel</button>
+      <button class="button primary" id="saveSettings" type="button">Save</button>
     </div>
   </div>
 </div>
@@ -1105,10 +1182,67 @@ async function deleteProject(prefix) {
   }
 }
 
+// ─── Settings ──────────────────────────────────────────────────────────────
+
+async function openSettings() {
+  try {
+    const config = await api("/api/config");
+    $("cfgDuxRotation").value = config.duxRotationThreshold;
+    $("cfgPraefectusRotation").value = config.praefectusRotationThreshold;
+    $("cfgBaseRef").value = config.defaultBaseRef;
+    $("cfgRefresh").value = config.boardRefreshSeconds;
+    $("cfgRouteMiles").value = config.routing.miles;
+    $("cfgRouteQuaesitor").value = config.routing.quaesitor;
+    $("cfgRouteDux").value = config.routing.dux;
+    $("cfgRoutePraefectus").value = config.routing.praefectus;
+    $("settingsModal").classList.add("open");
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+function closeSettings() {
+  $("settingsModal").classList.remove("open");
+}
+
+async function saveSettings() {
+  const body = {
+    duxRotationThreshold: Number($("cfgDuxRotation").value) || 5,
+    praefectusRotationThreshold: Number($("cfgPraefectusRotation").value) || 1,
+    defaultBaseRef: $("cfgBaseRef").value.trim() || "main",
+    boardRefreshSeconds: Number($("cfgRefresh").value) || 30,
+    routing: {
+      miles: $("cfgRouteMiles").value,
+      explorator: $("cfgRouteMiles").value,
+      quaesitor: $("cfgRouteQuaesitor").value,
+      provocator: $("cfgRouteQuaesitor").value,
+      dux: $("cfgRouteDux").value,
+      praefectus: $("cfgRoutePraefectus").value,
+    },
+  };
+  try {
+    await api("/api/config", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    closeSettings();
+    toast("Settings saved");
+    // Apply refresh interval immediately.
+    clearInterval(refreshTimer);
+    refreshTimer = setInterval(() => {
+      if (!state.task) loadBoard(state.project).catch(() => {});
+    }, body.boardRefreshSeconds * 1000);
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
 $("closeDrawer").addEventListener("click", closeDrawer);
 $("scrim").addEventListener("click", closeDrawer);
 $("newTask").addEventListener("click", openModal);
 $("manageProjects").addEventListener("click", openProjects);
+$("openSettings").addEventListener("click", openSettings);
 $("cancelProjects").addEventListener("click", closeProjects);
 $("createProject").addEventListener("click", createProject);
 $("projectsModal").addEventListener("click", (event) => {
@@ -1119,6 +1253,11 @@ $("projectPrefix").addEventListener("input", (event) => {
 });
 $("cancelNew").addEventListener("click", closeModal);
 $("createNew").addEventListener("click", createTask);
+$("cancelSettings").addEventListener("click", closeSettings);
+$("saveSettings").addEventListener("click", saveSettings);
+$("settingsModal").addEventListener("click", (event) => {
+  if (event.target === $("settingsModal")) closeSettings();
+});
 $("modal").addEventListener("click", (event) => {
   if (event.target === $("modal")) closeModal();
 });
@@ -1140,6 +1279,7 @@ document.addEventListener("keydown", (event) => {
     closeDrawer();
     closeModal();
     closeProjects();
+    closeSettings();
   }
 });
 $("newTitle").addEventListener("keydown", (event) => {
@@ -1148,14 +1288,28 @@ $("newTitle").addEventListener("keydown", (event) => {
 
 $("toggleDone").textContent = state.showDone ? "Hide done" : "Show done";
 const initialTask = new URLSearchParams(location.search).get("task");
+
+let refreshTimer = null;
+function startRefreshTimer(seconds) {
+  if (refreshTimer) clearInterval(refreshTimer);
+  refreshTimer = setInterval(() => {
+    if (!state.task) loadBoard(state.project).catch(() => {});
+  }, seconds * 1000);
+}
+
 loadBoard(state.project)
-  .then(() => {
+  .then(async () => {
     if (initialTask) openTask(initialTask);
+    // Load configured refresh interval.
+    try {
+      const config = await api("/api/config");
+      startRefreshTimer(config.boardRefreshSeconds || 30);
+    } catch {
+      startRefreshTimer(30);
+    }
   })
   .catch((error) => toast(error.message));
-setInterval(() => {
-  if (!state.task) loadBoard(state.project).catch(() => {});
-}, 30000);
+
 </script>
 </body>
 </html>

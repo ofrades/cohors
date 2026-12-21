@@ -73,10 +73,12 @@ cos/                          Coordination system
 tracker/                      Task tracker (CLI + board UI)
 ├── src/
 │   ├── cli.ts                Task CRUD, comments, status guards
+│   ├── config.ts             Runtime config (read/write config.json)
 │   ├── data.ts               Storage layer with rigor extraction
 │   ├── types.ts              Task, Comment, TaskSummary types
 │   ├── guards.ts             Status transition guards
-│   ├── board.html            Real-time board UI
+│   ├── board.html            Real-time board UI + settings page
+│   ├── serve.ts              HTTP server + API routes
 │   └── overview.ts           Campaign overview
 └── test/                     96 tests
 ```
@@ -87,6 +89,7 @@ tracker/                      Task tracker (CLI + board UI)
 
 - [T3 Code](https://github.com/t3dotgg/t3code) with workflows enabled (Labs)
 - [Bun](https://bun.sh) runtime
+- [Tailscale](https://tailscale.com) (optional — for remote board access via `tailscale serve`)
 
 ### Setup
 
@@ -146,15 +149,39 @@ bun run tracker/src/cli.ts update PROJ-1 --status in_review --force
 
 ## Configuration
 
-All paths are configurable via environment variables:
+Config has two layers:
+
+**Install-time** (`.env`, set once during setup):
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `TRACKER_CLI_PATH` | `./tracker/src/cli.ts` | Path to tracker CLI |
-| `WORKSPACE_ROOT` | `~` | Root for relative paths |
+| `WORKSPACE_ROOT` | `.` | Root for relative paths |
 | `COS_ROOT` | `./cos` | Path to cos/ directory |
 
-See `.env.example` for a template.
+**Runtime** (editable via the board's **Settings** page, stored in `tracker/data/config.json`):
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| Dux rotation threshold | `5` | Tasks before dux context rotation is required |
+| Praefectus rotation | `1` | Tasks per praefectus thread (1 = fresh per task) |
+| Default base ref | `main` | Git ref for worktree creation |
+| Board refresh interval | `30s` | Auto-refresh interval for the board UI |
+| Routing preferences | see settings | Preferred provider family per role band |
+
+Environment variables (`DUX_ROTATION_THRESHOLD`, `PRAEFECTUS_ROTATION_THRESHOLD`, `DEFAULT_BASE_REF`) override file config values. The workflow reads `config.json` at startup.
+
+### Board UI
+
+```bash
+# Local only
+bun run tracker/src/cli.ts serve --port 4680 --open
+
+# Exposed on your tailnet (requires Tailscale)
+bun run tracker/src/cli.ts serve --port 4680 --tailscale
+```
+
+The board shows live task status, agent threads, and provides a Settings page for runtime config.
 
 ## Design Principles
 

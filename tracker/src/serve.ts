@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { postComment } from "./coordinator";
+import { loadConfig, saveConfig, type CohorsConfig } from "./config";
 import { getDataDir, Store, withWriteLock } from "./data";
 import {
   buildOverview,
@@ -161,6 +162,16 @@ export async function startServer(options: {
         }
         if (url.pathname === "/api/health") {
           return json({ ok: true, service: "home-tasks" });
+        }
+        if (url.pathname === "/api/config" && request.method === "GET") {
+          return json(loadConfig(getDataDir()));
+        }
+        if (url.pathname === "/api/config" && request.method === "PUT") {
+          if (!fromBoardPage(request)) {
+            return json({ error: "Config changes must come from the board page." }, 403);
+          }
+          const body = (await request.json()) as Partial<CohorsConfig>;
+          return json(saveConfig(getDataDir(), body));
         }
         if (url.pathname === "/api/board") {
           return json(await boardData(url.searchParams.get("project") ?? undefined));

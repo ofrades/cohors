@@ -1,4 +1,6 @@
 import { execFile } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -6,20 +8,61 @@ const execFileAsync = promisify(execFile);
 const { workflow, agent, ask, step, within, title, stop, store } = T3;
 
 // ─── Configuration ──────────────────────────────────────────────────────────
-// All paths configurable via environment variables. See .env.example.
+// Install-time paths come from env vars (set once in .env).
+// Runtime thresholds are read from tracker/data/config.json (editable via
+// the board's Settings page), with env vars taking precedence.
 const TRACKER_CLI_PATH = process.env.TRACKER_CLI_PATH ?? "./tracker/src/cli.ts";
 const COS_ROOT = process.env.COS_ROOT ?? "./cos";
 const WORKSPACE_ROOT = process.env.WORKSPACE_ROOT ?? ".";
 
+interface FileConfig {
+  duxRotationThreshold?: number;
+  praefectusRotationThreshold?: number;
+  defaultBaseRef?: string;
+}
+
+function loadFileConfig(): FileConfig {
+  const path = join(WORKSPACE_ROOT, "tracker", "data", "config.json");
+  if (!existsSync(path)) return {};
+  try {
+    return JSON.parse(readFileSync(path, "utf8")) as FileConfig;
+  } catch {
+    return {};
+  }
+}
+
+const fileConfig = loadFileConfig();
+
+function resolveNumber(
+  envVar: string,
+  fileValue: number | undefined,
+  fallback: number,
+): number {
+  const env = process.env[envVar];
+  if (env !== undefined) {
+    const parsed = Number(env);
+    if (!Number.isNaN(parsed) && parsed > 0) return parsed;
+  }
+  return fileValue ?? fallback;
+}
+
 // ─── Rotation enforcement ─────────────────────────────────────────────────
-const ROTATION_THRESHOLD = Number(process.env.DUX_ROTATION_THRESHOLD ?? "5");
+const ROTATION_THRESHOLD = resolveNumber(
+  "DUX_ROTATION_THRESHOLD",
+  fileConfig.duxRotationThreshold,
+  5,
+);
 const rotationCounter = store.entry("dux/tasks-since-rotation", Schema.Number);
 const rotationRequired = store.entry("dux/rotation-required", Schema.Boolean);
 
 // ─── Praefectus thread tracking ───────────────────────────────────────────
 // Fresh thread per task (threshold = 1). Store tracks latest thread ID per
 // project for audit. Set higher for thread reuse across tasks.
-const PRAEFECTUS_ROTATION_THRESHOLD = Number(process.env.PRAEFECTUS_ROTATION_THRESHOLD ?? "1");
+const PRAEFECTUS_ROTATION_THRESHOLD = resolveNumber(
+  "PRAEFECTUS_ROTATION_THRESHOLD",
+  fileConfig.praefectusRotationThreshold,
+  1,
+);
 
 const PraefectusThreadInfo = Schema.Struct({
   threadId: Schema.String,

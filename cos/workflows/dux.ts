@@ -522,7 +522,7 @@ When finished, call t3_submit_output with JSON matching this shape:
 export default workflow(
   "dux",
   {
-    version: 17,
+    version: 18,
     payload: DuxPayload,
     returns: DuxResult,
     concurrency: 4,
@@ -1062,7 +1062,7 @@ export default workflow(
     // Pushes the reviewed commit to the target on origin. The remote refuses
     // a non-fast-forward, so nothing unreviewed lands and nothing is rewritten.
     const merged = yield* step(
-      "merge",
+      "land",
       { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String, head: Schema.String }) },
       Effect.tryPromise(() =>
         landOnTarget(report.worktree, mergeTarget, report.head, payload.spec.verifyCommand),

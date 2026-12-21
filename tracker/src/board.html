@@ -372,6 +372,62 @@
   @media (prefers-reduced-motion: reduce) {
     .comment, .drawer, .scrim, .toast, .card, .button { transition: none; }
   }
+  /* Settings modal layout (scoped: #modal and #projectsModal keep 520px) */
+  #settingsModal .modal-card { width: min(1200px, 100%); max-height: calc(100vh - 36px); }
+  #settingsModal .settings-top { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 1fr); gap: 0 9px; }
+  #settingsModal .settings-fields { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 9px; }
+  #settingsModal .routing-row {
+    display: grid;
+    grid-template-columns: 112px 140px 292px minmax(0, 1fr) 28px;
+    grid-template-areas: "role provider model opts retrigger";
+    align-items: center;
+    gap: 6px 10px;
+    padding: 5px 0;
+    border-top: 1px solid var(--line);
+  }
+  #settingsModal .routing-role { grid-area: role; color: var(--bright); font-size: 11px; white-space: nowrap; }
+  #settingsModal .routing-provider { grid-area: provider; min-width: 0; }
+  #settingsModal .routing-model { grid-area: model; min-width: 0; }
+  #settingsModal .routing-opts {
+    grid-area: opts;
+    display: grid;
+    grid-template-columns: 184px 152px 188px;
+    gap: 6px 10px;
+    min-width: 0;
+  }
+  #settingsModal .routing-opt { display: flex; align-items: center; gap: 4px; min-width: 0; color: var(--faint); font-size: 9px; white-space: nowrap; }
+  #settingsModal .routing-opt .select { flex: 1; min-width: 0; padding: 3px 5px; }
+  #settingsModal .select.is-unset { color: var(--faint); border-style: dashed; border-color: var(--line); }
+  #settingsModal .select.is-unset:focus { border-color: var(--accent); }
+  #settingsModal .select option { color: var(--bright); background: var(--bg); }
+  #settingsModal .routing-retrigger { grid-area: retrigger; padding: 3px 0; font-size: 9px; }
+  @media (max-width: 1239px) {
+    #settingsModal .routing-row {
+      grid-template-columns: 112px 140px minmax(0, 1fr) 28px;
+      grid-template-areas:
+        "role provider model retrigger"
+        ".    opts     opts  opts";
+    }
+    #settingsModal .routing-opts:empty { display: none; }
+  }
+  @media (max-width: 1000px) {
+    #settingsModal .settings-top { grid-template-columns: minmax(0, 1fr); }
+  }
+  @media (max-width: 760px) {
+    #settingsModal .modal-card { max-height: calc(100vh - 18px); }
+    #settingsModal .settings-fields { grid-template-columns: minmax(0, 1fr); }
+    #settingsModal .settings-top .section + .section { margin-top: 4px; }
+    #settingsModal .routing-row {
+      grid-template-columns: minmax(0, 1fr) 28px;
+      grid-template-areas:
+        "role     retrigger"
+        "provider provider"
+        "model    model"
+        "opts     opts";
+    }
+    #settingsModal .routing-opts { display: flex; flex-wrap: wrap; }
+    #settingsModal .routing-opts:empty { display: none; }
+  }
 </style>
 </head>
 <body>
@@ -498,28 +554,30 @@
 <div class="modal" id="settingsModal">
   <div class="modal-card">
     <h2>Settings</h2>
-    <div class="section">
-      <div class="section-title">Workflow</div>
-      <div class="row">
-        <div class="field">
-          <label for="cfgDuxRotation">Dux rotation threshold</label>
-          <input class="input" id="cfgDuxRotation" type="number" min="1" max="100">
-        </div>
-        <div class="field">
-          <label for="cfgPraefectusRotation">Praefectus rotation</label>
-          <input class="input" id="cfgPraefectusRotation" type="number" min="1" max="100">
+    <div class="settings-top">
+      <div class="section">
+        <div class="section-title">Workflow</div>
+        <div class="settings-fields">
+          <div class="field">
+            <label for="cfgDuxRotation">Dux rotation threshold</label>
+            <input class="input" id="cfgDuxRotation" type="number" min="1" max="100">
+          </div>
+          <div class="field">
+            <label for="cfgPraefectusRotation">Praefectus rotation</label>
+            <input class="input" id="cfgPraefectusRotation" type="number" min="1" max="100">
+          </div>
+          <div class="field">
+            <label for="cfgBaseRef">Default base ref</label>
+            <input class="input" id="cfgBaseRef" autocomplete="off" placeholder="main">
+          </div>
         </div>
       </div>
-      <div class="field">
-        <label for="cfgBaseRef">Default base ref</label>
-        <input class="input" id="cfgBaseRef" autocomplete="off" placeholder="main">
-      </div>
-    </div>
-    <div class="section">
-      <div class="section-title">Board</div>
-      <div class="field">
-        <label for="cfgRefresh">Refresh interval (seconds)</label>
-        <input class="input" id="cfgRefresh" type="number" min="5" max="300">
+      <div class="section">
+        <div class="section-title">Board</div>
+        <div class="field">
+          <label for="cfgRefresh">Refresh interval (seconds)</label>
+          <input class="input" id="cfgRefresh" type="number" min="5" max="300">
+        </div>
       </div>
     </div>
     <div class="section">
@@ -541,7 +599,7 @@
       </div>
       <p style="color:var(--faint);font-size:9px;margin:6px 0 0;line-height:1.5">
         Retrigger notifies the dux coordinator thread, which starts the interview.
-        Per-role retrigger buttons sit next to each role below.
+        The ↻ button at the end of each row retriggers that role only.
       </p>
     </div>
     <div class="modal-actions">
@@ -1229,22 +1287,22 @@ function renderRoutingRoles() {
     const model = models.find((m) => sel && m.id === sel.model);
     const optionFields = (model && model.options ? model.options : []).map((opt) => {
       const current = sel && sel.options ? sel.options[opt.id] : (opt.default ?? "");
+      const unset = !(opt.values || []).some((v) => String(v) === String(current));
       const values = (opt.values || []).map((v) =>
         `<option value="${esc(String(v))}" ${String(current) === String(v) ? "selected" : ""}>${esc(String(v))}</option>`
       ).join("");
-      return `<span style="display:inline-flex;align-items:center;gap:4px">
-        <label style="color:var(--faint);font-size:9px">${esc(opt.id)}</label>
-        <select class="select" style="width:auto;padding:3px 5px" data-role="${role}" data-option="${esc(opt.id)}">
-          <option value="">—</option>${values}
+      return `<label class="routing-opt">${esc(opt.id)}
+        <select class="select${unset ? " is-unset" : ""}" data-role="${role}" data-option="${esc(opt.id)}">
+          <option value="">unset</option>${values}
         </select>
-      </span>`;
+      </label>`;
     }).join("");
-    return `<div style="display:flex;align-items:center;gap:6px;padding:5px 0;border-top:1px solid var(--line);flex-wrap:wrap">
-      <span style="min-width:130px;font-size:11px;color:var(--bright)">${label}</span>
-      <select class="select" style="width:auto;max-width:180px" data-role="${role}" data-kind="provider" ${hasSnapshot ? "" : "disabled"}>${providerOpts}</select>
-      <select class="select" style="width:auto;max-width:180px" data-role="${role}" data-kind="model" ${sel ? "" : "disabled"}>${modelOpts}</select>
-      ${optionFields}
-      <button class="button ghost" style="padding:3px 6px;font-size:9px;margin-left:auto" data-retrigger-role="${role}" type="button" title="Retrigger onboarding for ${role}">↻</button>
+    return `<div class="routing-row">
+      <span class="routing-role">${label}</span>
+      <select class="select routing-provider${provider ? "" : " is-unset"}" aria-label="${role} provider" data-role="${role}" data-kind="provider" ${hasSnapshot ? "" : "disabled"}>${providerOpts}</select>
+      <select class="select routing-model${model ? "" : " is-unset"}" aria-label="${role} model" data-role="${role}" data-kind="model" ${sel ? "" : "disabled"}>${modelOpts}</select>
+      <div class="routing-opts">${optionFields}</div>
+      <button class="button ghost routing-retrigger" data-retrigger-role="${role}" type="button" title="Retrigger onboarding for ${role}" aria-label="Retrigger onboarding for ${role}">↻</button>
     </div>`;
   }).join("");
 
@@ -1283,6 +1341,7 @@ function renderRoutingRoles() {
       sel.options = sel.options || {};
       if (el.value === "") delete sel.options[el.dataset.option];
       else sel.options[el.dataset.option] = el.value;
+      el.classList.toggle("is-unset", el.value === "");
       checkIndependenceWarning();
     });
   });

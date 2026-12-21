@@ -261,13 +261,69 @@ async function resolveMergeTarget(repoPath: string, explicit: string | undefined
 }
 
 /**
+ * Land the verified head on the target. If the target moved (parallel runs),
+ * rebase, re-run the full verify on the new head, and only then push. Pushes
+ * skip hooks: the pushed commit is exactly one that passed verify. A conflict
+ * or a failed verify stops for the dux; nothing is ever force-pushed.
+ */
+async function landOnTarget(
+  worktree: string,
+  target: string,
+  head: string,
+  verifyCommand: string,
+): Promise<{ ok: boolean; detail: string; head: string }> {
+  let current = head;
+  let rebased = false;
+  let lastError = "";
+  // Re-check after a slow verify: the target can move again meanwhile.
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      await git(worktree, ["fetch", "origin", target]);
+      const behind = await git(worktree, ["rev-list", "--count", `${current}..origin/${target}`]);
+      if (behind !== "0") {
+        if ((await git(worktree, ["rev-parse", "HEAD"])) !== current) {
+          return { ok: false, detail: `worktree ${worktree} is no longer at ${current}`, head: current };
+        }
+        try {
+          await git(worktree, ["rebase", `origin/${target}`]);
+        } catch {
+          await git(worktree, ["rebase", "--abort"]).catch(() => "");
+          return { ok: false, detail: `rebase onto origin/${target} conflicts`, head: current };
+        }
+        current = await git(worktree, ["rev-parse", "HEAD"]);
+        rebased = true;
+        const verify = await runVerifyCommand(worktree, verifyCommand);
+        if (!verify.passed) {
+          return {
+            ok: false,
+            detail: `verify failed after rebase onto origin/${target} (${current}):\n${verify.output.slice(-800)}`,
+            head: current,
+          };
+        }
+      }
+      await git(worktree, ["push", "--no-verify", "origin", `${current}:refs/heads/${target}`]);
+      return {
+        ok: true,
+        detail:
+          `${target} fast-forwarded to ${current}` +
+          (rebased ? ` (rebased from ${head.slice(0, 10)} and re-verified)` : ""),
+        head: current,
+      };
+    } catch (error) {
+      lastError = String((error as Error).message ?? error).slice(0, 500);
+    }
+  }
+  return { ok: false, detail: lastError || `origin/${target} kept moving`, head: current };
+}
+
+/**
  * After a merge: remove every clean worktree of this repo sitting at the merged
  * head (praefectus and reviewers), delete their local branches, and delete the
  * feature branch on origin. Dirty or diverged worktrees are kept and reported.
  */
 async function cleanupAfterMerge(
   repoPath: string,
-  head: string,
+  heads: string[],
   branch: string,
 ): Promise<string[]> {
   const notes: string[] = [];
@@ -279,7 +335,7 @@ async function cleanupAfterMerge(
     return { path, at, ref };
   });
   for (const entry of entries) {
-    if (!entry.path || entry.at !== head || entry.path === repoPath) continue;
+    if (!entry.path || !heads.includes(entry.at ?? "") || entry.path === repoPath) continue;
     const dirty = await git(entry.path, ["status", "--porcelain"], 60_000).catch(() => "?");
     if (dirty) {
       notes.push(`kept ${entry.path} (uncommitted changes)`);
@@ -466,7 +522,7 @@ When finished, call t3_submit_output with JSON matching this shape:
 export default workflow(
   "dux",
   {
-    version: 16,
+    version: 17,
     payload: DuxPayload,
     returns: DuxResult,
     concurrency: 4,
@@ -1007,25 +1063,10 @@ export default workflow(
     // a non-fast-forward, so nothing unreviewed lands and nothing is rewritten.
     const merged = yield* step(
       "merge",
-      { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }) },
-      Effect.tryPromise(async () => {
-        try {
-          await git(report.worktree, ["fetch", "origin", mergeTarget]);
-          await git(report.worktree, ["merge-base", "--is-ancestor", `origin/${mergeTarget}`, report.head]);
-        } catch {
-          return {
-            ok: false,
-            detail: `origin/${mergeTarget} has moved past the branch base; rebase needed before merge`,
-          };
-        }
-        try {
-          // The head was fully verified above; hooks would repeat that check.
-          await git(report.worktree, ["push", "--no-verify", "origin", `${report.head}:refs/heads/${mergeTarget}`]);
-          return { ok: true, detail: `${mergeTarget} fast-forwarded to ${report.head}` };
-        } catch (error) {
-          return { ok: false, detail: String((error as Error).message ?? error).slice(0, 500) };
-        }
-      }),
+      { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String, head: Schema.String }) },
+      Effect.tryPromise(() =>
+        landOnTarget(report.worktree, mergeTarget, report.head, payload.spec.verifyCommand),
+      ),
     );
 
     if (!merged.ok) {
@@ -1044,7 +1085,7 @@ export default workflow(
       "cleanup",
       { returns: Schema.Array(Schema.String) },
       Effect.tryPromise(() =>
-        cleanupAfterMerge(payload.repoPath, report.head, report.branch).catch((error: unknown) => [
+        cleanupAfterMerge(payload.repoPath, [report.head, merged.head], report.branch).catch((error: unknown) => [
           `cleanup failed: ${String((error as Error)?.message ?? error)}`,
         ]),
       ),

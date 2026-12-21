@@ -18,7 +18,8 @@ Gate 3: Workflow verify in the praefectus worktree at the reported head
 Gate 4: Quaesitor review (medium+high) — own worktree at the head
 Gate 5: Provocator adversarial pass (high) — own worktree at the head
 Gate 6: Workflow sets in_review (notifies the dux); rex merge ask only if mergeApproval = "ask"
-Gate 7: Merge — fast-forward push of exactly the reviewed head to the target
+Gate 7: Merge — fast-forward push of the verified head; if the target moved,
+        rebase, re-run verify, then push (conflict or failed verify stops)
 ```
 
 The dux relays the merge ask to the rex in chat and answers it with

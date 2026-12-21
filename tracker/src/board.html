@@ -1,0 +1,1161 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Home Tasks</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0e0e14;
+    --panel: #13141c;
+    --panel-2: #1a1b26;
+    --raised: #24283b;
+    --selection: #292e42;
+    --line: #292e42;
+    --line-strong: #414868;
+    --text: #c0caf5;
+    --bright: #c0caf5;
+    --muted: #a9b1d6;
+    --faint: #565f89;
+    --accent: #7aa2f7;
+    --accent-ink: #0e0e14;
+    --red: #f7768e;
+    --orange: #ff9e64;
+    --yellow: #e0af68;
+    --blue: #7aa2f7;
+    --purple: #bb9af7;
+    --green: #9ece6a;
+    --cyan: #0db9d7;
+    --shadow: 0 24px 80px rgba(0, 0, 0, .55);
+    --mono: "JetBrainsMono Nerd Font", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: var(--line-strong) var(--bg); }
+  *::-webkit-scrollbar { width: 8px; height: 8px; }
+  *::-webkit-scrollbar-track { background: var(--bg); }
+  *::-webkit-scrollbar-thumb { background: var(--line-strong); border: 2px solid var(--bg); border-radius: 6px; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    padding-bottom: 31px;
+    background: radial-gradient(1000px 420px at 12% -12%, rgba(122, 162, 247, .07), transparent 65%), var(--bg);
+    color: var(--text);
+    font: 12px/1.5 var(--mono);
+    -webkit-font-smoothing: antialiased;
+  }
+  ::selection { background: var(--selection); color: var(--bright); }
+  button, input, select, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  button:disabled { cursor: default; }
+  :focus-visible { outline: 1px solid var(--cyan); outline-offset: 2px; }
+  .top {
+    position: sticky;
+    top: 0;
+    z-index: 10;
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    min-height: 55px;
+    padding: 9px 14px;
+    border-bottom: 1px solid var(--line-strong);
+    background: rgba(14, 14, 20, .94);
+    backdrop-filter: blur(14px);
+  }
+  .brand { display: flex; align-items: center; gap: 9px; min-width: 178px; }
+  .mark {
+    display: grid;
+    place-items: center;
+    width: 30px;
+    height: 30px;
+    border: 1px solid var(--accent);
+    border-radius: 4px;
+    background: var(--panel-2);
+    color: var(--accent);
+    font-size: 12px;
+    font-weight: 700;
+  }
+  h1 { margin: 0; color: var(--bright); font-size: 13px; letter-spacing: .02em; font-weight: 700; }
+  .sub { color: var(--faint); font-size: 9px; letter-spacing: .1em; text-transform: uppercase; }
+  .projects { display: flex; gap: 2px; flex: 1; flex-wrap: wrap; }
+  .project {
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--muted);
+    padding: 5px 8px;
+    border-radius: 3px;
+    font-size: 11px;
+  }
+  .project:hover { color: var(--bright); background: var(--panel-2); }
+  .project.active { color: var(--accent); background: var(--selection); border-color: var(--line-strong); }
+  .project .count { color: var(--faint); margin-left: 5px; font-variant-numeric: tabular-nums; }
+  .meta { display: flex; align-items: center; gap: 6px; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 6px;
+    border: 1px solid var(--line); background: var(--panel);
+    color: var(--muted); border-radius: 3px;
+    padding: 4px 7px; font-size: 10px;
+  }
+  .badge b { color: var(--bright); font-weight: 700; font-variant-numeric: tabular-nums; }
+  .button {
+    border: 1px solid var(--line-strong);
+    background: var(--panel-2);
+    color: var(--text);
+    border-radius: 3px;
+    padding: 6px 9px;
+    font-size: 11px;
+    transition: background .15s ease, border-color .15s ease, transform .1s ease;
+  }
+  .button:hover { background: var(--selection); border-color: var(--accent); }
+  .button:active { transform: translateY(1px); }
+  .button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 700; }
+  .button.primary:hover { background: #7da6ff; }
+  .button.ghost { background: transparent; }
+  .view-switch { display: inline-flex; border: 1px solid var(--line-strong); border-radius: 3px; overflow: hidden; }
+  .view-switch button { border: 0; background: transparent; color: var(--muted); padding: 5px 8px; font-size: 11px; }
+  .view-switch button.active { background: var(--selection); color: var(--accent); }
+  .board {
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(240px, 1fr);
+    gap: 10px;
+    padding: 12px;
+    align-items: start;
+    overflow-x: auto;
+    min-height: calc(100vh - 87px);
+  }
+  .board[hidden], .overview[hidden] { display: none; }
+  .column { min-width: 0; padding: 9px; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); }
+  .column-head {
+    display: flex; align-items: baseline; justify-content: space-between;
+    padding: 0 2px 8px;
+    border-bottom: 1px solid var(--line-strong);
+    margin-bottom: 8px;
+  }
+  .column-title { font-size: 10px; letter-spacing: .09em; text-transform: uppercase; color: var(--accent); font-weight: 700; }
+  .column-count { color: var(--faint); font-size: 10px; font-variant-numeric: tabular-nums; }
+  .card {
+    width: 100%;
+    text-align: left;
+    border: 1px solid var(--line);
+    border-left: 2px solid var(--line-strong);
+    background: var(--panel-2);
+    border-radius: 3px;
+    padding: 9px;
+    margin-bottom: 7px;
+    transition: border-color .15s ease, background .15s ease;
+  }
+  .card:hover { border-color: var(--accent); border-left-color: var(--accent); background: var(--selection); }
+  .card-top { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+  .key { color: var(--cyan); font: 10px/1.3 var(--mono); letter-spacing: .02em; }
+  .pill {
+    margin-left: auto;
+    border-radius: 2px;
+    padding: 1px 5px;
+    font-size: 9px;
+    letter-spacing: .03em;
+    text-transform: uppercase;
+    border: 1px solid var(--line-strong);
+    color: var(--muted);
+    background: transparent;
+  }
+  .pill.urgent { color: var(--red); border-color: var(--red); }
+  .pill.high { color: var(--orange); border-color: var(--orange); }
+  .pill.medium { color: var(--yellow); border-color: var(--yellow); }
+  .pill.low { color: var(--blue); border-color: var(--blue); }
+  .pill.rigor-low { color: var(--faint); border-color: var(--line); }
+  .pill.rigor-medium { color: var(--yellow); border-color: var(--yellow); }
+  .pill.rigor-high { color: var(--red); border-color: var(--red); }
+  .pill.rigor::before { content: "rigor "; opacity: .6; }
+  .card-title { color: var(--bright); font-size: 12px; line-height: 1.45; margin: 0 0 7px; font-weight: 600; }
+  .card-foot { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; color: var(--faint); font-size: 9px; }
+  .label { border: 1px solid var(--line); border-radius: 2px; padding: 1px 4px; color: var(--muted); background: var(--panel); }
+  .empty { color: var(--faint); font-size: 10px; padding: 6px 2px; }
+  .overview { max-width: none; margin: 0; padding: 0; min-height: calc(100vh - 87px); }
+  .terminal-bar {
+    display: flex; align-items: center; gap: 18px;
+    min-height: 33px; padding: 6px 12px;
+    border-bottom: 1px solid var(--line-strong);
+    background: var(--panel); color: var(--muted); font-size: 11px;
+  }
+  .terminal-bar .terminal-title { color: var(--accent); font-weight: 700; }
+  .terminal-live { margin-left: auto; color: var(--faint); }
+  .terminal-live.live { color: var(--green); }
+  .swarm-layout {
+    display: grid;
+    grid-template-columns: minmax(230px, 280px) minmax(0, 1fr);
+    min-height: calc(100vh - 120px);
+    align-items: stretch;
+  }
+  .roster {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    max-height: calc(100vh - 120px);
+    border-right: 1px solid var(--line-strong);
+    background: var(--panel);
+  }
+  .terminal-head {
+    flex: none;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 7px 9px;
+    border-bottom: 1px solid var(--line-strong);
+    background: var(--panel-2);
+    color: var(--accent); font-size: 10px; font-weight: 700;
+    letter-spacing: .08em; text-transform: uppercase;
+  }
+  .terminal-head span:last-child { color: var(--faint); font-weight: 400; letter-spacing: 0; text-transform: none; }
+  .roster-note { flex: none; padding: 6px 9px; border-bottom: 1px solid var(--line); color: var(--faint); font-size: 9px; line-height: 1.45; }
+  .roster-list { min-height: 0; overflow-y: auto; }
+  .roster-row {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px;
+    width: 100%; padding: 7px 9px;
+    border: 0; border-bottom: 1px solid var(--line); border-radius: 0;
+    background: transparent; color: var(--muted); text-align: left; font-size: 10px;
+  }
+  .roster-row:hover { background: var(--selection); }
+  .roster-row:disabled:hover { background: transparent; }
+  .roster-id { display: flex; align-items: center; gap: 6px; min-width: 0; color: var(--bright); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .roster-state { color: var(--faint); font-size: 9px; text-transform: uppercase; }
+  .roster-state.running, .roster-state.starting, .roster-state.queued { color: var(--green); }
+  .roster-state.waiting, .roster-state.awaiting_coordinator, .roster-state.failed, .roster-state.interrupted { color: var(--orange); }
+  .roster-state.review { color: var(--purple); }
+  .roster-state.stalled { color: var(--yellow); }
+  .roster-state.up_next { color: var(--blue); }
+  .roster-reason { grid-column: 1 / 3; color: var(--faint); font-size: 9px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .roster-more, .roster-empty { padding: 8px 9px; color: var(--faint); font-size: 9px; line-height: 1.55; }
+  .posts { min-width: 0; display: flex; flex-direction: column; max-height: calc(100vh - 120px); background: var(--bg); }
+  .posts-scroll { min-height: 0; overflow-y: auto; padding: 0 10px 18px; }
+  .ov-group { margin-bottom: 13px; }
+  .ov-head { display: flex; align-items: baseline; gap: 9px; padding: 7px 4px 5px; border-bottom: 1px solid var(--line-strong); margin-bottom: 0; }
+  .ov-head .column-title { display: inline-flex; align-items: center; gap: 7px; }
+  .ov-head button { margin-left: auto; border: 0; background: transparent; color: var(--accent); font-size: 10px; padding: 1px 4px; }
+  .ov-row {
+    position: relative;
+    display: grid; grid-template-columns: 78px minmax(0, 1fr) auto; gap: 2px 12px; align-items: center;
+    width: 100%; text-align: left; border: 0; border-bottom: 1px solid var(--line); background: transparent;
+    padding: 7px 5px; border-radius: 0; color: var(--muted); font-size: 11px;
+  }
+  .ov-row:hover { background: var(--selection); }
+  .ov-row:focus-visible { outline-offset: -2px; }
+  .ov-row .key { align-self: start; padding-top: 2px; }
+  .ov-title { color: var(--bright); font-size: 11px; font-weight: 500; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ov-reason { font-size: 10px; color: var(--muted); white-space: nowrap; }
+  .ov-meta { grid-column: 2 / 4; display: flex; flex-wrap: wrap; gap: 5px; align-items: center; color: var(--faint); font-size: 9px; }
+  .post-time { color: var(--faint); }
+  .chip {
+    display: inline-flex; align-items: center; gap: 5px; max-width: 100%;
+    border: 1px solid var(--line); border-radius: 2px; padding: 1px 5px; background: var(--panel);
+    color: var(--muted); text-decoration: none; font-size: 9px;
+  }
+  a.chip:hover { border-color: var(--accent); color: var(--bright); }
+  .chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 320px; }
+  .dot { width: 6px; height: 6px; border-radius: 50%; flex: none; display: inline-block; background: var(--faint); }
+  .dot.awaiting_coordinator, .dot.waiting, .dot.failed, .dot.interrupted { background: var(--orange); }
+  .dot.review { background: var(--purple); }
+  .dot.running, .dot.starting, .dot.queued { background: var(--green); box-shadow: 0 0 0 3px rgba(158, 206, 106, .12); }
+  .dot.stalled { background: var(--yellow); }
+  .dot.up_next { background: var(--blue); }
+  .dot.completed { background: var(--muted); }
+  .ov-empty { color: var(--faint); font-size: 10px; padding: 7px 5px; }
+  .ov-note { color: var(--yellow); font-size: 10px; margin: 8px 4px; }
+  .ov-clear { padding: 24px 5px; color: var(--muted); font-size: 12px; }
+  .drawer {
+    position: fixed; left: 14px; right: 14px; bottom: 36px; top: auto;
+    width: auto; height: min(72vh, 780px); min-height: 320px; max-height: calc(100vh - 70px);
+    background: var(--panel); border: 1px solid var(--line-strong); border-radius: 5px;
+    box-shadow: var(--shadow); z-index: 30;
+    transform: translateY(calc(100% + 50px)); transition: transform .22s cubic-bezier(.2,.8,.2,1);
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .drawer.open { transform: translateY(0); }
+  .drawer-head { flex: none; padding: 9px 12px; border-bottom: 1px solid var(--line-strong); background: var(--panel-2); display: flex; gap: 12px; align-items: flex-start; }
+  .drawer-head h2 { margin: 3px 0 0; color: var(--bright); font-size: 14px; line-height: 1.35; font-weight: 600; }
+  .message-kicker { color: var(--accent); font-size: 10px; letter-spacing: .04em; text-transform: uppercase; }
+  .message-kicker .key { color: var(--cyan); }
+  .drawer-body { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(260px, .8fr) minmax(0, 1.2fr); overflow: hidden; }
+  .message-details { min-width: 0; min-height: 0; overflow-y: auto; padding: 12px 14px; border-right: 1px solid var(--line-strong); }
+  .message-discussion { min-width: 0; min-height: 0; overflow-y: auto; padding: 12px 14px; }
+  .drawer-close { margin-left: auto; }
+  .field { display: grid; gap: 4px; margin-bottom: 11px; }
+  .field label { color: var(--faint); font-size: 9px; letter-spacing: .09em; text-transform: uppercase; }
+  .select, .input, .textarea {
+    width: 100%; border: 1px solid var(--line-strong); background: var(--bg); color: var(--bright);
+    border-radius: 3px; padding: 7px 8px; outline: none; font-size: 11px;
+  }
+  .textarea { min-height: 68px; resize: vertical; line-height: 1.5; }
+  .select:focus, .input:focus, .textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  .row { display: flex; gap: 9px; }
+  .row > * { flex: 1; }
+  .desc { white-space: pre-wrap; color: var(--muted); font-size: 11px; line-height: 1.55; }
+  .brief-field { padding-left: 9px; border-left: 2px solid var(--accent); }
+  .section { margin-top: 15px; }
+  .section-title { display: flex; justify-content: space-between; gap: 8px; color: var(--accent); font-size: 9px; letter-spacing: .1em; text-transform: uppercase; margin-bottom: 7px; }
+  .discussion-section { margin-top: 0; }
+  .comment-list { border-top: 1px solid var(--line); }
+  .comment { position: relative; border-bottom: 1px solid var(--line); border-left: 2px solid transparent; padding: 8px 7px; transition: background .18s ease, border-color .18s ease; }
+  .comment.cited { background: var(--selection); border-left-color: var(--accent); }
+  .comment-meta { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; color: var(--faint); font-size: 9px; margin-bottom: 4px; }
+  .comment-meta b { color: var(--green); font-weight: 600; }
+  .comment-seq { border: 0; background: transparent; color: var(--accent); padding: 0; font: inherit; font-weight: 700; cursor: pointer; }
+  .comment-seq:hover, .citation:hover { text-decoration: underline; }
+  .citation { display: inline; border: 0; border-radius: 2px; background: var(--selection); color: var(--cyan); padding: 0 3px; font: inherit; line-height: inherit; cursor: pointer; }
+  .comment-body { white-space: pre-wrap; color: var(--muted); font-size: 11px; line-height: 1.55; }
+  .unread-divider { display: flex; align-items: center; gap: 8px; margin: 10px 0 6px; color: var(--green); font-size: 9px; letter-spacing: .08em; text-transform: uppercase; }
+  .unread-divider::before, .unread-divider::after { content: ""; height: 1px; background: var(--line-strong); flex: 1; }
+  .composer { position: sticky; bottom: 0; z-index: 2; margin-top: 10px; padding: 8px 0 12px; border-top: 1px solid var(--line-strong); background: var(--panel); }
+  .composer-actions { display: flex; justify-content: flex-end; margin-top: 6px; }
+  .attachment { display: flex; justify-content: space-between; gap: 10px; padding: 6px 0; border-top: 1px solid var(--line); font-size: 10px; color: var(--muted); }
+  .scrim { position: fixed; inset: 0; background: rgba(14, 14, 20, .62); backdrop-filter: blur(1px); z-index: 20; opacity: 0; pointer-events: none; transition: opacity .18s ease; }
+  .scrim.open { opacity: 1; pointer-events: auto; }
+  .toast {
+    position: fixed; bottom: 45px; left: 50%; transform: translateX(-50%) translateY(10px);
+    background: var(--raised); border: 1px solid var(--accent); color: var(--bright);
+    padding: 7px 10px; border-radius: 3px; font-size: 11px; z-index: 50;
+    opacity: 0; pointer-events: none; transition: opacity .18s ease, transform .18s ease;
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  .modal { position: fixed; inset: 0; z-index: 40; display: none; place-items: center; background: rgba(14, 14, 20, .78); padding: 18px; }
+  .modal.open { display: grid; }
+  .modal-card { width: min(520px, 100%); max-height: 84vh; overflow-y: auto; background: var(--panel); border: 1px solid var(--line-strong); border-radius: 5px; box-shadow: var(--shadow); padding: 15px; }
+  .modal-card h2 { margin: 0 0 13px; color: var(--accent); font-size: 14px; }
+  .modal-actions { display: flex; justify-content: flex-end; gap: 7px; margin-top: 14px; }
+  .project-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 0; border-top: 1px solid var(--line); }
+  .project-row:first-child { border-top: 0; }
+  .project-row b { color: var(--cyan); font-family: var(--mono); }
+  .project-row small { color: var(--faint); margin-left: 8px; }
+  .project-row .button { padding: 4px 7px; font-size: 10px; }
+  .status-dot { width: 6px; height: 6px; border-radius: 50%; display: inline-block; background: var(--faint); }
+  .status-dot.in_progress { background: var(--green); }
+  .status-dot.in_review { background: var(--purple); }
+  .key-footer {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 35;
+    min-height: 31px; display: flex; align-items: center; gap: 13px;
+    padding: 5px 11px; border-top: 1px solid var(--line-strong); background: var(--bg);
+    color: var(--faint); font-size: 9px; white-space: nowrap;
+  }
+  .key-footer kbd { font: inherit; color: var(--muted); background: var(--panel-2); border: 1px solid var(--line); border-radius: 2px; padding: 0 4px; }
+  .footer-refresh { margin-left: auto; color: var(--faint); }
+  @media (max-width: 1000px) {
+    .swarm-layout { grid-template-columns: 220px minmax(0, 1fr); }
+    .ov-row { grid-template-columns: 68px minmax(0, 1fr); }
+    .ov-reason { grid-column: 2; white-space: normal; }
+    .ov-meta { grid-column: 1 / 3; }
+    .drawer-body { grid-template-columns: minmax(230px, .75fr) minmax(0, 1.25fr); }
+  }
+  @media (max-width: 760px) {
+    .top { flex-wrap: wrap; gap: 8px; padding: 8px; }
+    .brand { min-width: 0; }
+    .meta { flex-wrap: wrap; width: 100%; }
+    .meta .badge { white-space: nowrap; }
+    .projects { order: 3; width: 100%; flex-wrap: nowrap; overflow-x: auto; }
+    .terminal-bar { flex-wrap: wrap; gap: 4px 10px; font-size: 10px; }
+    .terminal-live { width: 100%; margin-left: 0; }
+    .swarm-layout { display: block; }
+    .roster { max-height: none; border-right: 0; border-bottom: 1px solid var(--line-strong); }
+    .roster-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); max-height: 210px; }
+    .posts { max-height: none; }
+    .posts-scroll { overflow: visible; padding: 0 7px 15px; }
+    .ov-row { grid-template-columns: 64px minmax(0, 1fr); }
+    .ov-reason { grid-column: 2; white-space: normal; }
+    .ov-meta { grid-column: 1 / 3; }
+    .chip span { max-width: 62vw; }
+    .board { padding: 8px; grid-auto-columns: minmax(82vw, 1fr); }
+    .drawer { left: 0; right: 0; bottom: 31px; width: auto; height: calc(100vh - 31px); min-height: 0; max-height: none; border-radius: 0; border-left: 0; border-right: 0; }
+    .drawer-body { display: block; overflow-y: auto; }
+    .message-details { overflow: visible; border-right: 0; border-bottom: 1px solid var(--line-strong); }
+    .message-discussion { overflow: visible; }
+    .composer { position: static; }
+    .key-footer { gap: 9px; overflow-x: auto; }
+    .footer-refresh { display: none; }
+    .modal { padding: 9px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .comment, .drawer, .scrim, .toast, .card, .button { transition: none; }
+  }
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <div class="mark" aria-hidden="true">&gt;_</div>
+    <div>
+      <h1>Home Tasks</h1>
+      <div class="sub" id="projectName">Tracker</div>
+    </div>
+  </div>
+  <nav class="projects" id="projects" aria-label="Projects"></nav>
+  <div class="meta">
+    <span class="badge"><span class="dot waiting"></span><b id="needsYou">0</b> need you</span>
+    <span class="badge"><span class="dot running"></span><b id="runningCount">0</b> running</span>
+    <div class="view-switch" role="tablist" aria-label="View">
+      <button type="button" data-view="overview">Overview</button>
+      <button type="button" data-view="board">Board</button>
+    </div>
+    <button class="button ghost" id="toggleDone" type="button">Show done</button>
+    <button class="button ghost" id="manageProjects" type="button">Projects</button>
+    <button class="button primary" id="newTask" type="button">New task</button>
+  </div>
+</header>
+
+<main class="overview" id="overview"></main>
+<main class="board" id="board" hidden></main>
+
+<footer class="key-footer" aria-label="Keyboard shortcuts">
+  <span><kbd>tab</kbd> focus</span>
+  <span><kbd>enter</kbd> / <kbd>space</kbd> activate</span>
+  <span><kbd>esc</kbd> back</span>
+  <span class="footer-refresh">refresh 30s / no message open</span>
+</footer>
+
+<div class="scrim" id="scrim"></div>
+<aside class="drawer" id="drawer" aria-hidden="true" aria-label="Task message">
+  <div class="drawer-head">
+    <div>
+      <div class="message-kicker">Message / <span class="key" id="drawerKey"></span></div>
+      <h2 id="drawerTitle"></h2>
+    </div>
+    <button class="button ghost drawer-close" id="closeDrawer" type="button">esc / close</button>
+  </div>
+  <div class="drawer-body" id="drawerBody"></div>
+</aside>
+
+<div class="modal" id="modal">
+  <div class="modal-card">
+    <h2>New task</h2>
+    <div class="field">
+      <label for="newProject">Project</label>
+      <select class="select" id="newProject"></select>
+    </div>
+    <div class="field">
+      <label for="newTitle">Title</label>
+      <input class="input" id="newTitle" autocomplete="off" placeholder="What needs doing?">
+    </div>
+    <div class="row">
+      <div class="field">
+        <label for="newPriority">Priority</label>
+        <select class="select" id="newPriority">
+          <option value="none">none</option>
+          <option value="low">low</option>
+          <option value="medium">medium</option>
+          <option value="high">high</option>
+          <option value="urgent">urgent</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="newStatus">Status</label>
+        <select class="select" id="newStatus" disabled>
+          <option>backlog</option>
+        </select>
+      </div>
+    </div>
+    <div class="field">
+      <label for="newDescription">Public brief</label>
+      <textarea class="textarea" id="newDescription" placeholder="Owns: ...&#10;Must not touch: ...&#10;Done when: ..."></textarea>
+    </div>
+    <div class="modal-actions">
+      <button class="button ghost" id="cancelNew" type="button">Cancel</button>
+      <button class="button primary" id="createNew" type="button">Create task</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="projectsModal">
+  <div class="modal-card">
+    <h2>Projects</h2>
+    <div id="projectList"></div>
+    <div class="section" style="margin-top:14px">
+      <div class="section-title">Add project</div>
+      <div class="field">
+        <label for="projectName">Name</label>
+        <input class="input" id="projectName" autocomplete="off" placeholder="Project name">
+      </div>
+      <div class="row">
+        <div class="field">
+          <label for="projectPrefix">Prefix</label>
+          <input class="input" id="projectPrefix" autocomplete="off" maxlength="10" placeholder="ABC">
+        </div>
+        <div class="field">
+          <label for="projectColor">Color</label>
+          <select class="select" id="projectColor">
+            <option value="blue">blue</option>
+            <option value="green">green</option>
+            <option value="purple">purple</option>
+            <option value="orange">orange</option>
+            <option value="red">red</option>
+            <option value="gray">gray</option>
+          </select>
+        </div>
+      </div>
+    </div>
+    <div class="modal-actions">
+      <button class="button ghost" id="cancelProjects" type="button">Close</button>
+      <button class="button primary" id="createProject" type="button">Add project</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+const COLUMNS = ["backlog", "todo", "in_progress", "in_review", "done", "canceled"];
+const COLUMN_LABEL = {
+  backlog: "Backlog",
+  todo: "Todo",
+  in_progress: "In progress",
+  in_review: "In review",
+  done: "Done",
+  canceled: "Canceled"
+};
+const GROUPS = ["awaiting_coordinator", "waiting", "review", "running", "stalled", "up_next", "backlog"];
+const GROUP_LABEL = {
+  awaiting_coordinator: "Awaiting the dux 🦅",
+  waiting: "Waiting on you",
+  review: "Ready for review",
+  running: "Running",
+  stalled: "Stalled",
+  up_next: "Up next",
+  backlog: "Backlog"
+};
+const GROUP_EMPTY = {
+  waiting: "No agent is waiting on you.",
+  review: "Nothing to review.",
+  running: "No agents running."
+};
+function stored(key, fallback) {
+  try { return localStorage.getItem(key) ?? fallback; } catch { return fallback; }
+}
+function store(key, value) {
+  try { localStorage.setItem(key, value); } catch {}
+}
+const state = {
+  view: stored("home-tasks-view", "overview") === "board" ? "board" : "overview",
+  showBacklog: stored("home-tasks-show-backlog", "0") === "1",
+  data: null,
+  project: localStorage.getItem("home-tasks-project-v2") || "all",
+  showDone: localStorage.getItem("home-tasks-show-done") === "1",
+  task: null
+};
+
+const $ = (id) => document.getElementById(id);
+const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (c) => ({
+  "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+}[c]));
+
+function toast(message) {
+  const node = $("toast");
+  node.textContent = message;
+  node.classList.add("show");
+  clearTimeout(toast._timer);
+  toast._timer = setTimeout(() => node.classList.remove("show"), 2200);
+}
+
+async function api(path, options) {
+  const response = await fetch(path, options);
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || response.statusText);
+  return data;
+}
+
+function activeCount(counts) {
+  if (!counts) return 0;
+  return (counts.todo || 0) + (counts.in_progress || 0) + (counts.in_review || 0);
+}
+
+function renderProjects() {
+  const data = state.data;
+  if (!data) return;
+  let allActive = 0;
+  for (const project of data.projects) {
+    allActive += activeCount(data.project_counts ? data.project_counts[project.prefix] : null);
+  }
+  const tab = (prefix, label, count) =>
+    `<button type="button" class="project ${data.project === prefix ? "active" : ""}" data-project="${esc(prefix)}">
+      ${esc(label)} <span class="count">${count}</span>
+    </button>`;
+  $("projects").innerHTML = [
+    tab("all", "All", allActive),
+    ...data.projects.map((project) =>
+      tab(project.prefix, project.prefix, activeCount(data.project_counts ? data.project_counts[project.prefix] : null))
+    )
+  ].join("");
+  $("projects").querySelectorAll("[data-project]").forEach((button) => {
+    button.addEventListener("click", () => {
+      state.project = button.dataset.project;
+      localStorage.setItem("home-tasks-project-v2", state.project);
+      loadBoard(state.project);
+    });
+  });
+  const current = data.projects.find((project) => project.prefix === data.project);
+  $("projectName").textContent = data.project === "all"
+    ? "All projects"
+    : (current ? current.name : "Tracker");
+  const groups = data.overview ? data.overview.groups : {};
+  $("needsYou").textContent = (groups.awaiting_coordinator || []).length + (groups.waiting || []).length + (groups.review || []).length;
+  $("runningCount").textContent = (groups.running || []).length;
+}
+
+function ago(iso) {
+  const seconds = Math.max(0, (Date.now() - Date.parse(iso)) / 1000);
+  if (!isFinite(seconds)) return "";
+  if (seconds < 90) return "just now";
+  const minutes = seconds / 60;
+  if (minutes < 60) return `${Math.round(minutes)}m ago`;
+  const hours = minutes / 60;
+  if (hours < 36) return `${Math.round(hours)}h ago`;
+  return `${Math.round(hours / 24)}d ago`;
+}
+
+function threadChip(thread) {
+  const inner = `<span class="dot ${esc(thread.status)}"></span><span>${esc(thread.title || "Untitled thread")}</span>`;
+  return thread.link
+    ? `<a class="chip" href="${esc(thread.link)}" target="_blank" rel="noopener" title="${esc(thread.status)} · ${esc(thread.source)}">${inner}</a>`
+    : `<span class="chip">${inner}</span>`;
+}
+
+function prChips(threads) {
+  const seen = new Set();
+  return threads.flatMap((thread) => thread.pull_requests)
+    .filter((pr) => !seen.has(pr.url) && seen.add(pr.url))
+    .map((pr) => `<a class="chip" href="${esc(pr.url)}" target="_blank" rel="noopener"><span>${esc(pr.number ? "PR #" + pr.number : "PR")} · ${esc(pr.state)}</span></a>`)
+    .join("");
+}
+
+function renderRow(item) {
+  const task = item.task;
+  const thread = item.threads[0];
+  const key = task ? task.key : (thread ? thread.source : "");
+  const title = task ? task.title : (thread ? thread.title : "");
+  const showThreads = task ? item.threads.slice(0, 3) : [];
+  const meta = [
+    task && task.rigor ? `<span class="pill rigor rigor-${esc(task.rigor)}" style="margin:0">${esc(task.rigor)}</span>` : "",
+    task && task.priority !== "none" ? `<span class="pill ${esc(task.priority)}" style="margin:0">${esc(task.priority)}</span>` : "",
+    item.comment ? `<span class="chip"><span>comment by ${esc(item.comment.author_name)}</span></span>` : "",
+    item.handoff ? `<span class="chip"><span>hand-off by ${esc(item.handoff.author_name)}</span></span>` : "",
+    ...showThreads.map(threadChip),
+    item.threads.length > 3 ? `<span>+${item.threads.length - 3} threads</span>` : "",
+    prChips(item.threads),
+    !task && thread && thread.link ? `<a class="chip" href="${esc(thread.link)}" target="_blank" rel="noopener"><span>Open thread</span></a>` : "",
+    `<span class="post-time">${esc(ago(item.updated_at))}</span>`
+  ].filter(Boolean).join("");
+  const attrs = task
+    ? `data-task="${esc(task.key)}" role="button" tabindex="0"`
+    : (thread && thread.link ? `data-link="${esc(thread.link)}" role="link" tabindex="0"` : "");
+  return `<div class="ov-row" data-group="${esc(item.group)}" ${attrs}>
+    <span class="key">${esc(key)}</span>
+    <span class="ov-title">${esc(title)}</span>
+    <span class="ov-reason"><span class="dot ${esc(item.group)}" style="display:inline-block;margin-right:6px"></span>${esc(item.reason)}</span>
+    <div class="ov-meta">${meta}</div>
+  </div>`;
+}
+
+function overviewItems() {
+  const overview = state.data ? state.data.overview : null;
+  if (!overview) return [];
+  return GROUPS.flatMap((group) => overview.groups[group] || []);
+}
+
+function rosterItems(items) {
+  const seen = new Set();
+  return items
+    .filter((item) => item.group !== "backlog")
+    .sort((a, b) => b.updated_at.localeCompare(a.updated_at))
+    .filter((item) => {
+      const thread = item.threads[0];
+      const identity = item.task
+        ? item.task.key
+        : (thread ? thread.id : `${item.project || ""}:${item.reason}`);
+      if (seen.has(identity)) return false;
+      seen.add(identity);
+      return true;
+    });
+}
+
+function renderRoster(items) {
+  const visible = items.slice(0, 7);
+  const live = state.data.overview.threads_available;
+  const rows = visible.map((item) => {
+    const thread = item.threads[0];
+    const name = item.task
+      ? item.task.key
+      : (thread ? (thread.title || thread.source) : "Unknown");
+    const attrs = item.task
+      ? `data-task="${esc(item.task.key)}"`
+      : (thread && thread.link ? `data-link="${esc(thread.link)}"` : "disabled");
+    return `<button type="button" class="roster-row" ${attrs}>
+      <span class="roster-id"><span class="dot ${esc(item.group)}"></span>${esc(name)}</span>
+      <span class="roster-state ${esc(item.group)}">${esc(item.group.replaceAll("_", " "))}</span>
+      <span class="roster-reason">${esc(item.reason)} / ${esc(ago(item.updated_at))}</span>
+    </button>`;
+  }).join("");
+  return `<aside class="roster" aria-label="Roster">
+    <div class="terminal-head"><span>Roster</span><span>${items.length} tracked</span></div>
+    <div class="roster-note">${live ? "Thread evidence / no presence inferred" : "Task status only / no live presence"}</div>
+    <div class="roster-list">${rows || '<div class="roster-empty">No active rows.</div>'}</div>
+    ${items.length > visible.length ? `<div class="roster-more">+${items.length - visible.length} more in posts</div>` : ""}
+  </aside>`;
+}
+
+function renderOverview() {
+  const data = state.data;
+  if (!data) return;
+  const overview = data.overview;
+  const items = overviewItems();
+  const roster = rosterItems(items);
+  const current = data.projects.find((project) => project.prefix === data.project);
+  const projectLabel = data.project === "all" ? "all projects" : (current ? current.name : data.project);
+  const live = overview.threads_available;
+  const notes = [];
+  if (!live) {
+    notes.push(`No live thread data: ${overview.thread_errors.join("; ") || "unknown"}. Showing task status only.`);
+  } else if (overview.thread_errors.length) {
+    notes.push(`Some thread sources failed: ${overview.thread_errors.join("; ")}`);
+  }
+  const attention = ["awaiting_coordinator", "waiting", "review", "running"].every((group) => (overview.groups[group] || []).length === 0);
+  const sections = GROUPS.map((group) => {
+    const groupItems = overview.groups[group] || [];
+    if (groupItems.length === 0 && (!GROUP_EMPTY[group] || attention)) return "";
+    const collapsed = group === "backlog" && !state.showBacklog;
+    const toggle = group === "backlog"
+      ? `<button type="button" id="toggleBacklog">${collapsed ? "Show" : "Hide"}</button>`
+      : "";
+    return `<section class="ov-group">
+      <div class="ov-head">
+        <span class="column-title"><span class="dot ${group}"></span>${GROUP_LABEL[group]}</span>
+        <span class="column-count">${groupItems.length}</span>
+        ${toggle}
+      </div>
+      ${collapsed ? "" : (groupItems.length ? groupItems.map(renderRow).join("") : `<div class="ov-empty">${GROUP_EMPTY[group]}</div>`)}
+    </section>`;
+  }).join("");
+  $("overview").innerHTML = `
+    <div class="terminal-bar">
+      <span class="terminal-title">Board / "${esc(projectLabel)}"</span>
+      <span>${items.length} rows</span>
+      <span class="terminal-live ${live ? "live" : ""}">[threads: ${live ? "available" : "task only"}]</span>
+    </div>
+    <div class="swarm-layout">
+      ${renderRoster(roster)}
+      <section class="posts" aria-label="Posts">
+        <div class="terminal-head"><span>Posts</span><span>${items.length} rows</span></div>
+        <div class="posts-scroll">
+          ${notes.map((note) => `<p class="ov-note">${esc(note)}</p>`).join("")}
+          ${attention ? '<div class="ov-clear">Nothing needs you and no agents are running.</div>' : ""}
+          ${sections}
+        </div>
+      </section>
+    </div>`;
+  $("overview").querySelectorAll(".ov-row").forEach((row) => {
+    const activate = (event) => {
+      if (event.target.closest("a")) return;
+      if (row.dataset.task) openTask(row.dataset.task);
+      else if (row.dataset.link) window.open(row.dataset.link, "_blank", "noopener");
+    };
+    row.addEventListener("click", activate);
+    row.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") { event.preventDefault(); activate(event); }
+    });
+  });
+  $("overview").querySelectorAll(".roster-row[data-task], .roster-row[data-link]").forEach((row) => {
+    row.addEventListener("click", () => {
+      if (row.dataset.task) openTask(row.dataset.task);
+      else if (row.dataset.link) window.open(row.dataset.link, "_blank", "noopener");
+    });
+  });
+  const toggle = $("toggleBacklog");
+  if (toggle) toggle.addEventListener("click", () => {
+    state.showBacklog = !state.showBacklog;
+    store("home-tasks-show-backlog", state.showBacklog ? "1" : "0");
+    renderOverview();
+  });
+}
+
+function renderView() {
+  const overview = state.view === "overview";
+  $("overview").hidden = !overview;
+  $("board").hidden = overview;
+  $("toggleDone").hidden = overview;
+  document.querySelectorAll("[data-view]").forEach((button) => {
+    button.classList.toggle("active", button.dataset.view === state.view);
+    button.setAttribute("aria-selected", button.dataset.view === state.view ? "true" : "false");
+  });
+  if (overview) renderOverview(); else renderBoard();
+}
+
+function renderBoard() {
+  const data = state.data;
+  if (!data) return;
+  const columns = state.showDone ? COLUMNS : COLUMNS.slice(0, 4);
+  $("board").innerHTML = columns.map((status) => {
+    const tasks = data.tasks.filter((task) => task.status === status);
+    return `<section class="column">
+      <div class="column-head">
+        <span class="column-title">${COLUMN_LABEL[status]}</span>
+        <span class="column-count">${tasks.length}</span>
+      </div>
+      ${tasks.length === 0 ? '<div class="empty">Nothing here.</div>' : tasks.map(renderCard).join("")}
+    </section>`;
+  }).join("");
+  $("board").querySelectorAll("[data-task]").forEach((card) => {
+    card.addEventListener("click", () => openTask(card.dataset.task));
+  });
+}
+
+function renderCard(task) {
+  const labels = task.labels.map((label) => `<span class="label">${esc(label)}</span>`).join("");
+  const rigor = task.rigor
+    ? `<span class="pill rigor rigor-${esc(task.rigor)}">${esc(task.rigor)}</span>`
+    : "";
+  return `<button type="button" class="card" data-task="${esc(task.key)}">
+    <div class="card-top">
+      <span class="key">${esc(task.key)}</span>
+      ${rigor}
+      <span class="pill ${esc(task.priority)}">${esc(task.priority)}</span>
+    </div>
+    <div class="card-title">${esc(task.title)}</div>
+    <div class="card-foot">
+      ${labels}
+      ${task.comment_count ? `<span>${task.comment_count} comments</span>` : ""}
+      ${task.attachment_count ? `<span>${task.attachment_count} files</span>` : ""}
+    </div>
+  </button>`;
+}
+
+async function loadBoard(project) {
+  const suffix = project ? `?project=${encodeURIComponent(project)}` : "";
+  const data = await api(`/api/board${suffix}`);
+  state.data = data;
+  state.project = data.project;
+  localStorage.setItem("home-tasks-project-v2", state.project);
+  renderProjects();
+  renderView();
+}
+
+function statusOptions(current) {
+  return COLUMNS.map((status) =>
+    `<option value="${status}" ${status === current ? "selected" : ""}>${COLUMN_LABEL[status]}</option>`
+  ).join("");
+}
+
+function threadSection(key) {
+  const overview = state.data && state.data.overview;
+  if (!overview) return "";
+  const item = GROUPS.flatMap((group) => overview.groups[group]).find((entry) => entry.task && entry.task.key === key);
+  if (!item) return "";
+  const threads = item.threads.length
+    ? `<div class="card-foot" style="margin-top:6px">${item.threads.map(threadChip).join("")}${prChips(item.threads)}</div>`
+    : "";
+  return `<div class="field">
+      <label>Now</label>
+      <div><span class="dot ${esc(item.group)}" style="display:inline-block;margin-right:7px"></span>${esc(GROUP_LABEL[item.group])} · ${esc(item.reason)}</div>
+      ${threads}
+    </div>`;
+}
+
+function renderCommentBody(comment) {
+  let cursor = 0;
+  let html = "";
+  for (const citation of comment.citations ?? []) {
+    if (citation.start < cursor || citation.end > comment.body.length) continue;
+    const raw = comment.body.slice(citation.start, citation.end);
+    if (raw !== `#${citation.seq}`) continue;
+    html += esc(comment.body.slice(cursor, citation.start));
+    html += `<button type="button" class="citation" data-cite="${citation.seq}" title="Go to comment #${citation.seq}">#${citation.seq}</button>`;
+    cursor = citation.end;
+  }
+  return html + esc(comment.body.slice(cursor));
+}
+
+function citeComment(seq) {
+  if (!Number.isSafeInteger(seq) || seq < 1) return;
+  const target = $("drawerBody").querySelector(`[data-comment-seq="${seq}"]`);
+  if (!target) return;
+  const previous = $("drawerBody").querySelector(".comment.cited");
+  if (previous) previous.classList.remove("cited");
+  target.scrollIntoView({ block: "center" });
+  target.classList.add("cited");
+  clearTimeout(citeComment._timer);
+  citeComment._timer = setTimeout(() => target.classList.remove("cited"), 1400);
+}
+
+function scrollDiscussionToLatest() {
+  const discussion = $("drawerBody").querySelector(".message-discussion");
+  if (!discussion) return;
+  const scroller = getComputedStyle(discussion).overflowY === "visible" ? $("drawerBody") : discussion;
+  scroller.scrollTop = scroller.scrollHeight;
+}
+
+async function openTask(key, markRead = false) {
+  const task = await api(`/api/task/${encodeURIComponent(key)}`);
+  state.task = task;
+  $("drawerKey").textContent = task.key;
+  $("drawerTitle").textContent = task.title;
+  const readKey = `home-tasks-read-${task.key}`;
+  const latestSeq = task.comments.length ? task.comments[task.comments.length - 1].seq : 0;
+  const storedSeq = Number(stored(readKey, "0"));
+  const lastRead = markRead ? latestSeq : (Number.isSafeInteger(storedSeq) && storedSeq > 0 ? storedSeq : 0);
+  const unread = task.comments.filter((comment) => comment.seq > lastRead);
+  const firstUnread = unread.length ? unread[0].seq : null;
+  const comments = task.comments.length
+    ? task.comments.map((comment) => `${comment.seq === firstUnread ? `<div class="unread-divider">New / ${unread.length} ${unread.length === 1 ? "post" : "posts"}</div>` : ""}
+      <div class="comment" data-comment-seq="${comment.seq}">
+        <div class="comment-meta"><button type="button" class="comment-seq" data-cite="${comment.seq}" title="Go to comment #${comment.seq}">#${comment.seq}</button><b>${esc(comment.author_name)}</b><span>${esc(comment.kind)}</span><span>${esc(comment.created_at.slice(0, 16).replace("T", " "))}</span></div>
+        <div class="comment-body">${renderCommentBody(comment)}</div>
+      </div>`).join("")
+    : '<div class="empty">No posts yet.</div>';
+  const attachments = task.attachments.length
+    ? task.attachments.map((file) => `<div class="attachment"><span>${esc(file.file_name)}</span><span>${Math.round(file.size_bytes / 1024)} KB</span></div>`).join("")
+    : '<div class="empty">No attachments.</div>';
+  $("drawerBody").innerHTML = `
+    <div class="message-details">
+      <div class="row">
+        <div class="field">
+          <label for="taskStatus">Status</label>
+          <select class="select" id="taskStatus">${statusOptions(task.status)}</select>
+        </div>
+        <div class="field">
+          <label>Priority</label>
+          <div class="input" style="opacity:.8">${esc(task.priority)}</div>
+        </div>
+      </div>
+      <div class="field">
+        <label>Labels</label>
+        <div class="card-foot">${task.labels.length ? task.labels.map((label) => `<span class="label">${esc(label)}</span>`).join("") : '<span class="empty">None</span>'}</div>
+      </div>
+      ${threadSection(task.key)}
+      <div class="field brief-field">
+        <label>Public brief</label>
+        <div class="desc">${task.description.trim() ? esc(task.description) : "No public brief."}</div>
+      </div>
+      <div class="section">
+        <div class="section-title"><span>Attachments</span><span>${task.attachments.length} files</span></div>
+        ${attachments}
+      </div>
+    </div>
+    <div class="message-discussion">
+      <div class="section discussion-section">
+        <div class="section-title"><span>Posts</span><span>${task.comments.length} total</span></div>
+        <div class="comment-list">${comments}</div>
+        <div class="composer">
+          <textarea class="textarea" id="commentBody" placeholder="Add a public post; cite an earlier post as #4..."></textarea>
+          <div class="composer-actions">
+            <button class="button primary" id="addComment" type="button">Post</button>
+          </div>
+        </div>
+      </div>
+    </div>`;
+  $("drawer").classList.add("open");
+  $("drawer").setAttribute("aria-hidden", "false");
+  $("scrim").classList.add("open");
+  scrollDiscussionToLatest();
+  $("drawerBody").querySelectorAll("[data-cite]").forEach((button) => {
+    button.addEventListener("click", () => citeComment(Number(button.dataset.cite)));
+  });
+  store(readKey, String(latestSeq));
+  $("taskStatus").addEventListener("change", async (event) => {
+    try {
+      await api(`/api/task/${encodeURIComponent(task.key)}/status`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ status: event.target.value })
+      });
+      toast(`Moved ${task.key} to ${COLUMN_LABEL[event.target.value]}`);
+      await loadBoard(state.project);
+      await openTask(task.key);
+    } catch (error) {
+      toast(error.message);
+    }
+  });
+  $("addComment").addEventListener("click", async () => {
+    const body = $("commentBody").value.trim();
+    if (!body) return;
+    try {
+      await api(`/api/task/${encodeURIComponent(task.key)}/comment`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ body })
+      });
+      toast("Comment added");
+      await loadBoard(state.project);
+      await openTask(task.key, true);
+    } catch (error) {
+      toast(error.message);
+    }
+  });
+}
+
+function closeDrawer() {
+  state.task = null;
+  $("drawer").classList.remove("open");
+  $("drawer").setAttribute("aria-hidden", "true");
+  $("scrim").classList.remove("open");
+}
+
+function openModal() {
+  if (!state.data || state.data.projects.length === 0) {
+    toast("Create a project first");
+    openProjects();
+    return;
+  }
+  const select = $("newProject");
+  select.innerHTML = state.data.projects.map((project) =>
+    `<option value="${esc(project.prefix)}">${esc(project.prefix)} — ${esc(project.name)}</option>`
+  ).join("");
+  select.value = state.project !== "all" && state.data.projects.some((project) => project.prefix === state.project)
+    ? state.project
+    : state.data.projects[0].prefix;
+  $("modal").classList.add("open");
+  $("newTitle").value = "";
+  $("newDescription").value = "";
+  $("newPriority").value = "none";
+  setTimeout(() => $("newTitle").focus(), 30);
+}
+
+function closeModal() {
+  $("modal").classList.remove("open");
+}
+
+async function createTask() {
+  const title = $("newTitle").value.trim();
+  const project = $("newProject").value;
+  if (!title || !project) return;
+  try {
+    await api("/api/tasks", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        project,
+        title,
+        description: $("newDescription").value,
+        priority: $("newPriority").value
+      })
+    });
+    closeModal();
+    toast("Task created");
+    await loadBoard(state.project);
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+function renderProjectManager() {
+  const data = state.data;
+  if (!data) return;
+  $("projectList").innerHTML = data.projects.length
+    ? data.projects.map((project) => {
+        const counts = data.project_counts ? data.project_counts[project.prefix] : {};
+        return `<div class="project-row">
+          <div><b>${esc(project.prefix)}</b> ${esc(project.name)}<small>${activeCount(counts)} active</small></div>
+          <button type="button" class="button ghost" data-delete-project="${esc(project.prefix)}">Delete</button>
+        </div>`;
+      }).join("")
+    : '<div class="empty">No projects yet.</div>';
+  $("projectList").querySelectorAll("[data-delete-project]").forEach((button) => {
+    button.addEventListener("click", () => deleteProject(button.dataset.deleteProject));
+  });
+}
+
+function openProjects() {
+  renderProjectManager();
+  $("projectsModal").classList.add("open");
+}
+
+function closeProjects() {
+  $("projectsModal").classList.remove("open");
+}
+
+async function createProject() {
+  const name = $("projectName").value.trim();
+  const prefix = $("projectPrefix").value.trim().toUpperCase();
+  if (!name || !prefix) {
+    toast("Name and prefix are required");
+    return;
+  }
+  try {
+    const project = await api("/api/projects", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name, prefix, color: $("projectColor").value })
+    });
+    $("projectName").value = "";
+    $("projectPrefix").value = "";
+    state.project = project.prefix;
+    localStorage.setItem("home-tasks-project-v2", state.project);
+    await loadBoard(state.project);
+    renderProjectManager();
+    toast(`Created ${project.prefix}`);
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function deleteProject(prefix) {
+  if (!prefix) return;
+  if (!confirm(`Delete ${prefix} and all its tasks, comments and attachments? This cannot be undone.`)) return;
+  try {
+    const result = await api(`/api/projects/${encodeURIComponent(prefix)}`, { method: "DELETE" });
+    if (state.project === prefix) {
+      state.project = "all";
+      localStorage.setItem("home-tasks-project-v2", "all");
+    }
+    await loadBoard(state.project);
+    renderProjectManager();
+    toast(`Deleted ${prefix} (${result.tasks} tasks)`);
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+$("closeDrawer").addEventListener("click", closeDrawer);
+$("scrim").addEventListener("click", closeDrawer);
+$("newTask").addEventListener("click", openModal);
+$("manageProjects").addEventListener("click", openProjects);
+$("cancelProjects").addEventListener("click", closeProjects);
+$("createProject").addEventListener("click", createProject);
+$("projectsModal").addEventListener("click", (event) => {
+  if (event.target === $("projectsModal")) closeProjects();
+});
+$("projectPrefix").addEventListener("input", (event) => {
+  event.target.value = event.target.value.toUpperCase();
+});
+$("cancelNew").addEventListener("click", closeModal);
+$("createNew").addEventListener("click", createTask);
+$("modal").addEventListener("click", (event) => {
+  if (event.target === $("modal")) closeModal();
+});
+document.querySelectorAll("[data-view]").forEach((button) => {
+  button.addEventListener("click", () => {
+    state.view = button.dataset.view;
+    store("home-tasks-view", state.view);
+    renderView();
+  });
+});
+$("toggleDone").addEventListener("click", () => {
+  state.showDone = !state.showDone;
+  localStorage.setItem("home-tasks-show-done", state.showDone ? "1" : "0");
+  $("toggleDone").textContent = state.showDone ? "Hide done" : "Show done";
+  renderView();
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") {
+    closeDrawer();
+    closeModal();
+    closeProjects();
+  }
+});
+$("newTitle").addEventListener("keydown", (event) => {
+  if (event.key === "Enter") createTask();
+});
+
+$("toggleDone").textContent = state.showDone ? "Hide done" : "Show done";
+const initialTask = new URLSearchParams(location.search).get("task");
+loadBoard(state.project)
+  .then(() => {
+    if (initialTask) openTask(initialTask);
+  })
+  .catch((error) => toast(error.message));
+setInterval(() => {
+  if (!state.task) loadBoard(state.project).catch(() => {});
+}, 30000);
+</script>
+</body>
+</html>

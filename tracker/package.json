@@ -1,0 +1,13 @@
+{
+  "name": "home-tasks",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Home Repo task tracker: a fork of the bb Tasks data layer with a standalone CLI and views.",
+  "license": "MIT",
+  "scripts": {
+    "cli": "bun src/cli.ts",
+    "serve": "bun src/cli.ts serve",
+    "import-bb": "bun scripts/import-bb.ts"
+  }
+}

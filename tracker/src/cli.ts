@@ -1,0 +1,761 @@
+#!/usr/bin/env bun
+import { readFileSync } from "node:fs";
+
+import {
+  catchUpPendingComments,
+  clearCoordinatorHandle,
+  createT3Sender,
+  notifyStatusHandoff,
+  postComment,
+  readCoordinatorHandle,
+  writeCoordinatorHandle,
+  type CoordinatorHandle,
+} from "./coordinator";
+import {
+  getDataDir,
+  parseLabels,
+  parsePriority,
+  parseStatuses,
+  Store,
+  withWriteLock,
+} from "./data";
+import {
+  formatBoard,
+  formatCounts,
+  formatLabels,
+  formatList,
+  formatOverview,
+  formatProjects,
+  formatShow,
+} from "./format";
+import { agentContext, commentIdentity } from "./identity";
+import { overviewFor } from "./overview";
+import { isTaskPriority, isTaskStatus, type TaskPriority } from "./types";
+
+type Flags = Record<string, string | boolean>;
+
+// ─── Status transition guards ───────────────────────────────────────────────
+// Enforce the dux/praefectus hierarchy at the CLI level, not just in prose.
+
+interface GuardResult {
+  allowed: boolean;
+  reason?: string;
+}
+
+function checkStatusGuard(
+  store: Store,
+  taskKey: string,
+  newStatus: string,
+  currentThreadId: string | null,
+  isOwner: boolean,
+): GuardResult {
+  // Guard 1: in_progress requires a Spec comment on the task.
+  if (newStatus === "in_progress") {
+    const task = store.showTask(taskKey);
+    const hasSpec = task.comments.some((c) =>
+      /(?:^|\n)\s*Spec:/i.test(c.body),
+    );
+    if (!hasSpec) {
+      return {
+        allowed: false,
+        reason:
+          `Cannot move ${taskKey} to in_progress: no Spec comment found. ` +
+          `The dux must write a Spec (scope, done predicate, rigor, constraints) first.`,
+      };
+    }
+  }
+
+  // Guard 2: in_review requires a Contract comment on the task.
+  if (newStatus === "in_review") {
+    const task = store.showTask(taskKey);
+    const hasContract = task.comments.some((c) =>
+      /(?:^|\n)\s*Contract:/i.test(c.body),
+    );
+    if (!hasContract) {
+      return {
+        allowed: false,
+        reason:
+          `Cannot move ${taskKey} to in_review: no Contract comment found. ` +
+          `The praefectus must write a Contract (scope, done predicate, rigor, files, verify, branch) first.`,
+      };
+    }
+  }
+
+  // Guard 3: done requires the caller to be the dux (registered coordinator)
+  // or the owner. Agents that are not the dux cannot mark tasks done.
+  if (newStatus === "done" && !isOwner) {
+    const handle = readCoordinatorHandle(getDataDir());
+    if (!handle) {
+      return {
+        allowed: false,
+        reason:
+          `Cannot move ${taskKey} to done: no dux is registered. ` +
+          `Only the dux 🦅 or the rex 👑 can set done.`,
+      };
+    }
+    if (currentThreadId !== handle.thread_id) {
+      return {
+        allowed: false,
+        reason:
+          `Cannot move ${taskKey} to done: caller thread ${currentThreadId?.slice(0, 8) ?? "unknown"} ` +
+          `is not the registered dux (${handle.thread_id.slice(0, 8)}). ` +
+          `Only the dux 🦅 or the rex 👑 can set done.`,
+      };
+    }
+  }
+
+  return { allowed: true };
+}
+
+const BOOLEAN_FLAGS = new Set(["json", "open", "all", "help", "check", "force"]);
+
+function parseArgs(argv: string[]): {
+  positional: string[];
+  flags: Flags;
+} {
+  const positional: string[] = [];
+  const flags: Flags = {};
+  for (let index = 0; index < argv.length; index += 1) {
+    const token = argv[index]!;
+    if (token === "--") {
+      positional.push(...argv.slice(index + 1));
+      break;
+    }
+    if (!token.startsWith("--")) {
+      positional.push(token);
+      continue;
+    }
+    const equals = token.indexOf("=");
+    if (equals >= 0) {
+      flags[token.slice(2, equals)] = token.slice(equals + 1);
+      continue;
+    }
+    const key = token.slice(2);
+    if (BOOLEAN_FLAGS.has(key)) {
+      flags[key] = true;
+      continue;
+    }
+    const next = argv[index + 1];
+    if (next !== undefined && !next.startsWith("--")) {
+      flags[key] = next;
+      index += 1;
+    } else {
+      flags[key] = true;
+    }
+  }
+  return { positional, flags };
+}
+
+function text(flags: Flags, key: string): string | undefined {
+  const value = flags[key];
+  return typeof value === "string" ? value : undefined;
+}
+
+function has(flags: Flags, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(flags, key);
+}
+
+function bool(flags: Flags, key: string): boolean {
+  return flags[key] === true;
+}
+
+function readInput(flags: Flags, fileKey: string, valueKey: string): string {
+  const file = text(flags, fileKey);
+  if (file) {
+    return file === "-" ? readFileSync(0, "utf8") : readFileSync(file, "utf8");
+  }
+  return text(flags, valueKey) ?? "";
+}
+
+function load(): Store {
+  return Store.load(getDataDir());
+}
+
+function mutate<T>(callback: (store: Store) => T): T {
+  const directory = getDataDir();
+  return withWriteLock(directory, () => {
+    const store = Store.load(directory);
+    const result = callback(store);
+    store.save();
+    return result;
+  });
+}
+
+function print(value: unknown, asJson: boolean): void {
+  if (asJson) {
+    console.log(JSON.stringify(value, null, 2));
+    return;
+  }
+  console.log(String(value));
+}
+
+function help(): string {
+  return `home-tasks — multi-repo task tracker
+
+Usage:
+  home-tasks list [--project PROJ] [--status todo,in_progress] [--priority high]
+                  [--label bug] [--search text] [--limit 50] [--json]
+  home-tasks overview [--project PROJ] [--all] [--json]
+                  what needs you, what agents are running, what is next
+  home-tasks show <KEY> [--json]
+  home-tasks board [--project PROJ] [--all]
+  home-tasks counts [--json]
+  home-tasks create --project PROJ --title "..." [--description-file FILE|-]
+                    [--status backlog] [--priority none] [--due-date YYYY-MM-DD]
+                    [--parent KEY] [--label bug,frontend] [--json]
+  home-tasks update <KEY> [--status in_progress] [--priority high] [--title "..."]
+                    [--description-file FILE|-] [--due-date YYYY-MM-DD|""]
+                    [--parent KEY|""] [--add-label x] [--remove-label y]
+                    [--force] [--json]
+  home-tasks comment <KEY> (--body "..." | --body-file FILE|-) [--author NAME]
+                    [--kind user|agent|system]
+                    in an agent shell: kind defaults to agent, user is refused
+                    @coordinator in an agent comment sends a hand-off notice
+  home-tasks coordinator status [--check] [--json]
+  home-tasks coordinator login --thread ID [--host t3] [--title "..."] [--link URL]
+  home-tasks coordinator catch-up   deliver comments and hand-off notices that waited
+  home-tasks coordinator logout
+  home-tasks attach <KEY> --file PATH
+  home-tasks projects | project list
+  home-tasks project create --name "..." --prefix ABC [--color blue]
+  home-tasks project delete <PREFIX>
+  home-tasks labels [--project PROJ] | label list [--project PROJ]
+  home-tasks label create --project PROJ --name bug [--color red]
+  home-tasks export
+  home-tasks serve [--port 4680] [--open] [--tailscale]
+  home-tasks open [KEY] [--port 4680]
+  home-tasks init
+
+Data lives in tracker/data/tracker.jsonl. Task keys are permanent. Claim before editing:
+  home-tasks update PROJ-12 --status in_progress
+--force on update skips the Spec/Contract guards (in_progress, in_review) but
+never the done-requires-dux guard, and logs a "[guard bypass]" warning comment`;
+}
+
+async function main(): Promise<void> {
+  const { positional, flags } = parseArgs(Bun.argv.slice(2));
+  const command = positional[0] ?? "help";
+  const asJson = bool(flags, "json");
+
+  switch (command) {
+    case "help":
+    case "--help":
+    case "-h":
+      console.log(help());
+      return;
+
+    case "init": {
+      const directory = getDataDir();
+      withWriteLock(directory, () => {
+        const store = Store.load(directory);
+        store.save();
+      });
+      console.log(`Tracker initialized at ${directory}`);
+      return;
+    }
+
+    case "list": {
+      const statusFlag = text(flags, "status");
+      const priorityFlag = text(flags, "priority");
+      const limitFlag = text(flags, "limit");
+      const tasks = load().listTasks({
+        project: text(flags, "project"),
+        statuses: statusFlag ? parseStatuses(statusFlag) : undefined,
+        priority: priorityFlag ? parsePriority(priorityFlag) : undefined,
+        label: text(flags, "label"),
+        search: text(flags, "search"),
+        limit: limitFlag ? Number(limitFlag) : undefined,
+      });
+      print(asJson ? tasks : formatList(tasks), asJson);
+      return;
+    }
+
+    case "overview": {
+      const project = text(flags, "project");
+      const store = load();
+      const overview = await overviewFor(
+        store.listTasks({ all: true }),
+        project,
+        undefined,
+        store.pendingOwnerComments(),
+        store.pendingHandoffNotices(),
+      );
+      print(
+        asJson ? overview : formatOverview(overview, bool(flags, "all")),
+        asJson,
+      );
+      return;
+    }
+
+    case "show": {
+      const key = positional[1];
+      if (!key) throw new Error("Usage: home-tasks show <KEY>");
+      const task = load().showTask(key);
+      print(asJson ? task : formatShow(task), asJson);
+      return;
+    }
+
+    case "board": {
+      const project = text(flags, "project");
+      const tasks = load().listTasks({ project, limit: 500 });
+      print(formatBoard(tasks, project ?? "all", bool(flags, "all")), false);
+      return;
+    }
+
+    case "counts": {
+      const counts = load().counts();
+      print(asJson ? counts : formatCounts(counts), asJson);
+      return;
+    }
+
+    case "create": {
+      const project = text(flags, "project");
+      const title = text(flags, "title");
+      if (!project) throw new Error("--project is required");
+      if (!title) throw new Error("--title is required");
+      const statusFlag = text(flags, "status");
+      const priorityFlag = text(flags, "priority");
+      if (statusFlag && !isTaskStatus(statusFlag)) {
+        throw new Error(`Unknown status: ${statusFlag}`);
+      }
+      if (priorityFlag && !isTaskPriority(priorityFlag)) {
+        throw new Error(`Unknown priority: ${priorityFlag}`);
+      }
+      const task = mutate((store) =>
+        store.createTask({
+          project,
+          title,
+          description: readInput(flags, "description-file", "description"),
+          status: statusFlag as any,
+          priority: priorityFlag as TaskPriority | undefined,
+          dueDate: text(flags, "due-date") ?? null,
+          parent: text(flags, "parent") ?? null,
+          labels: parseLabels(text(flags, "label")),
+        }),
+      );
+      print(asJson ? task : `Created ${task.key}: ${task.title}`, asJson);
+      return;
+    }
+
+    case "update": {
+      const key = positional[1];
+      if (!key) throw new Error("Usage: home-tasks update <KEY> ...");
+      const statusFlag = text(flags, "status");
+      const priorityFlag = text(flags, "priority");
+      const force = bool(flags, "force");
+      const title = text(flags, "title");
+      const hasDescription =
+        has(flags, "description") || has(flags, "description-file");
+      const hasDueDate = has(flags, "due-date");
+      const hasParent = has(flags, "parent");
+      const addLabels = parseLabels(text(flags, "add-label"));
+      const removeLabels = parseLabels(text(flags, "remove-label"));
+      if (
+        !statusFlag &&
+        !priorityFlag &&
+        title === undefined &&
+        !hasDescription &&
+        !hasDueDate &&
+        !hasParent &&
+        addLabels.length === 0 &&
+        removeLabels.length === 0
+      ) {
+        throw new Error("Nothing to update");
+      }
+      if (statusFlag && !isTaskStatus(statusFlag)) {
+        throw new Error(`Unknown status: ${statusFlag}`);
+      }
+      if (priorityFlag && !isTaskPriority(priorityFlag)) {
+        throw new Error(`Unknown priority: ${priorityFlag}`);
+      }
+
+      // Status transition guards — enforce the hierarchy at the CLI level.
+      // --force skips the Spec/Contract guards (in_progress, in_review) but
+      // never the done-requires-dux guard.
+      if (statusFlag) {
+        const bypassesSpecContract =
+          force && (statusFlag === "in_progress" || statusFlag === "in_review");
+        if (!bypassesSpecContract) {
+          const ctx = agentContext();
+          const guard = checkStatusGuard(
+            Store.load(getDataDir()),
+            key,
+            statusFlag,
+            ctx?.thread ?? null,
+            ctx === null,
+          );
+          if (!guard.allowed) {
+            throw new Error(guard.reason);
+          }
+        }
+      }
+
+      const task = mutate((store) =>
+        store.updateTask(key, {
+          status: statusFlag as any,
+          priority: priorityFlag as TaskPriority | undefined,
+          title,
+          description: hasDescription
+            ? readInput(flags, "description-file", "description")
+            : undefined,
+          dueDate: hasDueDate ? text(flags, "due-date") || null : undefined,
+          parent: hasParent ? text(flags, "parent") || null : undefined,
+          addLabels,
+          removeLabels,
+        }),
+      );
+      // A task thread handing off wakes the coordinator (notifyStatusHandoff).
+      const ctx = agentContext();
+      const by = ctx
+        ? `agent (${ctx.agent}${ctx.thread ? ` ${ctx.thread.slice(0, 8)}` : ""})`
+        : "owner";
+      if (force && statusFlag) {
+        // Audit trail: every --force status move leaves a warning comment.
+        // Blocked moves throw above, so only successful moves are logged.
+        await postComment(getDataDir(), key, {
+          body: `[guard bypass] --force used by ${by} to move to ${statusFlag}`,
+          kind: "system",
+          author: by,
+        });
+      }
+      const sent = await notifyStatusHandoff(getDataDir(), task.key, statusFlag, by);
+      const notice = !sent
+        ? ""
+        : "to" in sent
+          ? " (coordinator notified)"
+          : ` (coordinator not notified: ${sent.note}${sent.queued ? "; queued for catch-up" : ""})${fallbackHint(sent)}`;
+      print(
+        asJson
+          ? task
+          : `Updated ${task.key}: status=${task.status} priority=${task.priority}${notice}`,
+        asJson,
+      );
+      return;
+    }
+
+    case "comment": {
+      const key = positional[1];
+      if (!key) throw new Error("Usage: home-tasks comment <KEY> --body \"...\"");
+      const body = readInput(flags, "body-file", "body");
+      if (!body.trim()) throw new Error("--body or --body-file is required");
+      const identity = commentIdentity({
+        kind: text(flags, "kind"),
+        author: text(flags, "author"),
+      });
+      const { comment, delivery, handoff } = await postComment(getDataDir(), key, {
+        body,
+        ...identity,
+      });
+      let suffix = "";
+      if (delivery.status === "delivered") {
+        suffix = " (delivered to coordinator)";
+      } else if (delivery.status === "already-delivered") {
+        suffix = " (already delivered)";
+      } else if (delivery.status === "awaiting-coordinator") {
+        suffix = ` (awaiting coordinator: ${delivery.note ?? "not live"})`;
+      }
+      if (handoff) {
+        suffix += "to" in handoff
+          ? " (coordinator notified)"
+          : ` (coordinator not notified: ${handoff.note}${handoff.queued ? "; queued for catch-up" : ""})${fallbackHint(handoff)}`;
+      }
+      print(
+        asJson ? comment : `Comment added to ${key}${suffix}`,
+        asJson,
+      );
+      return;
+    }
+
+    case "coordinator": {
+      const sub = positional[1] ?? "status";
+      if (sub === "login") {
+        const thread = text(flags, "thread") ?? positional[2];
+        if (!thread) {
+          throw new Error(
+            "Usage: home-tasks coordinator login --thread ID [--host t3]",
+          );
+        }
+        const handle = writeCoordinatorHandle(getDataDir(), {
+          thread,
+          host: text(flags, "host"),
+          link: text(flags, "link") ?? null,
+          title: text(flags, "title") ?? null,
+        });
+        const pending = load().pendingOwnerComments();
+        const handoffs = load().pendingHandoffNotices();
+        if (asJson) {
+          print(
+            {
+              ...handle,
+              pending_comments: pending.length,
+              pending_handoffs: handoffs.length,
+            },
+            true,
+          );
+          return;
+        }
+        const waiting = pending.length + handoffs.length;
+        const hint =
+          waiting > 0
+            ? `\n${waiting} message(s) awaiting (${pending.length} owner comment(s), ${handoffs.length} hand-off notice(s)); run: home-tasks coordinator catch-up`
+            : "";
+        print(
+          `Coordinator registered: ${handle.host} ${handle.thread_id}${hint}`,
+          false,
+        );
+        return;
+      }
+      if (sub === "catch-up" || sub === "catchup" || sub === "flush") {
+        const result = await catchUpPendingComments(getDataDir());
+        if (result.pending === 0) {
+          print(
+            asJson
+              ? result
+              : "No owner comments or hand-off notices awaiting the coordinator.",
+            asJson,
+          );
+          return;
+        }
+        if (asJson) {
+          print(result, true);
+          return;
+        }
+        const lines = [
+          `Delivered ${result.delivered} of ${result.pending} message(s) (${result.comments} owner comment(s), ${result.handoffs} hand-off notice(s)).`,
+        ];
+        for (const entry of result.results) {
+          if (entry.status !== "delivered") {
+            lines.push(
+              `  ${entry.task_key}  ${entry.kind}  ${entry.status}${entry.note ? `: ${entry.note}` : ""}`,
+            );
+          }
+        }
+        print(lines.join("\n"), false);
+        return;
+      }
+      if (sub === "logout") {
+        const removed = clearCoordinatorHandle(getDataDir());
+        print(
+          asJson
+            ? { removed }
+            : removed
+              ? "Coordinator logged out."
+              : "No coordinator registered.",
+          asJson,
+        );
+        return;
+      }
+      if (sub !== "status") {
+        throw new Error(`Unknown coordinator command: ${sub}`);
+      }
+      let handle: CoordinatorHandle | null = null;
+      let handleError: string | null = null;
+      try {
+        handle = readCoordinatorHandle(getDataDir());
+      } catch (error) {
+        handleError = (error as Error).message;
+      }
+      const pending = load().pendingOwnerComments();
+      const handoffs = load().pendingHandoffNotices();
+      let live: { live: boolean; reason?: string } | null = null;
+      if (bool(flags, "check") && handle) {
+        live =
+          handle.host === "t3"
+            ? await createT3Sender().live(handle.thread_id)
+            : { live: false, reason: `unsupported host: ${handle.host}` };
+      }
+      if (asJson) {
+        print(
+          {
+            handle,
+            error: handleError,
+            live,
+            pending_comments: pending,
+            pending_handoffs: handoffs,
+          },
+          true,
+        );
+        return;
+      }
+      const lines: string[] = [];
+      if (handleError) lines.push(`Coordinator handle error: ${handleError}`);
+      if (handle) {
+        lines.push(`Coordinator: ${handle.host}  ${handle.thread_id}`);
+        if (handle.title) lines.push(`Title: ${handle.title}`);
+        if (handle.link) lines.push(`Link: ${handle.link}`);
+        lines.push(`Registered: ${handle.registered_at}`);
+        if (live) {
+          lines.push(
+            live.live
+              ? "Live: yes"
+              : `Live: no (${live.reason ?? "not live"})`,
+          );
+        }
+      } else {
+        lines.push("No coordinator registered.");
+      }
+      lines.push(
+        `Pending messages: ${pending.length + handoffs.length} (${pending.length} owner comment(s), ${handoffs.length} hand-off notice(s))`,
+      );
+      print(lines.join("\n"), false);
+      return;
+    }
+
+    case "attach": {
+      const key = positional[1];
+      const file = text(flags, "file");
+      if (!key) throw new Error("Usage: home-tasks attach <KEY> --file PATH");
+      if (!file) throw new Error("--file is required");
+      const attachment = mutate((store) => store.addAttachment(key, file));
+      print(
+        asJson
+          ? attachment
+          : `Attached ${attachment.file_name} to ${key}`,
+        asJson,
+      );
+      return;
+    }
+
+    case "projects":
+    case "project": {
+      const sub = command === "project" ? positional[1] ?? "list" : "list";
+      if (sub === "create") {
+        const name = text(flags, "name");
+        const prefix = text(flags, "prefix");
+        if (!name) throw new Error("--name is required");
+        if (!prefix) throw new Error("--prefix is required");
+        const project = mutate((store) =>
+          store.createProject({ name, prefix, color: text(flags, "color") }),
+        );
+        print(
+          asJson
+            ? project
+            : `Created project ${project.prefix}: ${project.name}`,
+          asJson,
+        );
+        return;
+      }
+      if (sub === "delete") {
+        const prefix = text(flags, "prefix") ?? positional[2];
+        if (!prefix) {
+          throw new Error("Usage: home-tasks project delete <PREFIX>");
+        }
+        const result = mutate((store) => store.deleteProject(prefix));
+        print(
+          asJson
+            ? result
+            : `Deleted project ${result.prefix} (${result.tasks} tasks, ${result.attachments} attachments)`,
+          asJson,
+        );
+        return;
+      }
+      if (sub !== "list") throw new Error(`Unknown project command: ${sub}`);
+      const projects = load().projects();
+      print(asJson ? projects : formatProjects(projects), asJson);
+      return;
+    }
+
+    case "labels":
+    case "label": {
+      const sub = command === "label" ? positional[1] ?? "list" : "list";
+      if (sub === "create") {
+        const project = text(flags, "project");
+        const name = text(flags, "name");
+        if (!project) throw new Error("--project is required");
+        if (!name) throw new Error("--name is required");
+        const label = mutate((store) =>
+          store.createLabel({
+            project,
+            name,
+            color: text(flags, "color"),
+          }),
+        );
+        print(
+          asJson
+            ? label
+            : `Created label ${label.name} in ${project}`,
+          asJson,
+        );
+        return;
+      }
+      if (sub !== "list") throw new Error(`Unknown label command: ${sub}`);
+      const store = load();
+      const project = text(flags, "project");
+      const projectId = project ? store.projectByPrefix(project)?.id : undefined;
+      if (project && !projectId) throw new Error(`Unknown project: ${project}`);
+      const labels = store.labels(projectId);
+      const names = Object.fromEntries(
+        store.projects().map((item) => [item.id, item.prefix]),
+      );
+      print(asJson ? labels : formatLabels(labels, names), asJson);
+      return;
+    }
+
+    case "export": {
+      mutate(() => undefined);
+      console.log(`Exported ${getDataDir()}/tracker.jsonl`);
+      return;
+    }
+
+    case "serve": {
+      const { startServer } = await import("./serve");
+      const port = Number(text(flags, "port") ?? 4680);
+      await startServer({
+        port,
+        open: bool(flags, "open"),
+        tailscale: bool(flags, "tailscale"),
+      });
+      return;
+    }
+
+    case "open": {
+      const port = Number(text(flags, "port") ?? 4680);
+      const key = positional[1];
+      const base = `http://127.0.0.1:${port}`;
+      let alive = false;
+      try {
+        const response = await fetch(`${base}/api/health`);
+        alive = response.ok;
+      } catch {
+        alive = false;
+      }
+      if (!alive) {
+        const child = Bun.spawn(
+          [
+            process.execPath,
+            new URL("./cli.ts", import.meta.url).pathname,
+            "serve",
+            "--port",
+            String(port),
+          ],
+          { stdio: ["ignore", "ignore", "ignore"], detached: true },
+        ) as unknown as { unref?: () => void };
+        child.unref?.();
+        await new Promise((resolve) => setTimeout(resolve, 700));
+      }
+      const url = key
+        ? `${base}/?task=${encodeURIComponent(key)}`
+        : base;
+      Bun.spawn(["xdg-open", url], { stdio: ["ignore", "ignore", "ignore"] });
+      console.log(url);
+      return;
+    }
+
+    default:
+      throw new Error(`Unknown command: ${command}\n\n${help()}`);
+  }
+}
+
+main().catch((error: unknown) => {
+  console.error(`error: ${error instanceof Error ? error.message : String(error)}`);
+  process.exit(1);
+});
+
+function fallbackHint(result: { fallback?: { thread: string; message: string } }): string {
+  if (!result.fallback) return "";
+  return (
+    "\nSend it yourself now with your t3_thread_send tool:\n" +
+    `  threadId: ${result.fallback.thread}\n` +
+    `  message: ${JSON.stringify(result.fallback.message)}`
+  );
+}

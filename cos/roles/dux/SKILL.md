@@ -97,8 +97,9 @@ workflow thread in the sidebar group **Cohors** (`t3_thread_group`, id
 its run ends.
 
 **While it runs:** the rex follows runs in T3 Code's Workflows view (workflow
-threads have no sidebar group). The run wakes this thread when it sets
-`in_review` (merge ask) or posts an `@coordinator` decision notice.
+threads have no sidebar group). One wake per run end: after an automatic merge
+has landed, at a merge ask, on a stop, or for an `@coordinator` decision. Do not
+arm watchers on a run or report "merging now"; handle it when it wakes you.
 
 **Relaying asks:** check `t3 workflow questions`, relay the ask to the rex **in
 chat with evidence** (read the gate comments and attached screenshots on the

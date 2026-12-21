@@ -522,7 +522,7 @@ When finished, call t3_submit_output with JSON matching this shape:
 export default workflow(
   "dux",
   {
-    version: 19,
+    version: 20,
     payload: DuxPayload,
     returns: DuxResult,
     concurrency: 4,
@@ -535,11 +535,16 @@ export default workflow(
       Effect.gen(function* () {
         const ws = resolveWorkspace(payload.workspaceRoot);
         // Post end-of-run comment. onEnd has store access directly,
-        // no step() wrapper needed.
+        // no step() wrapper needed. A run that did not finish wakes the dux
+        // here; a finished one already woke it through `in_review`.
+        const wake =
+          (end.outcome === "stopped" || end.outcome === "failed") &&
+          !end.reason?.startsWith("Rex held");
         const comment = [
           `[dux workflow 🦅] Run ${end.id.slice(0, 8)} ended: ${end.outcome}`,
           end.reason ? `Reason: ${end.reason}` : "",
           `Task: ${payload.taskKey} · Rigor: ${payload.spec.rigor}`,
+          wake ? "@coordinator this run needs the dux." : "",
         ].filter(Boolean).join("\n");
         yield* Effect.tryPromise(() =>
           postTaskComment(ws.cliPath, payload.taskKey, comment, "dux workflow 🦅"),
@@ -1042,8 +1047,9 @@ export default workflow(
     }
 
     // ─── Gate 6: Hand to the dux, then rex merge approval ───────────────
-    // Setting in_review fires the coordinator notice to the dux thread; the
-    // dux relays the evidence to the rex in chat and signals this ask.
+    // Setting in_review wakes the dux thread. Only a run that needs the rex's
+    // approval does that here; an automatic merge wakes the dux once, after it
+    // has landed.
     yield* step(
       "in-review",
       { returns: Schema.Void },
@@ -1063,7 +1069,9 @@ export default workflow(
           ].join("\n"),
           "dux workflow 🦅",
         );
-        await setStatus(ws.cliPath, payload.taskKey, "in_review");
+        if (payload.mergeApproval === "ask") {
+          await setStatus(ws.cliPath, payload.taskKey, "in_review");
+        }
       }),
     );
 
@@ -1131,6 +1139,14 @@ export default workflow(
         `No deploy. The dux decides whether the task is done or continues.`,
       "dux workflow 🦅",
     );
+
+    if (!askRex) {
+      yield* step(
+        "hand-off",
+        { returns: Schema.Void },
+        Effect.tryPromise(() => setStatus(ws.cliPath, payload.taskKey, "in_review")),
+      );
+    }
 
     return {
       taskKey: payload.taskKey,

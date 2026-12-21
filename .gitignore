@@ -25,3 +25,9 @@ build/
 
 # Logs
 *.log
+
+# Personal files (local only, never commit)
+cos/preferences.md
+cos/projects/
+cos/routing/cooldowns.json
+cos/routing/model-routing.state.json

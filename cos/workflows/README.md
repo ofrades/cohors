@@ -47,7 +47,7 @@ long-running server. Verify the loaded version with
     "constraints": "..."
   },
   "models": {
-    "praefectus": { "providerInstanceId": "antigravity", "model": "gemini-helium", "options": [{ "id": "thought_level", "value": "high" }] }
+    "praefectus": { "instanceId": "antigravity", "model": "gemini-helium", "options": [{ "id": "thought_level", "value": "high" }] }
   }
 }
 ```
@@ -57,9 +57,9 @@ long-running server. Verify the loaded version with
   resolve relative paths).
 - `repoPath` — target repo for the agent project, worktree, and verify cwd.
   The target repo must be registered as a T3 project (`t3 project add <path>`).
-- `models` — optional; built by `home-tasks resolve-models`. Field name is
-  `providerInstanceId` (the older `instanceId` name is silently dropped by
-  current nightlies, falling back to the default model).
+- `models` — optional; built by `home-tasks resolve-models`. The payload
+  field is `instanceId` (verified against the nightly runtime source:
+  WorkflowAgentThreads.start reads `n.model.instanceId`).
 
 ## Configuration
 

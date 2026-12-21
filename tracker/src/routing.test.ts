@@ -43,7 +43,7 @@ describe("buildWorkflowModels", () => {
       }),
     );
     expect(result.models.praefectus).toEqual({
-      providerInstanceId: "antigravity",
+      instanceId: "antigravity",
       model: "gemini-4-neon",
       options: [
         { id: "effort", value: "high" },
@@ -56,7 +56,7 @@ describe("buildWorkflowModels", () => {
     const result = buildWorkflowModels(
       configWith({ quaesitor: { instanceId: "p", model: "m", options: {} } }),
     );
-    expect(result.models.quaesitor).toEqual({ providerInstanceId: "p", model: "m" });
+    expect(result.models.quaesitor).toEqual({ instanceId: "p", model: "m" });
   });
 
   test("warns when a reviewer shares the author's exact model", () => {
@@ -86,7 +86,7 @@ describe("buildWorkflowModels", () => {
     );
     expect(result.models.praefectus).toBeUndefined();
     expect(result.models.quaesitor).toBeUndefined();
-    expect(result.models.provocator).toEqual({ providerInstanceId: "p", model: "m" });
+    expect(result.models.provocator).toEqual({ instanceId: "p", model: "m" });
   });
 });
 

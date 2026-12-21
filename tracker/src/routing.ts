@@ -44,7 +44,7 @@ export interface CapabilitiesSnapshot {
 
 /** Workflow payload model shape: options as an array of {id, value}. */
 export interface WorkflowModel {
-  providerInstanceId: string;
+  instanceId: string;
   model: string;
   options?: Array<{ id: string; value: string | boolean }>;
 }
@@ -63,10 +63,9 @@ function toWorkflowModel(selection: RoleModelSelection): WorkflowModel {
     ? Object.entries(selection.options).map(([id, value]) => ({ id, value }))
     : undefined;
   return {
-    // The workflow payload expects the current API name; config internally
-    // uses `instanceId`. Verified against the nightly: `instanceId` in the
-    // payload is silently dropped and the agent falls back to the default.
-    providerInstanceId: selection.instanceId,
+    // Verified against the nightly runtime source (WorkflowAgentThreads.start
+    // reads n.model.instanceId): the payload field is `instanceId`.
+    instanceId: selection.instanceId,
     model: selection.model,
     ...(options && options.length > 0 ? { options } : {}),
   };

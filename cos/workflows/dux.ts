@@ -94,14 +94,15 @@ function praefectusThreadStore(project: string) {
 
 const Rigor = Schema.Literals(["low", "medium", "high"]);
 
-// Model selection as accepted by agent(): { providerInstanceId, model, options? }.
+// Model selection as accepted by agent(): { instanceId, model, options? }.
 // Resolved OUTSIDE the workflow (the sandbox cannot discover models) by
 // `home-tasks resolve-models` and supplied via payload. See cos/routing/policy.md.
-// Field name verified against the current delegate_task target schema and the
-// thread CLI ("provider instance id"); the older `instanceId` name is silently
-// dropped by the nightly, which falls back to the default model.
+// Field name verified against the nightly runtime source: WorkflowAgentThreads.start
+// reads n.model.instanceId / n.model.model / n.model.options. `providerInstanceId`
+// is NOT accepted here — it makes the branded instanceId constructor throw
+// "Schema validation failed".
 const ModelSelection = Schema.Struct({
-  providerInstanceId: Schema.String,
+  instanceId: Schema.String,
   model: Schema.String,
   options: Schema.optional(
     Schema.Array(
@@ -339,7 +340,7 @@ When finished, call t3_submit_output with JSON matching this shape:
 export default workflow(
   "dux",
   {
-    version: 10,
+    version: 11,
     payload: DuxPayload,
     returns: DuxResult,
     concurrency: 4,
@@ -586,7 +587,7 @@ export default workflow(
         const reviewer = payload.models?.[role];
         if (
           reviewer &&
-          reviewer.providerInstanceId === authorModel.providerInstanceId &&
+          reviewer.instanceId === authorModel.instanceId &&
           reviewer.model === authorModel.model
         ) {
           yield* commentEffect(

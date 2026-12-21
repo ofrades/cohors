@@ -364,9 +364,12 @@ status and merge — do not do them yourself.
 2. If the done predicate cannot be stated as true/false, submit outcome "needs decision".
 3. Do the work in this worktree. Shell first. You may delegate implementation
    to miles/artifex/explorator, but WAIT for each delegate in the foreground.
-4. Run the verify command in the foreground and read its result: ${payload.spec.verifyCommand}
-   If a script name in it is wrong, say so in evidence; do not silently swap it.
-5. Commit, and push the branch to origin. For UI changes, attach before/after
+4. Check focused, not full. Run typecheck and only the tests, generators and
+   checks for the files you changed. Do NOT run the full verify command
+   (${payload.spec.verifyCommand}): the workflow runs it once, on your pushed
+   head. Running it yourself only repeats a multi-minute check.
+5. Commit, and push the branch with \`git push --no-verify\` (the workflow's
+   verify gate is the full check; repo hooks would run it again). For UI changes, attach before/after
    screenshots to the task (light and dark).
 
 Do NOT:
@@ -410,8 +413,10 @@ diff against the merge base with ${payload.mergeTarget} (git diff origin/${paylo
 - Interface conformance: does it match existing patterns?
 - Style: does it follow the repo's AGENTS.md?
 
-Run the verify command yourself: ${payload.verifyCommand}
-Do not trust the praefectus's claims. Do not modify, commit or push anything.
+The workflow already ran the full check on this exact commit:
+${payload.verifyCommand} — passed. Do NOT re-run it. Read the diff; run only
+targeted checks (a single test file, a generator, a script) for what you
+question. Do not trust the praefectus's claims. Do not modify, commit or push anything.
 Do not start other agents or background jobs. Your LAST action is t3_submit_output.
 
 When finished, call t3_submit_output with JSON matching this shape:
@@ -441,7 +446,9 @@ Your job is adversarial:
 - Adversarial inputs: worst-case data, unexpected types, injection vectors
 
 Your worktree is checked out at the praefectus's head commit.
-Run the verify command AND write your own adversarial test scripts in /tmp.
+The workflow already ran the full check (${payload.verifyCommand}) on this
+exact commit — do NOT re-run it. Write your own adversarial scripts in /tmp
+and run only those plus targeted existing tests.
 Do not modify, commit or push repo files. Do not start other agents or
 background jobs. Your LAST action is t3_submit_output.
 
@@ -457,7 +464,7 @@ When finished, call t3_submit_output with JSON matching this shape:
 export default workflow(
   "dux",
   {
-    version: 14,
+    version: 15,
     payload: DuxPayload,
     returns: DuxResult,
     concurrency: 4,
@@ -778,6 +785,13 @@ export default workflow(
       return yield* stop(`Verify failed: ${payload.spec.verifyCommand}`);
     }
     const reviews: string[] = [`workflow verify: pass at ${report.head.slice(0, 10)}`];
+    yield* commentEffect(
+      ws.cliPath,
+      payload.taskKey,
+      `[dux workflow 🦅] Verified ${report.head} — ${payload.spec.verifyCommand} passed. ` +
+        `This is the one full check for this commit.\nOutput (tail):\n${verify.output.slice(-600)}`,
+      "dux workflow 🦅",
+    );
 
     // ─── Reviewer independence check ────────────────────────────────────
     const authorModel = payload.models?.praefectus;
@@ -949,7 +963,8 @@ export default workflow(
           };
         }
         try {
-          await git(report.worktree, ["push", "origin", `${report.head}:refs/heads/${mergeTarget}`]);
+          // The head was fully verified above; hooks would repeat that check.
+          await git(report.worktree, ["push", "--no-verify", "origin", `${report.head}:refs/heads/${mergeTarget}`]);
           return { ok: true, detail: `${mergeTarget} fast-forwarded to ${report.head}` };
         } catch (error) {
           return { ok: false, detail: String((error as Error).message ?? error).slice(0, 500) };

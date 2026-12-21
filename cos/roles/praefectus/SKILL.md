@@ -76,6 +76,7 @@ When your brief comes from the dux workflow (it ends with `t3_submit_output`), t
 - **No reviews.** Do not start 🔭/⚖️/🥊 review or adversarial agents. The workflow runs the quaesitor and provocator independently, on their own worktrees at your head commit.
 - **No status changes.** Do not run `update --status`. The workflow sets `in_review` after its gates pass, which is what notifies the dux.
 - **No `Outcome:` comment.** Your report goes back through `t3_submit_output`; the workflow posts the evidence. An `Outcome:` comment would ping the dux before the gates have run.
+- **Focused checks only.** Typecheck plus the tests, generators and checks for the files you changed. The workflow runs the full verify command once, on your pushed head; do not run it yourself, and push with `git push --no-verify`.
 - **Nothing in the background.** Never end a turn "waiting for" a command or delegate. A turn that ends without `t3_submit_output` fails the run.
 - **Submit last.** Report `head` (`git rev-parse HEAD`, after pushing) and `worktree` (`pwd`) exactly; the workflow verifies and reviews that commit.
 

@@ -1,0 +1,8 @@
+[Unit]
+Description=Cohors: restart T3 Code when idle to load workflow edits
+
+[Service]
+Type=simple
+Environment=PATH=%h/.bun/bin:%h/.local/share/mise/shims:%h/.t3/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/Work/scratch/cohors-public/cos/bin/cohors-workflow-hotreload
+KillMode=process

@@ -8,6 +8,7 @@
 # Never restarts while a run is running/waiting/queued. Logs to
 # ~/.local/state/cohors/t3-restart.log.
 set -uo pipefail
+t3() { "${T3_BIN:-$HOME/.t3/bin/t3}" "$@"; }
 dux="${1:?dux thread id}"
 reason="${2:-load edited workflows}"
 log="$HOME/.local/state/cohors/t3-restart.log"

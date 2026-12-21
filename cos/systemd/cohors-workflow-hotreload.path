@@ -1,0 +1,9 @@
+[Unit]
+Description=Cohors: reload T3 Code when a workflow changes
+
+[Path]
+PathModified=%h/Work/scratch/cohors-public/cos/workflows
+PathChanged=%h/Work/scratch/cohors-public/cos/workflows/dux.ts
+
+[Install]
+WantedBy=default.target

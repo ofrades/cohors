@@ -85,6 +85,13 @@ When starting a dux workflow run (`t3 workflow start dux --key <task>-r<n> --inp
 
 See `cos/routing/policy.md` for the full flow and snapshot format.
 
+**Make the run visible.** Right after start, and on every message to the rex
+about running work: list live workflow threads (`t3_thread_list`, allProjects,
+statuses running/waiting) and link each one by its `link`. Put each new
+workflow thread in the sidebar group **Cohors** (`t3_thread_group`, id
+`c0e7a1d5-5c1e-4a3b-9b0e-2f6d7c8a9b10`, lucide `shield`, amber); settle it when
+its run ends.
+
 **While it runs:** the rex follows runs in T3 Code's Workflows view (workflow
 threads have no sidebar group). The run wakes this thread when it sets
 `in_review` (merge ask) or posts an `@coordinator` decision notice.

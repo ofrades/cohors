@@ -63,9 +63,12 @@ request (chat or the board's Settings page), globally or per role.
 
 ## Starting workflow runs
 
-**Loading workflow edits.** Nothing to do: new runs pick up the edited file
-without a T3 Code restart; runs already started keep their version. Check with
-`t3 workflow show <run> --json` → `run.version`. Never ask the rex to restart.
+**Loading workflow edits.** No restart needed, but T3 Code keeps the old
+version while any of its runs is unfinished, then loads the new one by itself.
+A run started meanwhile uses the old version. `~/.t3/workflows/dux.ts` is a
+symlink, so after an edit run `touch -h ~/.t3/workflows/dux.ts` to trigger the
+reload. Check with `t3 workflow show <run> --json` → `run.version`. Never ask the
+rex to restart.
 
 When starting a dux workflow run (`t3 workflow start dux --key <task>-r<n> --input '...'`):
 

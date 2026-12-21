@@ -12,6 +12,30 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
+/**
+ * A concrete model selection for one role. Filled by onboarding (the dux
+ * interview) or the Settings dropdowns — never hand-matched. `options` are
+ * provider option selections as `{id: value}` (e.g. reasoning effort); the
+ * valid ids and values come from the capabilities snapshot.
+ */
+export interface RoleModelSelection {
+  instanceId: string;
+  model: string;
+  options?: Record<string, string | boolean>;
+}
+
+/** Roles that can carry a model selection. */
+export const MODEL_ROLES = [
+  "dux",
+  "praefectus",
+  "miles",
+  "explorator",
+  "quaesitor",
+  "provocator",
+  "artifex",
+] as const;
+export type ModelRole = (typeof MODEL_ROLES)[number];
+
 export interface CohorsConfig {
   /** Tasks before dux context rotation is required. */
   duxRotationThreshold: number;
@@ -22,22 +46,15 @@ export interface CohorsConfig {
   /** Board auto-refresh interval in seconds. */
   boardRefreshSeconds: number;
   /**
-   * Model routing preferences. Each list is ordered matchers —
-   * case-insensitive substrings matched against "{instanceId}/{model}"
-   * from the capabilities snapshot. First available match wins.
-   * Empty list = no preference = T3 Code default model.
+   * Model routing: concrete per-role selections. Starts empty — the first
+   * dux onboarding interview fills it (see cos/routing/policy.md). A role
+   * without a selection uses the T3 Code default model.
    *
-   * Reviewers (quaesitor/provocator) are always resolved to a *different
-   * model* than the author (praefectus) — same provider is fine.
+   * Reviewer independence: quaesitor/provocator should not share the
+   * author's exact instanceId+model. Enforced as a warning at payload
+   * build time and in the Settings UI.
    */
-  routing: {
-    /** miles, explorator — routine execution. */
-    workers: string[];
-    /** quaesitor, provocator — must differ from the author's model. */
-    reviewers: string[];
-    /** dux, praefectus — coordination and orchestration. */
-    coordination: string[];
-  };
+  routing: Partial<Record<ModelRole, RoleModelSelection>>;
 }
 
 export const DEFAULT_CONFIG: CohorsConfig = {
@@ -45,11 +62,7 @@ export const DEFAULT_CONFIG: CohorsConfig = {
   praefectusRotationThreshold: 1,
   defaultBaseRef: "main",
   boardRefreshSeconds: 30,
-  routing: {
-    workers: [],
-    reviewers: [],
-    coordination: [],
-  },
+  routing: {},
 };
 
 const CONFIG_FILENAME = "config.json";

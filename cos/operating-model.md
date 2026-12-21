@@ -23,6 +23,7 @@ rex 👑 ──► dux 🦅 (one session, the only rex-facing surface)
 | ⚖️ Quaesitor | Independent reviewer. Different model family from the author. | `delegate_task` brief |
 | 🥊 Provocator | Adversarial reviewer (high-rigor tasks). Tries to break the code. | `delegate_task` brief |
 | 🔭 Explorator | Read-only scout. Surveys codebase, traces call chains, evaluates approaches. | `delegate_task` brief |
+| 🎨 Artifex | UI/creative specialist. Interface design, visual polish, UX copy, theming, motion. | `delegate_task` brief |
 | Memory | Distilled rex-wide preferences and per-repo invariants. | `preferences.md` |
 | Routing | Model routing bands and rotation guidelines. | `routing/policy.md` |
 | Tracker | Tasks: backlog, history, the key that links threads, the durable wake. | `tracker/` |

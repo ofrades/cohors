@@ -23,6 +23,7 @@ rex 👑 (you, the owner)
 | **Quaesitor** | Examiner | Independent code review. Different model family. |
 | **Provocator** | Challenger | Adversarial testing. Tries to break the implementation. |
 | **Explorator** | Scout | Read-only reconnaissance before work begins. |
+| **Artifex** | Craftsman | UI/creative work: design, polish, UX copy. |
 
 ## How It Works
 

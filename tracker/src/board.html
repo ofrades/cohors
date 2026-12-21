@@ -525,23 +525,24 @@
     <div class="section">
       <div class="section-title">Model routing</div>
       <p style="color:var(--faint);font-size:10px;margin:0 0 8px;line-height:1.5">
-        Ordered matchers, one per line. Case-insensitive substrings matched against
-        <code>instanceId/model</code> from your capabilities snapshot. First match wins.
-        Empty = T3 Code default. Reviewers always get a different model than the author.
-        Resolve with <code>home-tasks resolve-models</code>.
+        Concrete model per role, filled by the dux onboarding interview.
+        Dropdowns show what your capabilities snapshot actually offers.
+        Empty roles use the T3 Code default.
       </p>
-      <div class="field">
-        <label for="cfgRouteWorkers">Workers (miles, explorator)</label>
-        <textarea class="textarea" id="cfgRouteWorkers" placeholder="mistral&#10;deepseek&#10;glm&#10;haiku"></textarea>
+      <div id="routingEmpty" hidden style="margin-bottom:8px">
+        <p style="color:var(--yellow);font-size:11px;margin:0 0 6px">
+          No model selections yet — the dux onboarding interview fills these.
+        </p>
       </div>
-      <div class="field">
-        <label for="cfgRouteReviewers">Reviewers (quaesitor, provocator)</label>
-        <textarea class="textarea" id="cfgRouteReviewers" placeholder="mistral&#10;deepseek&#10;glm"></textarea>
+      <div id="routingRoles"></div>
+      <div id="routingWarning" hidden style="color:var(--yellow);font-size:10px;margin:6px 0"></div>
+      <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap">
+        <button class="button ghost" id="retriggerOnboardingAll" type="button">Retrigger onboarding (all roles)</button>
       </div>
-      <div class="field">
-        <label for="cfgRouteCoordination">Coordination (dux, praefectus)</label>
-        <textarea class="textarea" id="cfgRouteCoordination" placeholder="neon&#10;opus&#10;astra&#10;helium"></textarea>
-      </div>
+      <p style="color:var(--faint);font-size:9px;margin:6px 0 0;line-height:1.5">
+        Retrigger notifies the dux coordinator thread, which starts the interview.
+        Per-role retrigger buttons sit next to each role below.
+      </p>
     </div>
     <div class="modal-actions">
       <button class="button ghost" id="cancelSettings" type="button">Cancel</button>
@@ -1163,17 +1164,167 @@ async function deleteProject(prefix) {
 
 // ─── Settings ──────────────────────────────────────────────────────────────
 
+const ROUTE_ROLES = [
+  ["dux", "🦅 Dux"],
+  ["praefectus", "🛡️ Praefectus"],
+  ["miles", "⚔️ Miles"],
+  ["explorator", "🔭 Explorator"],
+  ["quaesitor", "⚖️ Quaesitor"],
+  ["provocator", "🥊 Provocator"],
+  ["artifex", "🎨 Artifex"],
+];
+
+// Per-role selections being edited: { [role]: {instanceId, model, options} | null }
+let routingState = {};
+let capabilitiesSnapshot = { providers: [] };
+
 async function openSettings() {
   try {
-    const config = await api("/api/config");
+    const [config, caps] = await Promise.all([
+      api("/api/config"),
+      api("/api/capabilities"),
+    ]);
+    capabilitiesSnapshot = caps;
     $("cfgDuxRotation").value = config.duxRotationThreshold;
     $("cfgPraefectusRotation").value = config.praefectusRotationThreshold;
     $("cfgBaseRef").value = config.defaultBaseRef;
     $("cfgRefresh").value = config.boardRefreshSeconds;
-    $("cfgRouteWorkers").value = (config.routing.workers || []).join("\n");
-    $("cfgRouteReviewers").value = (config.routing.reviewers || []).join("\n");
-    $("cfgRouteCoordination").value = (config.routing.coordination || []).join("\n");
+    routingState = JSON.parse(JSON.stringify(config.routing || {}));
+    renderRoutingRoles();
     $("settingsModal").classList.add("open");
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+function providerById(instanceId) {
+  return (capabilitiesSnapshot.providers || []).find(
+    (p) => p.providerInstanceId === instanceId
+  );
+}
+
+function renderRoutingRoles() {
+  const hasAny = Object.keys(routingState).length > 0;
+  const hasSnapshot = (capabilitiesSnapshot.providers || []).length > 0;
+  $("routingEmpty").hidden = hasAny;
+  const container = $("routingRoles");
+  container.innerHTML = ROUTE_ROLES.map(([role, label]) => {
+    const sel = routingState[role] || null;
+    const providers = capabilitiesSnapshot.providers || [];
+    const providerOpts = [
+      `<option value="">— default —</option>`,
+      ...providers.map((p) =>
+        `<option value="${esc(p.providerInstanceId)}" ${sel && sel.instanceId === p.providerInstanceId ? "selected" : ""}>${esc(p.displayName || p.providerInstanceId)}</option>`
+      ),
+    ].join("");
+    const provider = sel ? providerById(sel.instanceId) : null;
+    const models = provider ? provider.models || [] : [];
+    const modelOpts = [
+      `<option value="">— default —</option>`,
+      ...models.map((m) =>
+        `<option value="${esc(m.id)}" ${sel && sel.model === m.id ? "selected" : ""}>${esc(m.label || m.id)}</option>`
+      ),
+    ].join("");
+    // Option dropdowns for the selected model (reasoning effort etc.).
+    const model = models.find((m) => sel && m.id === sel.model);
+    const optionFields = (model && model.options ? model.options : []).map((opt) => {
+      const current = sel && sel.options ? sel.options[opt.id] : (opt.default ?? "");
+      const values = (opt.values || []).map((v) =>
+        `<option value="${esc(String(v))}" ${String(current) === String(v) ? "selected" : ""}>${esc(String(v))}</option>`
+      ).join("");
+      return `<span style="display:inline-flex;align-items:center;gap:4px">
+        <label style="color:var(--faint);font-size:9px">${esc(opt.id)}</label>
+        <select class="select" style="width:auto;padding:3px 5px" data-role="${role}" data-option="${esc(opt.id)}">
+          <option value="">—</option>${values}
+        </select>
+      </span>`;
+    }).join("");
+    return `<div style="display:flex;align-items:center;gap:6px;padding:5px 0;border-top:1px solid var(--line);flex-wrap:wrap">
+      <span style="min-width:130px;font-size:11px;color:var(--bright)">${label}</span>
+      <select class="select" style="width:auto;max-width:180px" data-role="${role}" data-kind="provider" ${hasSnapshot ? "" : "disabled"}>${providerOpts}</select>
+      <select class="select" style="width:auto;max-width:180px" data-role="${role}" data-kind="model" ${sel ? "" : "disabled"}>${modelOpts}</select>
+      ${optionFields}
+      <button class="button ghost" style="padding:3px 6px;font-size:9px;margin-left:auto" data-retrigger-role="${role}" type="button" title="Retrigger onboarding for ${role}">↻</button>
+    </div>`;
+  }).join("");
+
+  // Wire change handlers.
+  container.querySelectorAll("select[data-kind='provider']").forEach((el) => {
+    el.addEventListener("change", () => {
+      const role = el.dataset.role;
+      const instanceId = el.value;
+      if (!instanceId) { delete routingState[role]; }
+      else {
+        const p = providerById(instanceId);
+        const firstModel = p && p.models && p.models[0] ? p.models[0].id : "";
+        routingState[role] = { instanceId, model: firstModel, options: defaultOptionsFor(instanceId, firstModel) };
+      }
+      renderRoutingRoles();
+    });
+  });
+  container.querySelectorAll("select[data-kind='model']").forEach((el) => {
+    el.addEventListener("change", () => {
+      const role = el.dataset.role;
+      const sel = routingState[role];
+      if (!sel) return;
+      if (!el.value) { delete routingState[role]; }
+      else {
+        sel.model = el.value;
+        sel.options = defaultOptionsFor(sel.instanceId, el.value);
+      }
+      renderRoutingRoles();
+    });
+  });
+  container.querySelectorAll("select[data-option]").forEach((el) => {
+    el.addEventListener("change", () => {
+      const role = el.dataset.role;
+      const sel = routingState[role];
+      if (!sel) return;
+      sel.options = sel.options || {};
+      if (el.value === "") delete sel.options[el.dataset.option];
+      else sel.options[el.dataset.option] = el.value;
+      checkIndependenceWarning();
+    });
+  });
+  container.querySelectorAll("[data-retrigger-role]").forEach((el) => {
+    el.addEventListener("click", () => retriggerOnboarding(el.dataset.retriggerRole));
+  });
+  checkIndependenceWarning();
+}
+
+function defaultOptionsFor(instanceId, modelId) {
+  const p = providerById(instanceId);
+  const m = p && (p.models || []).find((x) => x.id === modelId);
+  const out = {};
+  for (const opt of (m && m.options) || []) {
+    if (opt.default !== undefined && opt.default !== null) out[opt.id] = opt.default;
+  }
+  return out;
+}
+
+function checkIndependenceWarning() {
+  const author = routingState.praefectus;
+  const warnings = [];
+  for (const role of ["quaesitor", "provocator"]) {
+    const sel = routingState[role];
+    if (author && sel && author.instanceId === sel.instanceId && author.model === sel.model) {
+      warnings.push(`${role} shares the author's exact model — review is not independent`);
+    }
+  }
+  const el = $("routingWarning");
+  el.hidden = warnings.length === 0;
+  el.textContent = warnings.join(" · ");
+}
+
+async function retriggerOnboarding(role) {
+  try {
+    const result = await api("/api/onboarding/retrigger", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(role ? { role } : {}),
+    });
+    if (result.ok) toast(`Onboarding requested${role ? ` for ${role}` : ""} — the dux will start the interview`);
+    else toast(`Coordinator not reachable: ${result.result && result.result.note ? result.result.note : "unknown"}`);
   } catch (error) {
     toast(error.message);
   }
@@ -1184,17 +1335,12 @@ function closeSettings() {
 }
 
 async function saveSettings() {
-  const lines = (id) => $(id).value.split("\n").map((s) => s.trim()).filter(Boolean);
   const body = {
     duxRotationThreshold: Number($("cfgDuxRotation").value) || 5,
     praefectusRotationThreshold: Number($("cfgPraefectusRotation").value) || 1,
     defaultBaseRef: $("cfgBaseRef").value.trim() || "main",
     boardRefreshSeconds: Number($("cfgRefresh").value) || 30,
-    routing: {
-      workers: lines("cfgRouteWorkers"),
-      reviewers: lines("cfgRouteReviewers"),
-      coordination: lines("cfgRouteCoordination"),
-    },
+    routing: routingState,
   };
   try {
     await api("/api/config", {
@@ -1231,6 +1377,7 @@ $("cancelNew").addEventListener("click", closeModal);
 $("createNew").addEventListener("click", createTask);
 $("cancelSettings").addEventListener("click", closeSettings);
 $("saveSettings").addEventListener("click", saveSettings);
+$("retriggerOnboardingAll").addEventListener("click", () => retriggerOnboarding(null));
 $("settingsModal").addEventListener("click", (event) => {
   if (event.target === $("settingsModal")) closeSettings();
 });

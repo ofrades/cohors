@@ -50,10 +50,15 @@ describe("config", () => {
 
   test("saveConfig merges routing partially", () => {
     const dir = tempDir();
-    saveConfig(dir, { routing: { ...DEFAULT_CONFIG.routing, workers: ["mistral"] } });
+    saveConfig(dir, {
+      routing: {
+        ...DEFAULT_CONFIG.routing,
+        miles: { instanceId: "prov", model: "fast-model" },
+      },
+    });
     const config = loadConfig(dir);
-    expect(config.routing.workers).toEqual(["mistral"]);
-    expect(config.routing.coordination).toEqual([]); // default preserved
+    expect(config.routing.miles).toEqual({ instanceId: "prov", model: "fast-model" });
+    expect(config.routing.dux).toBeUndefined(); // default preserved
     cleanup();
   });
 

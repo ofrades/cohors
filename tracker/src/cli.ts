@@ -1,6 +1,5 @@
 #!/usr/bin/env bun
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
 
 import {
   catchUpPendingComments,
@@ -32,7 +31,7 @@ import {
 } from "./format";
 import { agentContext, commentIdentity } from "./identity";
 import { overviewFor } from "./overview";
-import { resolveModels, type CapabilitiesSnapshot } from "./resolver";
+import { buildWorkflowModels } from "./routing";
 import { isTaskPriority, isTaskStatus, type TaskPriority } from "./types";
 
 type Flags = Record<string, string | boolean>;
@@ -226,8 +225,8 @@ Usage:
   home-tasks label create --project PROJ --name bug [--color red]
   home-tasks export
   home-tasks resolve-models
-                    resolve routing preferences to concrete models using
-                    tracker/data/capabilities.json; outputs a payload fragment
+                    build the dux workflow payload's "models" fragment from
+                    config.json routing (filled by onboarding / Settings)
   home-tasks serve [--port 4680] [--open] [--tailscale]
   home-tasks open [KEY] [--port 4680]
   home-tasks init
@@ -315,35 +314,22 @@ async function main(): Promise<void> {
     }
 
     case "resolve-models": {
-      // Resolve routing preferences to concrete models using the
-      // capabilities snapshot saved by the dux session at
-      // tracker/data/capabilities.json. Output is a JSON fragment to
-      // merge into the dux workflow payload's "models" field.
+      // Build the dux workflow payload's "models" fragment from the
+      // concrete per-role selections in config.json (filled by onboarding
+      // or the Settings dropdowns). Roles without a selection are omitted
+      // and use the T3 Code default.
       const directory = getDataDir();
-      const snapshotPath = join(directory, "capabilities.json");
-      let snapshot: CapabilitiesSnapshot;
-      try {
-        snapshot = JSON.parse(readFileSync(snapshotPath, "utf8")) as CapabilitiesSnapshot;
-      } catch {
-        throw new Error(
-          `No capabilities snapshot at ${snapshotPath}.\n` +
-            "The dux session saves it after calling orchestrator_capabilities.\n" +
-            "See cos/routing/policy.md for the snapshot format.",
-        );
-      }
-      if (!Array.isArray(snapshot.models)) {
-        throw new Error(`Invalid snapshot at ${snapshotPath}: "models" must be an array.`);
-      }
       const config = loadConfig(directory);
-      const resolved = resolveModels(config, snapshot);
-      for (const warning of resolved.warnings) {
+      const { models, warnings } = buildWorkflowModels(config);
+      for (const warning of warnings) {
         console.error(`warning: ${warning}`);
       }
-      // Payload fragment: only include roles that resolved to a model.
-      const models: Record<string, unknown> = {};
-      if (resolved.praefectus) models.praefectus = resolved.praefectus;
-      if (resolved.quaesitor) models.quaesitor = resolved.quaesitor;
-      if (resolved.provocator) models.provocator = resolved.provocator;
+      if (Object.keys(models).length === 0) {
+        console.error(
+          "no model selections configured — run onboarding first " +
+            "(or set them in the board's Settings page)",
+        );
+      }
       console.log(JSON.stringify({ models }, null, 2));
       return;
     }

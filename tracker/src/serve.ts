@@ -1,9 +1,10 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { postComment } from "./coordinator";
-import { loadConfig, saveConfig, type CohorsConfig } from "./config";
+import { postComment, sendToCoordinator } from "./coordinator";
+import { loadConfig, saveConfig, MODEL_ROLES, type CohorsConfig, type ModelRole } from "./config";
 import { getDataDir, Store, withWriteLock } from "./data";
+import { parseSnapshot } from "./routing";
 import {
   buildOverview,
   loadThreads,
@@ -172,6 +173,33 @@ export async function startServer(options: {
           }
           const body = (await request.json()) as Partial<CohorsConfig>;
           return json(saveConfig(getDataDir(), body));
+        }
+        if (url.pathname === "/api/capabilities" && request.method === "GET") {
+          // The capabilities snapshot saved by the dux session after calling
+          // orchestrator_capabilities. Drives the Settings model dropdowns.
+          const path = join(getDataDir(), "capabilities.json");
+          try {
+            return json(parseSnapshot(JSON.parse(readFileSync(path, "utf8"))));
+          } catch {
+            return json({ providers: [], savedAt: null });
+          }
+        }
+        if (url.pathname === "/api/onboarding/retrigger" && request.method === "POST") {
+          if (!fromBoardPage(request)) {
+            return json({ error: "Onboarding requests must come from the board page." }, 403);
+          }
+          const body = (await request.json()) as { role?: string };
+          const role = body.role;
+          if (role !== undefined && !MODEL_ROLES.includes(role as ModelRole)) {
+            return json({ error: `unknown role: ${role}` }, 400);
+          }
+          const scope = role ? `role "${role}"` : "all roles";
+          const result = await sendToCoordinator(
+            getDataDir(),
+            `[cohors board] Rex requested model onboarding retrigger for ${scope}. ` +
+              `Start the onboarding interview for ${scope} per cos/roles/dux/SKILL.md.`,
+          );
+          return json({ ok: "to" in result, result });
         }
         if (url.pathname === "/api/board") {
           return json(await boardData(url.searchParams.get("project") ?? undefined));

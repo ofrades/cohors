@@ -1,123 +1,114 @@
 # Model routing policy
 
-Models are resolved from **preferences** (what you want) against a
-**capabilities snapshot** (what you have). This maps cleanly onto whatever
-subscriptions each user has — preferences are portable matchers, not
-hardcoded provider IDs.
+Model selections are **concrete per-role choices** — provider instance,
+model, and provider options (e.g. reasoning effort). They start **empty**
+and are filled by the **dux onboarding interview**, not by hand-edited
+matchers or free text.
 
 ## The flow
 
 ```
-dux session                          tracker                    workflow sandbox
-     │                                  │                              │
-     │ 1. orchestrator_capabilities     │                              │
-     │    (session tool)                │                              │
-     │                                  │                              │
-     │ 2. write snapshot                │                              │
-     ├─────────────────────────────────►│ tracker/data/                │
-     │    (JSON, format below)          │   capabilities.json          │
-     │                                  │                              │
-     │ 3. resolve-models                │                              │
-     ├─────────────────────────────────►│ reads snapshot +             │
-     │                                  │   config.json preferences    │
-     │                                  │   → concrete models          │
-     │                                  │                              │
-     │ 4. start workflow with           │                              │
-     │    models in payload             │                              │
-     ├─────────────────────────────────────────────────────────────────►│
-     │                                  │                              │ 5. agent()
-     │                                  │                              │    passes model
+first dux session (or retrigger)          tracker                 consumers
+        │                                   │                         │
+        │ 1. orchestrator_capabilities      │                         │
+        │    (live providers + models       │                         │
+        │     + option descriptors)         │                         │
+        │                                   │                         │
+        │ 2. save snapshot as-is            │                         │
+        ├──────────────────────────────────►│ tracker/data/           │
+        │                                   │   capabilities.json     │
+        │                                   │   (drives Settings      │
+        │                                   │    dropdowns)           │
+        │                                   │                         │
+        │ 3. recommend per role             │                         │
+        │    (intelligence vs cost),        │                         │
+        │    rex agrees or dictates         │                         │
+        │                                   │                         │
+        │ 4. write concrete selections      │                         │
+        ├──────────────────────────────────►│ config.json → routing   │
+        │                                   │                         │
+        │                                   │ 5a. resolve-models ─────┼──► workflow
+        │                                   │     payload fragment    │    (dux.ts
+        │                                   │                         │     agent model=)
+        │                                   │                         │
+        │                                   │ 5b. praefectus reads ───┼──► delegate_task
+        │                                   │     role entry          │    target:
+        │                                   │                         │    providerInstanceId,
+        │                                   │                         │    model, options
 ```
 
-The workflow sandbox cannot discover models itself — resolution always
-happens outside and flows in via the payload. This matches the pattern in
-`repo-task.ts` (`model` is a payload field).
+## Onboarding
 
-## Capabilities snapshot format
+Runs at first dux session when `config.json` → `routing` is empty, and
+retriggered on rex request — in chat, or from the board's Settings page
+(global or per role; the button notifies the coordinator thread).
 
-`tracker/data/capabilities.json` (gitignored). The dux session writes it
-after calling `orchestrator_capabilities`:
-
-```json
-{
-  "savedAt": "2026-12-21T12:00:00Z",
-  "models": [
-    { "instanceId": "my-mistral-sub", "model": "mistral-5-0-flash" },
-    { "instanceId": "my-mistral-sub", "model": "deepseek-v4-1-flash" },
-    { "instanceId": "my-claude-sub", "model": "haiku-5-5" }
-  ]
-}
-```
-
-One entry per available model. `instanceId` is the provider instance slug,
-`model` is the model name — both as `orchestrator_capabilities` reports them.
-Refresh the snapshot when subscriptions or models change.
-
-## Preferences format
-
-`tracker/data/config.json` → `routing` (editable via the board's Settings
-page). Three ordered lists of matchers:
-
-| List | Roles | Purpose |
-|---|---|---|
-| `workers` | miles, explorator | Routine execution — optimize cost/speed |
-| `reviewers` | quaesitor, provocator | Review — must differ from the author's model |
-| `coordination` | dux, praefectus | Coordination — optimize intelligence |
-
-Each matcher is a **case-insensitive substring** matched against
-`"{instanceId}/{model}"`. First preference with an available match wins;
-within one preference, snapshot order decides. Empty list = no override =
-T3 Code default.
-
-Example (a user with a Mistral subscription plus Claude fallback):
+1. **Discover**: call `orchestrator_capabilities`, save `providers` as-is
+   to `tracker/data/capabilities.json` (with `savedAt`). The snapshot keeps
+   real option descriptors — that is what the Settings dropdowns render.
+2. **Recommend**: per role, propose provider + model + options from what
+   the snapshot offers. Heuristic — intelligence vs cost:
+   - `miles`, `explorator`: cheapest capable; routine execution.
+   - `quaesitor`, `provocator`: capable reviewers; **different model from
+     the praefectus** (same provider is fine).
+   - `dux`, `praefectus`: strongest available; coordination and judgment.
+   - `artifex`: strong creative/UI models; design work needs taste, not
+     the cheapest tier.
+3. **Agree**: the rex approves or dictates changes conversationally.
+4. **Write**: save to `config.json` → `routing`:
 
 ```json
 {
   "routing": {
-    "workers": ["mistral-5", "deepseek", "glm", "haiku"],
-    "reviewers": ["deepseek", "glm", "mistral-5", "haiku"],
-    "coordination": ["neon", "opus", "astra", "helium"]
+    "praefectus": {
+      "instanceId": "antigravity",
+      "model": "gemini-4-neon",
+      "options": { "effort": "high" }
+    }
   }
 }
 ```
 
-## Reviewer independence
+Option ids and valid values come from the snapshot's option descriptors —
+never invent them. A role without an entry uses the T3 Code default.
 
-Reviewers must use a **different model** than the author (praefectus).
-Same provider instance is fine — independence comes from the model, not
-the provider. The resolver enforces this by excluding the author's exact
-`instanceId+model` when resolving reviewers. The provocator additionally
-prefers a model distinct from the quaesitor's when one is available.
+## Consumers
 
-The workflow double-checks the payload and posts a warning comment if a
-reviewer model is identical to the author's.
-
-## Resolving
+**Workflow payload** (dux → praefectus/quaesitor/provocator):
 
 ```bash
 bun run tracker/src/cli.ts resolve-models
 ```
 
-Outputs a JSON fragment to merge into the workflow payload:
+Prints the `{"models": {...}}` fragment to merge into the payload. Options
+are converted from config's Record shape to the workflow's array shape
+(`[{id, value}]`). Warnings go to stderr — notably reviewer independence.
 
-```json
-{
-  "models": {
-    "praefectus": { "instanceId": "antigravity", "model": "gemini-4-neon" },
-    "quaesitor":  { "instanceId": "mistral-sub", "model": "deepseek-v4-1-flash" },
-    "provocator": { "instanceId": "mistral-sub", "model": "glm-5-3-flash" }
-  }
-}
-```
+**delegate_task** (praefectus → miles/explorator/artifex): the praefectus
+reads the role's entry from `config.json` and passes
+`target: { providerInstanceId, model, options }` (Record shape, per the
+delegate_task schema).
 
-Warnings (unmatched preferences, independence fallbacks) go to stderr.
-Roles that resolve to `null` are omitted — the workflow then uses the
-T3 Code default for that role.
+## Reviewer independence
+
+Quaesitor and provocator must not share the author's (praefectus) exact
+`instanceId`+`model`. Same provider is fine — independence comes from the
+model. Enforced as a warning at three levels: onboarding recommendations,
+the Settings UI (inline warning), and `resolve-models` stderr. The workflow
+also double-checks the payload and posts a warning comment.
+
+## Settings page
+
+The board's Settings page renders per-role dropdowns populated from the
+capabilities snapshot: provider → model → that model's options. Changes
+save to `config.json`. Empty state prompts for onboarding; retrigger
+buttons (global + per role) notify the coordinator thread.
 
 ## Rotation rules
 
-1. Refresh the capabilities snapshot when subscriptions change.
-2. Match reasoning effort to task complexity via model `options` when the
-   provider supports it.
-3. Never rotate a model mid-task on a continuing thread — the runtime
+1. Refresh the capabilities snapshot when subscriptions or catalogs change
+   (`orchestrator_capabilities` with `refresh: true`).
+2. Never change a model mid-task on a continuing thread — the runtime
    keeps how the thread started. Rotate at task boundaries only.
+3. Re-onboard a role when its model leaves the catalog or the rex wants
+   different trade-offs.

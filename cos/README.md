@@ -21,6 +21,7 @@ How to run every repo as one campaign with one dux 🦅. Roman titles, artifact-
 | Quaesitor | ⚖️ | Examiner | Independent review, different model family |
 | Provocator | 🥊 | Challenger | Adversarial pass on high-rigor tasks |
 | Explorator | 🔭 | Scout | Read-only reconnaissance |
+| Artifex | 🎨 | Craftsman | UI/creative work: design, polish, UX copy |
 
 ## Starting
 

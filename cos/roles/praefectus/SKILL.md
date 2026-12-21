@@ -52,6 +52,8 @@ That comment is what a fresh session resumes from. A scope change is a comment, 
 3. **Delegate judgment.** Use `delegate_task` for code writing, reviews, investigation. Self-contained brief; no history.
    - **🔭 Explorator** — when you need read-only reconnaissance first. Use the explorator brief template from `roles/dux/SKILL.md`.
    - **⚔️ Miles** — when you need implementation. Use the miles brief template from `roles/dux/SKILL.md`.
+   - **🎨 Artifex** — when you need UI/creative work: interface design, visual polish, UX copy, theming, motion. Use the artifex brief template from `roles/dux/SKILL.md`.
+   - **Model selection.** Before delegating, read `tracker/data/config.json` → `routing` → the role's entry and pass it as the delegate target: `target: { providerInstanceId, model, options }`. Roles without an entry inherit the default. If routing is empty, model onboarding has not happened — raise a Decision to the dux rather than guessing.
 
 ## Report
 

@@ -49,7 +49,7 @@ That comment is what a fresh session resumes from. A scope change is a comment, 
 
 1. **Shell first.** Run checks, builds, formatters, git yourself. Deterministic work never needs a ⚔️ miles.
 2. **Bounded reads.** Evidence from `git diff --stat`, `git log --oneline`, `head -40` of a log.
-3. **Delegate judgment.** Use `delegate_task` for code writing, reviews, investigation. Self-contained brief; no history.
+3. **Delegate judgment.** Use `delegate_task` for code writing and investigation (reviews too, but only outside a workflow run — see below). Wait for each delegate in the foreground. Self-contained brief; no history.
    - **🔭 Explorator** — when you need read-only reconnaissance first. Use the explorator brief template from `roles/dux/SKILL.md`.
    - **⚔️ Miles** — when you need implementation. Use the miles brief template from `roles/dux/SKILL.md`.
    - **🎨 Artifex** — when you need UI/creative work: interface design, visual polish, UX copy, theming, motion. Use the artifex brief template from `roles/dux/SKILL.md`.
@@ -68,6 +68,18 @@ Next: what the dux or rex should do
 ```
 
 The `Outcome:` line must be exactly `Outcome: done`, `Outcome: blocked`, or `Outcome: needs decision`.
+
+## Inside a dux workflow run
+
+When your brief comes from the dux workflow (it ends with `t3_submit_output`), the workflow owns the gates. In that case:
+
+- **No reviews.** Do not start 🔭/⚖️/🥊 review or adversarial agents. The workflow runs the quaesitor and provocator independently, on their own worktrees at your head commit.
+- **No status changes.** Do not run `update --status`. The workflow sets `in_review` after its gates pass, which is what notifies the dux.
+- **No `Outcome:` comment.** Your report goes back through `t3_submit_output`; the workflow posts the evidence. An `Outcome:` comment would ping the dux before the gates have run.
+- **Nothing in the background.** Never end a turn "waiting for" a command or delegate. A turn that ends without `t3_submit_output` fails the run.
+- **Submit last.** Report `head` (`git rev-parse HEAD`, after pushing) and `worktree` (`pwd`) exactly; the workflow verifies and reviews that commit.
+
+The hand-off below applies when the dux sends you work directly, not through a workflow.
 
 ## Hand-off
 

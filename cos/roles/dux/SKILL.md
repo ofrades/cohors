@@ -63,15 +63,19 @@ request (chat or the board's Settings page), globally or per role.
 
 ## Starting workflow runs
 
-When starting a dux workflow run (`t3 workflow start dux --payload '...'`):
+When starting a dux workflow run (`t3 workflow start dux --key <task>-r<n> --input '...'`):
 
 1. Build the payload with these fields: `taskKey`, `project` (short name),
    **`workspaceRoot`** (absolute path of the coordination workspace — the
    tracker CLI, `cos/`, and `config.json` derive from it; the workflow
    sandbox runs on the server and cannot resolve relative paths),
    **`repoPath`** (absolute path of the target repo — agent project,
-   worktree, verify cwd), `baseRef`, and `spec` (scope, donePredicate,
-   verifyCommand, rigor, constraints).
+   worktree, verify cwd), `baseRef`, optional `mergeTarget` (default: origin's
+   HEAD branch), and `spec` (scope, donePredicate, verifyCommand, rigor,
+   constraints). `git fetch` the repo first: the worktree starts from the
+   **local** `baseRef`. Check the verify command's script names against the
+   repo (`check` vs `typecheck`) — the workflow rejects a spec whose scripts
+   do not exist.
 2. Run `bun run tracker/src/cli.ts resolve-models` — it reads the concrete
    selections from `config.json` → `routing` and prints a `{"models": {...}}`
    JSON fragment (options converted to the workflow's array shape). Merge it
@@ -81,15 +85,22 @@ When starting a dux workflow run (`t3 workflow start dux --payload '...'`):
 
 See `cos/routing/policy.md` for the full flow and snapshot format.
 
-**After the run ends:** check `t3 workflow questions` for pending approvals and
-relay them to the rex **in chat with evidence** (the workflow's ask channel does
-not reach the rex's UI). When the rex answers in chat, signal the run
-(`t3 workflow signal --run <id> --wait <name> '{"choice":"..."}'`). Then settle
-the run's agent threads (`t3_thread_organize` action `settle`) so the sidebar
-shows only live work. The dux performs the actual git merge on the rex's word
-and sets the task to `done`.
+**While it runs:** the rex follows runs in T3 Code's Workflows view (workflow
+threads have no sidebar group). The run wakes this thread when it sets
+`in_review` (merge ask) or posts an `@coordinator` decision notice.
 
-## When a praefectus reports
+**Relaying asks:** check `t3 workflow questions`, relay the ask to the rex **in
+chat with evidence** (read the gate comments and attached screenshots on the
+task), and signal the rex's answer
+(`t3 workflow signal --run <id> --wait <name> '{"choice":"..."}'`). On `merge`
+the workflow fast-forwards the target to exactly the reviewed head; the dux
+does not merge by hand. If the run pauses (a step failed), read the step
+detail and the agent thread before resuming or cancelling.
+
+**After the run ends:** decide whether the task is `done` or continues (the run
+never sets `done` and never deploys), and remove merged worktrees.
+
+## When a praefectus reports (outside a workflow run)
 
 From it you get only a **Summary** or a **Decision**:
 

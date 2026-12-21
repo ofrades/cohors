@@ -8,13 +8,21 @@ The dux workflow — enforces the full pipeline:
 
 ```
 Gate 0: Rotation enforcement (after N completed tasks, asks rex)
-Gate 1: Spec validation (falsifiable done predicate + verify command)
-Gate 2: Praefectus agent (fresh thread per task, worktree isolation)
-Gate 3: Quaesitor review (medium+high rigor)
-Gate 4: Provocator adversarial pass (high rigor)
-Gate 5: Final verification (high rigor — dux runs verify command)
-Gate 6: Rex merge approval (ask, 2-day timeout)
+Gate 1: Spec validation (falsifiable predicate; verify scripts must exist),
+        Spec comment posted on the task, merge target resolved
+Gate 2: Praefectus agent (fresh worktree from the LOCAL baseRef). Work only:
+        no reviews, no status changes, foreground only; reports head + worktree.
+        Blocked/needs decision → rex ask; "resume" sends the same thread back.
+Gate 3: Workflow verify in the praefectus worktree at the reported head
+        (one fix round on the same thread, then stop)
+Gate 4: Quaesitor review (medium+high) — own worktree at the head
+Gate 5: Provocator adversarial pass (high) — own worktree at the head
+Gate 6: Workflow sets in_review (notifies the dux) → rex merge ask
+Gate 7: Merge — fast-forward push of exactly the reviewed head to the target
 ```
+
+The dux relays the merge ask to the rex in chat and answers it with
+`t3 workflow signal`. The run never deploys and never marks the task done.
 
 ## Installation
 

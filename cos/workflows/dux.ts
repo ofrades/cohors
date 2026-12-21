@@ -123,6 +123,8 @@ const DuxPayload = Schema.Struct({
   // Target repo for the work: agent project, worktree, verify cwd.
   repoPath: Schema.String,
   baseRef: Schema.String,
+  // Branch the approved work lands on. Default: origin's HEAD branch.
+  mergeTarget: Schema.optional(Schema.String),
   spec: Schema.Struct({
     scope: Schema.String,
     donePredicate: Schema.String,
@@ -145,6 +147,10 @@ const PraefectusReport = Schema.Struct({
   changed: Schema.String,
   evidence: Schema.String,
   branch: Schema.String,
+  // Commit the work ends at and the worktree it lives in. The workflow
+  // verifies and reviews exactly this commit, not the main checkout.
+  head: Schema.String,
+  worktree: Schema.String,
   contract: Schema.String,
 });
 
@@ -188,7 +194,7 @@ async function runVerifyCommand(
   try {
     const { stdout, stderr } = await execFileAsync(
       "bash", ["-c", command],
-      { cwd: repoPath, timeout: 300_000, maxBuffer: 1024 * 1024 * 10 },
+      { cwd: repoPath, timeout: 45 * 60_000, maxBuffer: 1024 * 1024 * 20 },
     );
     return { passed: true, output: (stdout + stderr).slice(-2000) };
   } catch (error: unknown) {
@@ -198,6 +204,52 @@ async function runVerifyCommand(
       output: ((err.stdout ?? "") + (err.stderr ?? "") + (err.message ?? "")).slice(-2000),
     };
   }
+}
+
+/**
+ * Check every `bun run <x>` / `mise run <x>` in the verify command names a
+ * script that exists in the target repo. Returns the missing ones.
+ */
+async function missingVerifyScripts(repoPath: string, command: string): Promise<string[]> {
+  const missing: string[] = [];
+  let scripts: Record<string, unknown> = {};
+  const pkg = join(repoPath, "package.json");
+  if (existsSync(pkg)) {
+    try {
+      scripts = (JSON.parse(readFileSync(pkg, "utf8")) as { scripts?: Record<string, unknown> }).scripts ?? {};
+    } catch {
+      /* unreadable package.json: every bun script counts as missing */
+    }
+  }
+  for (const match of command.matchAll(/\bbun run ([\w:.-]+)/g)) {
+    const name = match[1]!;
+    if (!name.includes("/") && !name.endsWith(".ts") && !(name in scripts)) missing.push(`bun run ${name}`);
+  }
+  for (const match of command.matchAll(/\bmise run ([\w:.-]+)/g)) {
+    const name = match[1]!;
+    try {
+      await execFileAsync("mise", ["tasks", "info", name], { cwd: repoPath, timeout: 30_000 });
+    } catch {
+      missing.push(`mise run ${name}`);
+    }
+  }
+  return missing;
+}
+
+async function git(cwd: string, args: string[]): Promise<string> {
+  const { stdout } = await execFileAsync("git", args, { cwd, timeout: 120_000 });
+  return stdout.trim();
+}
+
+/** The branch approved work lands on: explicit, else origin's HEAD branch. */
+async function resolveMergeTarget(repoPath: string, explicit: string | undefined): Promise<string> {
+  if (explicit) return explicit.replace(/^origin\//, "");
+  const ref = await git(repoPath, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]);
+  return ref.replace(/^origin\//, "");
+}
+
+async function setStatus(cliPath: string, taskKey: string, status: string): Promise<void> {
+  await execFileAsync("bun", ["run", cliPath, "update", taskKey, "--status", status]);
 }
 
 /** Build a campaign state summary from tracker overview. */
@@ -252,32 +304,41 @@ Spec (from the dux 🦅):
   Rigor: ${payload.spec.rigor}
   Constraints: ${payload.spec.constraints}
 
-Your job:
+Your job is the work only. The workflow owns verification, review, task
+status and merge — do not do them yourself.
 1. Refine the spec into a full Contract comment on the task:
    Contract: scope, done predicate, rigor, files, verify command, branch.
    Post it via: bun run ${paths.cliPath} comment ${payload.taskKey} --body "..." --author "praefectus 🛡️" --kind agent
-2. If the done predicate cannot be stated as true/false, report Outcome: needs decision.
-3. Do the work. Shell first. For read-only recon, use git log, git show,
-   git diff, grep, head, cat, find. Do not modify files during recon.
-4. Run the verify command: ${payload.spec.verifyCommand}
-5. Push the branch. Set the task to in_review:
-   bun run ${paths.cliPath} update ${payload.taskKey} --status in_review
-6. Report back with the PraefectusReport shape.
+2. If the done predicate cannot be stated as true/false, submit outcome "needs decision".
+3. Do the work in this worktree. Shell first. You may delegate implementation
+   to miles/artifex/explorator, but WAIT for each delegate in the foreground.
+4. Run the verify command in the foreground and read its result: ${payload.spec.verifyCommand}
+   If a script name in it is wrong, say so in evidence; do not silently swap it.
+5. Commit, and push the branch to origin. For UI changes, attach before/after
+   screenshots to the task (light and dark).
 
-Do not merge, deploy, or communicate externally. Those are the dux's boundaries.
+Do NOT:
+- start quaesitor/provocator or any other review — the workflow runs them independently;
+- change the task status (no update --status) — the workflow sets in_review after the gates;
+- merge, deploy, or communicate externally;
+- leave anything running in the background. Never end your turn "waiting for"
+  something: wait for it, then continue. Ending your turn without submitting fails the run.
 
-When finished, call t3_submit_output with JSON matching this shape:
+Your LAST action is t3_submit_output, with JSON matching this shape:
 {
   "outcome": "done" | "blocked" | "needs decision",
-  "changed": "what changed, with commit/branch",
+  "changed": "what changed, with commits",
   "evidence": "commands run and their result lines",
   "branch": "branch name",
+  "head": "full commit sha of the pushed head (git rev-parse HEAD)",
+  "worktree": "absolute path of this worktree (pwd)",
   "contract": "the full contract comment text"
-}`;
+}}`;
 
 const quaesitorBrief = (payload: {
   taskKey: string;
   branch: string;
+  mergeTarget: string;
   donePredicate: string;
   verifyCommand: string;
 }, report: unknown) => `You are the quaesitor ⚖️ reviewing task ${payload.taskKey}.
@@ -289,7 +350,8 @@ Verify command: ${payload.verifyCommand}
 Praefectus report:
 ${JSON.stringify(report)}
 
-Review the diff on branch ${payload.branch}. Check:
+Your worktree is checked out at the praefectus's head commit. Review the
+diff against the merge base with ${payload.mergeTarget} (git diff origin/${payload.mergeTarget}...HEAD). Check:
 - Correctness: does the code do what the done predicate requires?
 - Completeness: are all requirements addressed?
 - Robustness: are error paths handled?
@@ -297,7 +359,8 @@ Review the diff on branch ${payload.branch}. Check:
 - Style: does it follow the repo's AGENTS.md?
 
 Run the verify command yourself: ${payload.verifyCommand}
-Do not trust the praefectus's claims. Do not modify any files — read-only.
+Do not trust the praefectus's claims. Do not modify, commit or push anything.
+Do not start other agents or background jobs. Your LAST action is t3_submit_output.
 
 When finished, call t3_submit_output with JSON matching this shape:
 {
@@ -325,8 +388,10 @@ Your job is adversarial:
 - Race conditions, concurrency issues, resource leaks
 - Adversarial inputs: worst-case data, unexpected types, injection vectors
 
+Your worktree is checked out at the praefectus's head commit.
 Run the verify command AND write your own adversarial test scripts in /tmp.
-Do not modify production files.
+Do not modify, commit or push repo files. Do not start other agents or
+background jobs. Your LAST action is t3_submit_output.
 
 When finished, call t3_submit_output with JSON matching this shape:
 {
@@ -340,7 +405,7 @@ When finished, call t3_submit_output with JSON matching this shape:
 export default workflow(
   "dux",
   {
-    version: 12,
+    version: 13,
     payload: DuxPayload,
     returns: DuxResult,
     concurrency: 4,
@@ -447,31 +512,62 @@ export default workflow(
       );
     }
 
-    // ─── Gate 1: Validate spec ──────────────────────────────────────────
-    const specValid = yield* step(
+    // ─── Gate 1: Validate spec, record it on the task ───────────────────
+    const specProblems = yield* step(
       "validate-spec",
-      { returns: Schema.Boolean },
-      Effect.sync(() => {
+      { returns: Schema.Array(Schema.String) },
+      Effect.tryPromise(async () => {
+        const problems: string[] = [];
         const dp = payload.spec.donePredicate.trim();
         const vc = payload.spec.verifyCommand.trim();
-        if (dp.length < 10) return false;
-        if (vc.length < 3) return false;
+        if (dp.length < 10) problems.push("done predicate is too short to be falsifiable");
+        if (vc.length < 3) problems.push("verify command is empty");
         const vague = /\b(better|improve|fix|make|handle|various|etc)\b/i;
-        if (vague.test(dp) && !/[`"]|\d|pass|return|error|fail/i.test(dp)) return false;
-        return true;
+        if (vague.test(dp) && !/[`"]|\d|pass|return|error|fail/i.test(dp)) {
+          problems.push("done predicate is vague");
+        }
+        for (const missing of await missingVerifyScripts(payload.repoPath, vc)) {
+          problems.push(`verify command names a script that does not exist: ${missing}`);
+        }
+        return problems;
       }),
     );
-    if (!specValid) {
+    if (specProblems.length > 0) {
       yield* commentEffect(
         ws.cliPath,
         payload.taskKey,
-        `[dux 🦅] Spec rejected: done predicate or verify command is not falsifiable.\n` +
-          `Done predicate: "${payload.spec.donePredicate}"\n` +
-          `Verify command: "${payload.spec.verifyCommand}"`,
+        `[dux 🦅] Spec rejected:\n- ${specProblems.join("\n- ")}\n` +
+          `Done predicate: "${payload.spec.donePredicate}"\nVerify command: "${payload.spec.verifyCommand}"`,
         "dux workflow 🦅",
       );
-      return yield* stop(`Spec done predicate is not falsifiable: "${payload.spec.donePredicate}"`);
+      return yield* stop(`Spec rejected: ${specProblems.join("; ")}`);
     }
+
+    const mergeTarget = yield* step(
+      "merge-target",
+      { returns: Schema.String },
+      Effect.tryPromise(() => resolveMergeTarget(payload.repoPath, payload.mergeTarget)),
+    );
+
+    // The Spec comment is what the tracker's status guards look for.
+    yield* step(
+      "post-spec",
+      { returns: Schema.Void },
+      commentEffect(
+        ws.cliPath,
+        payload.taskKey,
+        [
+          "Spec:",
+          `- Scope: ${payload.spec.scope}`,
+          `- Done predicate: ${payload.spec.donePredicate}`,
+          `- Rigor: ${payload.spec.rigor}`,
+          `- Verify command: ${payload.spec.verifyCommand}`,
+          `- Constraints: ${payload.spec.constraints}`,
+          `- Base: ${payload.baseRef} · merge target: ${mergeTarget}`,
+        ].join("\n"),
+        "dux 🦅",
+      ),
+    );
 
     // ─── Gate 2: Praefectus does the work ───────────────────────────────
     const threadStore = praefectusThreadStore(payload.project);
@@ -502,10 +598,12 @@ export default workflow(
         ...(praefectusThreadId
           ? { thread: praefectusThreadId }
           : {
+              // Local ref: the dux fetches before starting, and work-in-progress
+              // branches (rescued or unpushed) exist only locally.
               workspace: {
                 type: "worktree" as const,
                 baseRef: payload.baseRef,
-                startFromOrigin: true,
+                startFromOrigin: false,
               },
             }),
         // Model only applies to fresh threads — a continuing thread keeps
@@ -523,7 +621,6 @@ export default workflow(
       "praefectus-thread-update",
       { returns: Schema.Void },
       Effect.gen(function* () {
-        // praefectus.thread may be a string ID or an object — extract safely.
         const rawThread = (praefectus as { thread?: unknown }).thread;
         const newThreadId =
           typeof rawThread === "string"
@@ -531,9 +628,7 @@ export default workflow(
             : rawThread != null && typeof rawThread === "object" && "id" in rawThread
               ? String((rawThread as { id: unknown }).id)
               : null;
-
-        if (newThreadId === null) return; // Skip audit if thread ID unavailable.
-
+        if (newThreadId === null) return;
         if (shouldRotate || threadInfo === null) {
           yield* threadStore.set({
             threadId: newThreadId,
@@ -541,29 +636,28 @@ export default workflow(
             project: payload.project,
             createdAt: new Date().toISOString(),
           });
-          if (shouldRotate && threadInfo !== null) {
-            yield* Effect.tryPromise(() =>
-              postTaskComment(
-                ws.cliPath,
-                payload.taskKey,
-                `[dux workflow 🦅] Praefectus 🛡️ rotated for ${payload.project}: ` +
-                  `old ${threadInfo.threadId.slice(0, 8)} (${threadInfo.tasksOnThread} tasks) ` +
-                  `→ new ${newThreadId.slice(0, 8)}.`,
-                "dux workflow 🦅",
-              ),
-            );
-          }
         } else {
-          yield* threadStore.set({
-            ...threadInfo,
-            tasksOnThread: threadInfo.tasksOnThread + 1,
-          });
+          yield* threadStore.set({ ...threadInfo, tasksOnThread: threadInfo.tasksOnThread + 1 });
         }
       }),
     );
 
-    const report = praefectus.value;
+    let report = praefectus.value;
+
+    // Blocked / needs decision: ask the rex. "resume" sends the same
+    // praefectus thread back to work with the decision (recorded on the task).
     if (report.outcome === "blocked" || report.outcome === "needs decision") {
+      yield* step(
+        "decision-notice",
+        { returns: Schema.Void },
+        commentEffect(
+          ws.cliPath,
+          payload.taskKey,
+          `[dux workflow 🦅] @coordinator Praefectus reports ${report.outcome}. Rex decision needed.\n` +
+            `Outcome: ${report.outcome}\n${report.changed}\n${report.evidence}`,
+          "dux workflow 🦅",
+        ),
+      );
       const answer = yield* ask("decision", {
         title: `${payload.taskKey}: ${report.outcome}`,
         choices: ["resume", "cancel"],
@@ -573,15 +667,67 @@ export default workflow(
       if (Option.isNone(answer) || answer.value.choice === "cancel") {
         return yield* stop(`Praefectus ${report.outcome}; rex cancelled.`);
       }
-      return yield* stop(`Praefectus ${report.outcome}; awaiting rex decision.`);
+      const resumed = yield* agent("praefectus-resume", {
+        thread: praefectus.thread,
+        brief:
+          `The rex chose to resume. Read the latest dux/rex comments on ${payload.taskKey} ` +
+          `for the decision (bun run ${ws.cliPath} show ${payload.taskKey}), then finish the work ` +
+          `under the same rules. Your LAST action is t3_submit_output with the same shape.`,
+        returns: PraefectusReport,
+        timeout: "4 hours",
+      });
+      report = resumed.value;
+      if (report.outcome !== "done") {
+        return yield* stop(`Praefectus still ${report.outcome} after resume.`);
+      }
     }
 
-    const reviews: string[] = [];
+    // ─── Gate 3: Workflow verifies the praefectus's worktree ────────────
+    // Runs in the worktree the praefectus reported, at the reported head —
+    // never the main checkout. One fix round on failure, then stop.
+    const verifyIn = (name: string, worktree: string, head: string) =>
+      step(
+        name,
+        { returns: Schema.Struct({ passed: Schema.Boolean, output: Schema.String }) },
+        Effect.tryPromise(async () => {
+          const actual = await git(worktree, ["rev-parse", "HEAD"]).catch(() => "");
+          if (actual !== head) {
+            return {
+              passed: false,
+              output: `worktree ${worktree} is at ${actual || "(unreadable)"}, report says ${head}`,
+            };
+          }
+          return runVerifyCommand(worktree, payload.spec.verifyCommand);
+        }),
+      );
+
+    let verify = yield* verifyIn("verify", report.worktree, report.head);
+    if (!verify.passed) {
+      const fix = yield* agent("praefectus-fix", {
+        thread: praefectus.thread,
+        brief:
+          `The workflow's own verify failed in ${report.worktree} at ${report.head}.\n` +
+          `Command: ${payload.spec.verifyCommand}\nOutput (tail):\n${verify.output}\n\n` +
+          `Fix it, commit, push, and call t3_submit_output again with the same shape ` +
+          `(new head). Same rules: foreground only, no reviews, no status changes.`,
+        returns: PraefectusReport,
+        timeout: "2 hours",
+      });
+      report = fix.value;
+      verify = yield* verifyIn("verify-after-fix", report.worktree, report.head);
+    }
+    if (!verify.passed) {
+      yield* commentEffect(
+        ws.cliPath,
+        payload.taskKey,
+        `[dux 🦅] Verify FAILED in the praefectus worktree.\nCommand: ${payload.spec.verifyCommand}\nOutput:\n${verify.output}`,
+        "dux workflow 🦅",
+      );
+      return yield* stop(`Verify failed: ${payload.spec.verifyCommand}`);
+    }
+    const reviews: string[] = [`workflow verify: pass at ${report.head.slice(0, 10)}`];
 
     // ─── Reviewer independence check ────────────────────────────────────
-    // Reviewers must use a different MODEL than the author (same provider
-    // is fine). The resolver enforces this; this is a defense-in-depth
-    // check on the payload itself.
     const authorModel = payload.models?.praefectus;
     if (authorModel) {
       for (const role of ["quaesitor", "provocator"] as const) {
@@ -602,10 +748,14 @@ export default workflow(
       }
     }
 
-    // ─── Gate 3: Quaesitor review (medium + high rigor) ─────────────────
-    // runtimeMode: "full-access" — read-only intent enforced by brief,
-    // not by runtime restrictions. Needs to run verify commands without
-    // per-command approval prompts. Safety comes from workflow gates.
+    // Reviewers get their own worktree at the exact head under review.
+    const reviewWorkspace = {
+      type: "worktree" as const,
+      baseRef: report.head,
+      startFromOrigin: false,
+    };
+
+    // ─── Gate 4: Quaesitor review (medium + high rigor) ─────────────────
     if (payload.spec.rigor === "medium" || payload.spec.rigor === "high") {
       const review = yield* agent("quaesitor", {
         project: payload.repoPath,
@@ -614,12 +764,14 @@ export default workflow(
           {
             taskKey: payload.taskKey,
             branch: report.branch,
+            mergeTarget,
             donePredicate: payload.spec.donePredicate,
             verifyCommand: payload.spec.verifyCommand,
           },
           report,
         ),
         returns: ReviewVerdict,
+        workspace: reviewWorkspace,
         ...(payload.models?.quaesitor ? { model: payload.models.quaesitor } : {}),
         runtimeMode: "full-access",
         timeout: "2 hours",
@@ -634,12 +786,15 @@ export default workflow(
         );
         return yield* stop(`Quaesitor rejected: ${review.value.findings}`);
       }
+      yield* commentEffect(
+        ws.cliPath,
+        payload.taskKey,
+        `[dux 🦅] Quaesitor ⚖️ ${review.value.verdict} (${review.value.severity}):\n${review.value.findings}`,
+        "dux workflow 🦅",
+      );
     }
 
-    // ─── Gate 4: Provocator adversarial pass (high rigor only) ──────────
-    // runtimeMode: "full-access" — can write scratch test files and run
-    // adversarial commands without approval prompts. Brief constrains to
-    // /tmp for scratch files; workflow gates provide the safety.
+    // ─── Gate 5: Provocator adversarial pass (high rigor only) ──────────
     if (payload.spec.rigor === "high") {
       const challenge = yield* agent("provocator", {
         project: payload.repoPath,
@@ -653,6 +808,7 @@ export default workflow(
           report,
         ),
         returns: ReviewVerdict,
+        workspace: reviewWorkspace,
         ...(payload.models?.provocator ? { model: payload.models.provocator } : {}),
         runtimeMode: "full-access",
         timeout: "2 hours",
@@ -667,48 +823,47 @@ export default workflow(
         );
         return yield* stop(`Provocator broke it (high severity): ${challenge.value.findings}`);
       }
-    }
-
-    // ─── Gate 5: Final verification (high rigor only) ───────────────────
-    if (payload.spec.rigor === "high") {
-      const verifyResult = yield* step(
-        "final-verify",
-        {
-          returns: Schema.Struct({
-            passed: Schema.Boolean,
-            output: Schema.String,
-          }),
-        },
-        Effect.tryPromise(() =>
-          runVerifyCommand(payload.repoPath, payload.spec.verifyCommand),
-        ),
-      );
-      if (!verifyResult.passed) {
-        yield* commentEffect(
-          ws.cliPath,
-          payload.taskKey,
-          `[dux 🦅] Final verify FAILED.\nCommand: ${payload.spec.verifyCommand}\nOutput:\n${verifyResult.output}`,
-          "dux workflow 🦅",
-        );
-        return yield* stop(`Done predicate failed. Command: ${payload.spec.verifyCommand}`);
-      }
-      reviews.push(`dux final verify: pass (${payload.spec.verifyCommand})`);
       yield* commentEffect(
         ws.cliPath,
         payload.taskKey,
-        `[dux 🦅] Final verify PASSED.\nCommand: ${payload.spec.verifyCommand}\nOutput (tail):\n${verifyResult.output}`,
+        `[dux 🦅] Provocator 🥊 ${challenge.value.verdict} (${challenge.value.severity}):\n${challenge.value.findings}`,
         "dux workflow 🦅",
       );
     }
 
-    // ─── Gate 6: Rex merge approval ─────────────────────────────────────
+    // ─── Gate 6: Hand to the dux, then rex merge approval ───────────────
+    // Setting in_review fires the coordinator notice to the dux thread; the
+    // dux relays the evidence to the rex in chat and signals this ask.
+    yield* step(
+      "in-review",
+      { returns: Schema.Void },
+      Effect.tryPromise(async () => {
+        await postTaskComment(
+          ws.cliPath,
+          payload.taskKey,
+          [
+            `[dux workflow 🦅] Gates passed — awaiting rex merge approval.`,
+            `Branch: ${report.branch} @ ${report.head}`,
+            `Merge target: ${mergeTarget}`,
+            `Gates: ${reviews.join(", ")}`,
+            `Changed: ${report.changed}`,
+            `Evidence: ${report.evidence}`,
+          ].join("\n"),
+          "dux workflow 🦅",
+        );
+        await setStatus(ws.cliPath, payload.taskKey, "in_review");
+      }),
+    );
+
     const answer = yield* ask("merge", {
-      title: `Merge ${payload.taskKey}? (${payload.spec.rigor} rigor)`,
+      title: `Merge ${payload.taskKey} into ${mergeTarget}? (${payload.spec.rigor} rigor)`,
       choices: ["merge", "hold"],
       data: {
         taskKey: payload.taskKey,
         rigor: payload.spec.rigor,
         branch: report.branch,
+        head: report.head,
+        mergeTarget,
         changed: report.changed,
         evidence: report.evidence,
         reviews,
@@ -720,16 +875,52 @@ export default workflow(
       return yield* stop("Rex held; no merge performed.");
     }
 
+    // ─── Gate 7: Merge — fast-forward only, exactly the reviewed head ───
+    // Pushes the reviewed commit to the target on origin. The remote refuses
+    // a non-fast-forward, so nothing unreviewed lands and nothing is rewritten.
+    const merged = yield* step(
+      "merge",
+      { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }) },
+      Effect.tryPromise(async () => {
+        try {
+          await git(report.worktree, ["fetch", "origin", mergeTarget]);
+          await git(report.worktree, ["merge-base", "--is-ancestor", `origin/${mergeTarget}`, report.head]);
+        } catch {
+          return {
+            ok: false,
+            detail: `origin/${mergeTarget} has moved past the branch base; rebase needed before merge`,
+          };
+        }
+        try {
+          await git(report.worktree, ["push", "origin", `${report.head}:refs/heads/${mergeTarget}`]);
+          return { ok: true, detail: `${mergeTarget} fast-forwarded to ${report.head}` };
+        } catch (error) {
+          return { ok: false, detail: String((error as Error).message ?? error).slice(0, 500) };
+        }
+      }),
+    );
+
+    if (!merged.ok) {
+      yield* commentEffect(
+        ws.cliPath,
+        payload.taskKey,
+        `[dux 🦅] Rex approved merge, but it did not land: ${merged.detail}`,
+        "dux workflow 🦅",
+      );
+      return yield* stop(`Merge failed: ${merged.detail}`);
+    }
+
     yield* commentEffect(
       ws.cliPath,
       payload.taskKey,
-      `[dux 🦅] Rex approved merge.\nReviews: ${reviews.join(", ")}\nBranch: ${report.branch}`,
+      `[dux 🦅] Rex approved; merged. ${merged.detail}.\nGates: ${reviews.join(", ")}\n` +
+        `No deploy. The dux decides whether the task is done or continues.`,
       "dux workflow 🦅",
     );
 
     return {
       taskKey: payload.taskKey,
-      outcome: "approved for merge",
+      outcome: "merged",
       rigor: payload.spec.rigor,
       reviews,
       approved: true,

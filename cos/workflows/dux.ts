@@ -225,11 +225,11 @@ async function missingVerifyScripts(repoPath: string, command: string): Promise<
       /* unreadable package.json: every bun script counts as missing */
     }
   }
-  for (const match of command.matchAll(/\bbun run ([\w:.-]+)/g)) {
+  for (const match of command.matchAll(/\bbun run (?:-\S+ )*([\w:.][\w:.-]*)/g)) {
     const name = match[1]!;
     if (!name.includes("/") && !name.endsWith(".ts") && !(name in scripts)) missing.push(`bun run ${name}`);
   }
-  for (const match of command.matchAll(/\bmise run ([\w:.-]+)/g)) {
+  for (const match of command.matchAll(/\bmise run (?:-\S+(?: \d+)? )*([\w:.][\w:.-]*)/g)) {
     const name = match[1]!;
     try {
       await execFileAsync("mise", ["tasks", "info", name], { cwd: repoPath, timeout: 30_000 });

@@ -187,7 +187,7 @@ function clipped(value: string): string {
   return oneLine.length > MAX_NOTE ? `${oneLine.slice(0, MAX_NOTE - 1)}…` : oneLine;
 }
 
-async function runT3(
+export async function runT3(
   args: string[],
   timeoutMs: number,
   extraEnv?: Record<string, string>,
@@ -211,12 +211,12 @@ async function runT3(
   }
 }
 
-interface AcpMcpConfig {
+export interface AcpMcpConfig {
   node: string;
   entrypoint: string | null;
 }
 
-function findAcpMcpConfig(): AcpMcpConfig | null {
+export function findAcpMcpConfig(): AcpMcpConfig | null {
   // Explicit HOME_TASKS_T3 override (used by tests and custom setups) always wins.
   if (process.env.HOME_TASKS_T3) return null;
   const node = process.env.T3_ACP_MCP_NODE?.trim();
@@ -226,7 +226,7 @@ function findAcpMcpConfig(): AcpMcpConfig | null {
   return { node, entrypoint };
 }
 
-function acpMcpArgs(config: AcpMcpConfig, tool: string, payload: Record<string, unknown>): string[] {
+export function acpMcpArgs(config: AcpMcpConfig, tool: string, payload: Record<string, unknown>): string[] {
   return [
     config.node,
     ...(config.entrypoint ? [config.entrypoint] : []),

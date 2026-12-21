@@ -1,3 +1,4 @@
+import { groupWorkflowThreads } from "./cohors-group";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -151,6 +152,15 @@ export async function startServer(options: {
   open: boolean;
   tailscale?: boolean;
 }): Promise<void> {
+  // Keep workflow threads visible in the rex's sidebar (HOM-16).
+  const regroup = () =>
+    groupWorkflowThreads().then((result) => {
+      if (result.grouped.length > 0) console.log(`grouped into Cohors: ${result.grouped.join(", ")}`);
+      if (result.error) console.error(`cohors grouping: ${result.error}`);
+    });
+  void regroup();
+  setInterval(() => void regroup(), 30_000);
+
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: options.port,

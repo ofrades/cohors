@@ -316,6 +316,11 @@ async function main(): Promise<void> {
       return;
     }
 
+    case "group-workflows": {
+      const { groupWorkflowThreads } = await import("./cohors-group");
+      console.log(JSON.stringify(await groupWorkflowThreads()));
+      break;
+    }
     case "resolve-models": {
       // Build the dux workflow payload's "models" fragment from the
       // concrete per-role selections in config.json (filled by onboarding

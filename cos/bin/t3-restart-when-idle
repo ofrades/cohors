@@ -18,7 +18,7 @@ say() { echo "$(date -Is) $*"; }
 
 say "armed: $reason"
 while :; do
-  active=$(t3 workflow list 2>/dev/null | awk '$2 ~ /^(running|waiting|queued|starting)$/' | wc -l)
+  active=$(t3 workflow list 2>/dev/null | awk '$2 ~ /^(running|waiting|queued|starting|paused)$/' | wc -l)
   [ "$active" -eq 0 ] && break
   sleep 60
 done

@@ -24,7 +24,42 @@ Symlink the workflow into T3 Code's workflows directory:
 ln -sfn $(pwd)/cos/workflows/dux.ts ~/.t3/workflows/dux.ts
 ```
 
-T3 Code watches `~/.t3/workflows/` and reloads on change.
+**Important: T3 Code caches workflow definitions at server startup. After
+editing a workflow file, fully quit and reopen T3 Code (the desktop app
+hosts the server) — the file watcher does not reliably reload on a
+long-running server. Verify the loaded version with
+`t3 workflow show <runId> --json` → `run.version`.**
+
+## Payload
+
+```json
+{
+  "taskKey": "HOM-10",
+  "project": "cohors",
+  "workspaceRoot": "/abs/path/to/workspace",
+  "repoPath": "/abs/path/to/target-repo",
+  "baseRef": "main",
+  "spec": {
+    "scope": "...",
+    "donePredicate": "...",
+    "verifyCommand": "...",
+    "rigor": "medium",
+    "constraints": "..."
+  },
+  "models": {
+    "praefectus": { "providerInstanceId": "antigravity", "model": "gemini-helium", "options": [{ "id": "thought_level", "value": "high" }] }
+  }
+}
+```
+
+- `workspaceRoot` — coordination workspace; tracker CLI, `cos/`, and
+  `config.json` derive from it (the sandbox runs on the server and cannot
+  resolve relative paths).
+- `repoPath` — target repo for the agent project, worktree, and verify cwd.
+  The target repo must be registered as a T3 project (`t3 project add <path>`).
+- `models` — optional; built by `home-tasks resolve-models`. Field name is
+  `providerInstanceId` (the older `instanceId` name is silently dropped by
+  current nightlies, falling back to the default model).
 
 ## Configuration
 

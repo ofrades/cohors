@@ -94,11 +94,14 @@ function praefectusThreadStore(project: string) {
 
 const Rigor = Schema.Literals(["low", "medium", "high"]);
 
-// Model selection as accepted by agent(): { instanceId, model, options? }.
+// Model selection as accepted by agent(): { providerInstanceId, model, options? }.
 // Resolved OUTSIDE the workflow (the sandbox cannot discover models) by
 // `home-tasks resolve-models` and supplied via payload. See cos/routing/policy.md.
+// Field name verified against the current delegate_task target schema and the
+// thread CLI ("provider instance id"); the older `instanceId` name is silently
+// dropped by the nightly, which falls back to the default model.
 const ModelSelection = Schema.Struct({
-  instanceId: Schema.String,
+  providerInstanceId: Schema.String,
   model: Schema.String,
   options: Schema.optional(
     Schema.Array(
@@ -583,7 +586,7 @@ export default workflow(
         const reviewer = payload.models?.[role];
         if (
           reviewer &&
-          reviewer.instanceId === authorModel.instanceId &&
+          reviewer.providerInstanceId === authorModel.providerInstanceId &&
           reviewer.model === authorModel.model
         ) {
           yield* commentEffect(

@@ -171,6 +171,14 @@ async function postTaskComment(
   body: string,
   author: string,
 ): Promise<void> {
+  // The workflow body replays after every wait, so a comment outside a step
+  // would be posted again each time. Every body names its commit or finding,
+  // so an identical one is a replay.
+  const { stdout } = await execFileAsync("bun", ["run", cliPath, "show", taskKey, "--json"], {
+    maxBuffer: 1024 * 1024 * 20,
+  });
+  const task = JSON.parse(stdout) as { comments: { body: string }[] };
+  if (task.comments.some((comment) => comment.body.trim() === body.trim())) return;
   await execFileAsync("bun", [
     "run", cliPath, "comment", taskKey,
     "--body", body, "--author", author, "--kind", "agent",
@@ -485,7 +493,7 @@ When finished, call t3_submit_output with JSON matching this shape:
 export default workflow(
   "dux",
   {
-    version: 23,
+    version: 24,
     payload: DuxPayload,
     returns: DuxResult,
     concurrency: 4,

@@ -24,7 +24,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 STATE = Path.home() / ".local/state/cohors/watch.json"
 LOCK = Path(tempfile.gettempdir()) / "cohors-verify.lock"
-T3 = str(Path.home() / ".t3/bin/t3")
+T3 = str(Path.home() / ".local/bin/t3")
 DEAD = {"failed", "interrupted", "cancelled", "completed", "idle"}
 
 

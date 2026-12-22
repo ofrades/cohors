@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 
@@ -187,8 +188,10 @@ async function runVerifyCommand(
 ): Promise<{ passed: boolean; output: string }> {
   try {
     const { stdout, stderr } = await execFileAsync(
-      "bash", ["-c", command],
-      { cwd: repoPath, timeout: 45 * 60_000, maxBuffer: 1024 * 1024 * 20 },
+      // One full check at a time on this machine: side by side they time out
+      // each other's tests. -o keeps the lock from leaking into daemons.
+      "flock", ["-o", join(tmpdir(), "cohors-verify.lock"), "bash", "-c", command],
+      { cwd: repoPath, timeout: 3 * 60 * 60_000, maxBuffer: 1024 * 1024 * 20 },
     );
     return { passed: true, output: (stdout + stderr).slice(-2000) };
   } catch (error: unknown) {
@@ -482,7 +485,7 @@ When finished, call t3_submit_output with JSON matching this shape:
 export default workflow(
   "dux",
   {
-    version: 22,
+    version: 23,
     payload: DuxPayload,
     returns: DuxResult,
     concurrency: 4,

@@ -13,33 +13,34 @@ import { join } from "node:path";
 import type { PendingComment, PendingHandoff, TaskSummary } from "./types";
 
 export type OverviewGroup =
-  | "awaiting_coordinator"
   | "waiting"
-  | "review"
+  | "awaiting_coordinator"
   | "running"
-  | "stalled"
   | "up_next"
   | "backlog";
 
 export const OVERVIEW_GROUPS: OverviewGroup[] = [
-  "awaiting_coordinator",
   "waiting",
-  "review",
+  "awaiting_coordinator",
   "running",
-  "stalled",
   "up_next",
   "backlog",
 ];
 
 export const OVERVIEW_LABELS: Record<OverviewGroup, string> = {
-  awaiting_coordinator: "Awaiting the dux 🦅",
-  waiting: "Waiting on you",
-  review: "Ready for review",
+  waiting: "Waiting on you 👑",
+  awaiting_coordinator: "With the dux 🦅",
   running: "Running",
-  stalled: "Stalled",
   up_next: "Up next",
   backlog: "Backlog",
 };
+
+/**
+ * The dux puts this label on a task when only the owner can move it, and takes
+ * it off once they answer. Nothing else puts a task under "Waiting on you":
+ * failed runs, reviews, merges and thread clean-up are the dux's work.
+ */
+export const NEEDS_OWNER_LABEL = "needs-rex";
 
 export interface ThreadPullRequest {
   url: string;
@@ -141,28 +142,26 @@ export function classify(
   const live = threads.filter((thread) => !isQuiet(thread));
   const closed = task?.status === "done" || task?.status === "canceled";
 
-  const broken = live.find((thread) => BROKEN.has(thread.status));
-  if (broken) {
-    return { group: "waiting", reason: `Thread ${broken.status}` };
+  if (task && !closed && task.labels.includes(NEEDS_OWNER_LABEL)) {
+    return { group: "waiting", reason: "Needs your decision" };
   }
+  // A retry runs in a new thread, so a running thread outranks a failed one.
   if (live.some((thread) => RUNNING.has(thread.status))) {
     return { group: "running", reason: "Agent working" };
   }
-  const pr = openPr(live);
-  if (pr) return { group: "review", reason: `${prLabel(pr)} open` };
-  if (task?.status === "in_review") {
-    return { group: "review", reason: "Handed off for review" };
-  }
-  if (live.length > 0) {
-    return closed
-      ? { group: "waiting", reason: "Task closed; settle the thread" }
-      : { group: "waiting", reason: "Agent finished; your turn" };
-  }
-  const merged = mergedPr(threads);
-  if (merged && task && !closed) {
-    return { group: "review", reason: `${prLabel(merged)} merged; mark done` };
-  }
+  // A closed task's leftover thread, or a finished chat that belongs to no
+  // task, asks nothing of anyone.
   if (!task || closed) return null;
+
+  const dux = (reason: string) => ({ group: "awaiting_coordinator" as const, reason });
+  const broken = live.find((thread) => BROKEN.has(thread.status));
+  if (broken) return dux(`Thread ${broken.status}`);
+  const pr = openPr(live);
+  if (pr) return dux(`${prLabel(pr)} open`);
+  if (task.status === "in_review") return dux("Ready to review and merge");
+  if (live.length > 0) return dux("Agent finished");
+  const merged = mergedPr(threads);
+  if (merged) return dux(`${prLabel(merged)} merged; mark done`);
 
   switch (task.status) {
     case "in_progress":
@@ -170,7 +169,7 @@ export function classify(
       // threads and places on the overview.
       if (openChildren > 0) return null;
       return threadsAvailable
-        ? { group: "stalled", reason: "In progress, no live thread" }
+        ? dux("In progress, no live thread")
         : { group: "running", reason: "In progress (no thread data)" };
     case "todo":
       return { group: "up_next", reason: "Todo" };

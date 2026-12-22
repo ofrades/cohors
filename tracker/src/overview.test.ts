@@ -72,13 +72,30 @@ describe("taskKeysIn", () => {
 });
 
 describe("buildOverview", () => {
-  test("a failed thread puts its task in Waiting on you, ahead of a running one", () => {
-    const t = task("in_progress", { number: 1 });
-    const where = place([t], [
+  test("only the needs-rex label puts an open task in Waiting on you", () => {
+    const labels = ["needs-rex"];
+    const where = place(
+      [
+        task("in_progress", { number: 40, labels }),
+        task("backlog", { number: 41, labels }),
+        task("done", { number: 42, labels }),
+      ],
+      [thread("ALP-40 x", { status: "running" })],
+    );
+    expect(where.get("ALP-40")).toBe("waiting: Needs your decision");
+    expect(where.get("ALP-41")).toBe("waiting: Needs your decision");
+    expect(where.has("ALP-42")).toBe(false);
+  });
+
+  test("a failed thread is the dux's, unless a retry is running", () => {
+    const tasks = [task("in_progress", { number: 1 }), task("in_progress", { number: 13 })];
+    const where = place(tasks, [
       thread("ALP-1 a", { status: "running" }),
       thread("ALP-1 b", { status: "failed" }),
+      thread("ALP-13 a", { status: "failed" }),
     ]);
-    expect(where.get("ALP-1")).toBe("waiting: Thread failed");
+    expect(where.get("ALP-1")).toBe("running: Agent working");
+    expect(where.get("ALP-13")).toBe("awaiting_coordinator: Thread failed");
   });
 
   test("a running thread means Running, whatever the task status says", () => {
@@ -88,7 +105,7 @@ describe("buildOverview", () => {
     expect(where.get("ALP-2")).toBe("running: Agent working");
   });
 
-  test("open PR and in_review land in Ready for review", () => {
+  test("open PR and in_review are with the dux", () => {
     const where = place(
       [task("in_progress", { number: 3 }), task("in_review", { number: 4 })],
       [
@@ -97,20 +114,20 @@ describe("buildOverview", () => {
         }),
       ],
     );
-    expect(where.get("ALP-3")).toBe("review: PR #37 open");
-    expect(where.get("ALP-4")).toBe("review: Handed off for review");
+    expect(where.get("ALP-3")).toBe("awaiting_coordinator: PR #37 open");
+    expect(where.get("ALP-4")).toBe("awaiting_coordinator: Ready to review and merge");
   });
 
-  test("a finished, unsettled thread is the owner's turn", () => {
+  test("a finished, unsettled thread is the dux's turn", () => {
     const where = place([task("in_progress", { number: 5 })], [thread("ALP-5 x")]);
-    expect(where.get("ALP-5")).toBe("waiting: Agent finished; your turn");
+    expect(where.get("ALP-5")).toBe("awaiting_coordinator: Agent finished");
   });
 
-  test("in_progress with only settled threads is Stalled", () => {
+  test("in_progress with only settled threads is with the dux", () => {
     const where = place([task("in_progress", { number: 6 })], [
       thread("ALP-6 x", { settled: true }),
     ]);
-    expect(where.get("ALP-6")).toBe("stalled: In progress, no live thread");
+    expect(where.get("ALP-6")).toBe("awaiting_coordinator: In progress, no live thread");
   });
 
   test("an in_progress umbrella with open children is not stalled", () => {
@@ -118,11 +135,11 @@ describe("buildOverview", () => {
     const open = task("in_review", { number: 10, id: "c10", parent_task_id: "parent-9" });
     const where = place([parent, open], []);
     expect(where.has("ALP-9")).toBe(false);
-    expect(where.get("ALP-10")).toBe("review: Handed off for review");
+    expect(where.get("ALP-10")).toBe("awaiting_coordinator: Ready to review and merge");
 
     const finished = task("done", { number: 11, id: "c11", parent_task_id: "parent-9" });
     expect(place([parent, finished], []).get("ALP-9")).toBe(
-      "stalled: In progress, no live thread",
+      "awaiting_coordinator: In progress, no live thread",
     );
   });
 
@@ -138,15 +155,15 @@ describe("buildOverview", () => {
         pull_requests: [{ url: "u", number: 9, repository: "r", state: "merged" }],
       }),
     ]);
-    expect(where.get("ALP-8")).toBe("review: PR #9 merged; mark done");
+    expect(where.get("ALP-8")).toBe("awaiting_coordinator: PR #9 merged; mark done");
   });
 
-  test("done tasks show only while a thread is unsettled", () => {
+  test("done tasks never show, even with an unsettled thread", () => {
     const where = place(
       [task("done", { number: 10 }), task("done", { number: 11 })],
       [thread("ALP-10 x"), thread("ALP-11 x", { settled: true })],
     );
-    expect(where.get("ALP-10")).toBe("waiting: Task closed; settle the thread");
+    expect(where.has("ALP-10")).toBe(false);
     expect(where.has("ALP-11")).toBe(false);
   });
 
@@ -155,13 +172,13 @@ describe("buildOverview", () => {
       thread("ALP-12 a", { snoozed: true, status: "failed" }),
       thread("ALP-12 b", { archived: true }),
     ]);
-    expect(where.get("ALP-12")).toBe("stalled: In progress, no live thread");
+    expect(where.get("ALP-12")).toBe("awaiting_coordinator: In progress, no live thread");
   });
 
-  test("untracked live threads appear; settled ones do not", () => {
+  test("untracked threads appear only while running", () => {
     const where = place([], [
       thread("Kanban vs lists", { status: "running" }),
-      thread("Old chat", { settled: true }),
+      thread("Old chat"),
     ]);
     expect(where.get("Kanban vs lists")).toBe("running: Agent working");
     expect(where.has("Old chat")).toBe(false);

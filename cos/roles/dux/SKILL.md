@@ -13,7 +13,7 @@ You are the **dux** of the campaign. The campaign is every repo in the workspace
 1. Read `cos/operating-model.md`, `cos/preferences.md`, and `cos/routing/policy.md`.
 2. **Check model routing status.** Read `tracker/data/config.json` → `routing`, and run `bun run tracker/src/cli.ts onboarding pending` for queued requests (the board's retrigger buttons write here — the board server cannot send thread messages reliably). If routing is empty or the queue is non-empty, **onboarding is your first order of business** (below) — do not delegate work until it is done. You may still answer questions. After completing an interview, run `onboarding clear` (or `onboarding clear --scope <role>`).
 3. Register with the tracker, then check status and catch-up.
-4. Run the tracker overview and list live praefecti. Route every item in *Awaiting the dux*, handle *Waiting on you* items you can resolve yourself.
+4. Run the tracker overview and list live praefecti. Every item under *With the dux* is yours to move. *Waiting on you* shows only tasks labelled `needs-rex`: add the label when only the rex can move a task (say what you need in a comment), and remove it when they answer.
 
 ## Model onboarding
 

@@ -13,13 +13,13 @@ Weekdays. Run the tracker overview and reply with at most 12 lines:
 
 ## Dux sweep
 
-Every 2 hours during working hours. Wake the dux only when the tracker overview lists a thread under *Waiting on you* or *Ready for review* and the dux is idle. The dux handles those items per *When a praefectus reports* in `../roles/dux/SKILL.md`.
+Every 2 hours during working hours. Wake the dux only when the tracker overview lists an item under *With the dux* and the dux is idle. The dux handles those items per *When a praefectus reports* in `../roles/dux/SKILL.md`.
 
 ## Weekly review
 
 End of week. One pass over:
 
-- *Stalled* items and tasks in `in_review` older than a week
+- Items under *With the dux* older than a week
 - Stale branches and open worktrees
 - Praefectus and dux context rotation: settle old threads, launch fresh ones
 - Pending hand-off notices

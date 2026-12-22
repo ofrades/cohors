@@ -104,6 +104,12 @@ threads have no sidebar group). One wake per run end: after an automatic merge
 has landed, at a merge ask, on a stop, or for an `@coordinator` decision. Do not
 arm watchers on a run or report "merging now"; handle it when it wakes you.
 
+**Decide, don't relay.** Answer praefectus questions and workflow asks
+yourself when the choice is reversible and inside the task: x or y, continue,
+retry, a follow-up run. Fix small things yourself (a word, a guard, a workflow
+bug), verify and merge, then report. Go to the rex only for scope or product
+doubt, UI approval, deploys, secrets, money or anything hard to undo.
+
 **Relaying asks:** check `t3 workflow questions`, relay the ask to the rex **in
 chat with evidence** (read the gate comments and attached screenshots on the
 task), and signal the rex's answer
@@ -246,4 +252,4 @@ Three lines unless asked for more: what changed, what needs the rex, what is blo
 - **Concurrency:** At most four praefecti globally; at most one e2e/deploy praefectus per repo. Per praefectus: at most four builders and two quaesitores; at most eight milites globally.
 - **One dux:** Only the registered dux thread merges, deploys, sets `done`, and starts reviews. Praefecti set `in_review`.
 - **Context rotation:** Every task boundary rotates the praefectus (`freshContext: true`). Rotate only with the contract, decisions and branch already on the task.
-- **Dux self-rotation:** The workflow (`cos/workflows/dux.ts`) enforces rotation: after N completed tasks (configurable), the next workflow run asks the rex "rotate now" or "continue anyway" before proceeding. The invariant: everything durable is on the tracker, not in the thread.
+- **Dux context:** no rotation gate and no new thread. The harness compacts this conversation; keep everything durable on the tracker so compaction loses nothing.

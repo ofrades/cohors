@@ -17,7 +17,6 @@ const { workflow, agent, ask, step, within, title, stop, store } = T3;
 // tracker and cos/ live in the workspace, not the target repo.
 
 interface FileConfig {
-  duxRotationThreshold?: number;
   praefectusRotationThreshold?: number;
   defaultBaseRef?: string;
 }
@@ -26,7 +25,6 @@ interface WorkspacePaths {
   cliPath: string;
   cosRoot: string;
   config: FileConfig;
-  duxRotationThreshold: number;
   praefectusRotationThreshold: number;
 }
 
@@ -61,11 +59,6 @@ function resolveWorkspace(workspaceRoot: string): WorkspacePaths {
       join(workspaceRoot, "tracker", "src", "cli.ts"),
     cosRoot: process.env.COS_ROOT ?? join(workspaceRoot, "cos"),
     config,
-    duxRotationThreshold: resolveNumber(
-      "DUX_ROTATION_THRESHOLD",
-      config.duxRotationThreshold,
-      5,
-    ),
     praefectusRotationThreshold: resolveNumber(
       "PRAEFECTUS_ROTATION_THRESHOLD",
       config.praefectusRotationThreshold,
@@ -73,11 +66,6 @@ function resolveWorkspace(workspaceRoot: string): WorkspacePaths {
     ),
   };
 }
-
-// ─── Rotation enforcement ─────────────────────────────────────────────────
-// Thresholds resolve per-run from the workspace config (see resolveWorkspace).
-const rotationCounter = store.entry("dux/tasks-since-rotation", Schema.Number);
-const rotationRequired = store.entry("dux/rotation-required", Schema.Boolean);
 
 const PraefectusThreadInfo = Schema.Struct({
   threadId: Schema.String,
@@ -362,34 +350,6 @@ async function setStatus(cliPath: string, taskKey: string, status: string): Prom
   await execFileAsync("bun", ["run", cliPath, "update", taskKey, "--status", status]);
 }
 
-/** Build a campaign state summary from tracker overview. */
-async function buildCampaignState(cliPath: string): Promise<string> {
-  try {
-    const { stdout } = await execFileAsync("bun", ["run", cliPath, "overview", "--json"]);
-    const data = JSON.parse(stdout) as {
-      groups?: Record<string, Array<{ task?: { key: string } }>>;
-    };
-    const groups = data.groups ?? {};
-    const keys = (name: string) =>
-      (groups[name] ?? []).map((item) => item.task?.key).filter(Boolean) as string[];
-
-    const active = [...keys("running"), ...keys("review")];
-    const stalled = keys("stalled");
-    const review = keys("review");
-    const fmt = (label: string, list: string[]) =>
-      `  ${label}: ${list.length} ${list.length === 1 ? "task" : "tasks"}${list.length > 0 ? ` (${list.join(", ")})` : ""}`;
-
-    return [
-      "[dux workflow 🦅] Campaign state before rotation:",
-      fmt("Active", active),
-      fmt("Stalled", stalled),
-      fmt("Ready for review", review),
-    ].join("\n");
-  } catch {
-    return "[dux workflow 🦅] Campaign state unavailable (overview failed). Rotation proceeding.";
-  }
-}
-
 // ─── Briefs ─────────────────────────────────────────────────────────────────
 
 const praefectusBrief = (payload: {
@@ -522,14 +482,13 @@ When finished, call t3_submit_output with JSON matching this shape:
 export default workflow(
   "dux",
   {
-    version: 21,
+    version: 22,
     payload: DuxPayload,
     returns: DuxResult,
     concurrency: 4,
     asks: {
       merge: "Merge approval",
       decision: "Decision needed",
-      rotation: "Dux context rotation",
     },
     onEnd: (payload, end) =>
       Effect.gen(function* () {
@@ -550,89 +509,11 @@ export default workflow(
           postTaskComment(ws.cliPath, payload.taskKey, comment, "dux workflow 🦅"),
         );
 
-        // Increment rotation counter on successful completion.
-        if (end.outcome === "completed") {
-          const current = yield* rotationCounter.get;
-          const count = Option.getOrElse(current, () => 0) + 1;
-          yield* rotationCounter.set(count);
-          if (count >= ws.duxRotationThreshold) {
-            yield* rotationRequired.set(true);
-          }
-        }
       }),
   },
   Effect.fn(function* (payload, run) {
     yield* title(`🦅 ${payload.taskKey} · ${payload.spec.rigor}`);
     const ws = resolveWorkspace(payload.workspaceRoot);
-
-    // ─── Gate 0: Rotation enforcement ───────────────────────────────────
-    const needsRotation = yield* step(
-      "check-rotation",
-      { returns: Schema.Boolean },
-      Effect.gen(function* () {
-        const flag = yield* rotationRequired.get;
-        return Option.getOrElse(flag, () => false);
-      }),
-    );
-
-    if (needsRotation) {
-      const count = yield* step(
-        "rotation-count",
-        { returns: Schema.Number },
-        Effect.gen(function* () {
-          const current = yield* rotationCounter.get;
-          return Option.getOrElse(current, () => 0);
-        }),
-      );
-
-      // Post campaign state before asking — the rex sees what's active
-      // before deciding whether to rotate.
-      yield* step(
-        "campaign-state",
-        { returns: Schema.Void },
-        Effect.tryPromise(async () => {
-          const state = await buildCampaignState(ws.cliPath);
-          await postTaskComment(ws.cliPath, payload.taskKey, state, "dux workflow 🦅");
-        }),
-      );
-
-      const rotationAnswer = yield* ask("rotation", {
-        title: `🦅 Dux rotation required — ${count} tasks since last rotation`,
-        choices: ["rotate now", "continue anyway"],
-        data: {
-          tasksSinceRotation: count,
-          threshold: ws.duxRotationThreshold,
-          message:
-            `The dux thread has processed ${count} tasks. ` +
-            "Start a new dux thread, then re-invoke this workflow.",
-        },
-        timeout: "1 hour",
-      });
-
-      if (Option.isNone(rotationAnswer)) {
-        return yield* stop("Rotation question timed out. Start a new dux thread and re-invoke.");
-      }
-
-      if (rotationAnswer.value.choice === "rotate now") {
-        return yield* stop("Rotation required. Start a new dux thread, then re-invoke this workflow.");
-      }
-
-      // "continue anyway" — conscious override. Reset the counter.
-      yield* step(
-        "rotation-override",
-        { returns: Schema.Void },
-        Effect.gen(function* () {
-          yield* rotationCounter.set(0);
-          yield* rotationRequired.set(false);
-        }),
-      );
-      yield* commentEffect(
-        ws.cliPath,
-        payload.taskKey,
-        `[dux workflow 🦅] Rotation overridden by rex after ${count} tasks. Counter reset.`,
-        "dux workflow 🦅",
-      );
-    }
 
     // ─── Gate 1: Validate spec, record it on the task ───────────────────
     const specProblems = yield* step(

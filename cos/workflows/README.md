@@ -7,7 +7,6 @@ Durable T3 Code workflows that enforce the hierarchy as code, not prose.
 The dux workflow — enforces the full pipeline:
 
 ```
-Gate 0: Rotation enforcement (after N completed tasks, asks rex)
 Gate 1: Spec validation (falsifiable predicate; verify scripts must exist),
         Spec comment posted on the task, merge target resolved
 Gate 2: Praefectus agent (fresh worktree from the LOCAL baseRef). Work only:
@@ -87,7 +86,6 @@ the board's Settings page), with env vars as override:
 
 | Setting | Env var override | Default | Description |
 |---------|-----------------|---------|-------------|
-| Dux rotation threshold | `DUX_ROTATION_THRESHOLD` | `5` | Tasks before dux rotation required |
 | Praefectus rotation | `PRAEFECTUS_ROTATION_THRESHOLD` | `1` | Tasks per praefectus thread |
 | Default base ref | `DEFAULT_BASE_REF` | `main` | Git ref for worktrees |
 

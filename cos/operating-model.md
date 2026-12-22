@@ -56,7 +56,7 @@ The invariant: nothing durable lives only in a thread. A fresh session resumes f
 
 **Praefectus rotation (workflow-managed):** each task gets a fresh praefectus thread — no context carryover between tasks. The workflow stores the latest thread ID per project for audit. The rotation threshold is configurable (`PRAEFECTUS_ROTATION_THRESHOLD`, default 1 = fresh thread per task).
 
-**Dux rotation (enforced by workflow):** the dux thread also accumulates context. The workflow tracks completed tasks in a durable counter. After N completions (configurable, default 5), the next run asks the rex to rotate before proceeding — hard enforcement, not a suggestion. The rex can override but it's a conscious choice.
+**Dux context:** the dux keeps one thread. There is no rotation gate; the harness compacts its context and everything durable lives on the tracker.
 
 **Self-succession (milestone boundaries):** within a multi-milestone task, the praefectus hands off to a fresh successor at each milestone boundary via `State of play` comments. The successor resumes from the task comments, not from conversation history.
 

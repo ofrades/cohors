@@ -1,0 +1,7 @@
+[Unit]
+Description=Wake the dux when cohors work died without reporting
+
+[Service]
+Type=oneshot
+ExecStart=%h/Work/scratch/cohors-public/cos/bin/cohors-watch
+TimeoutStartSec=5min

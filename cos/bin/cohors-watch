@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Wake the dux when work died without saying so.
+
+A dux run reports its own stops through @coordinator. It cannot when T3 Code or
+the kernel killed the part that would report, so this looks from outside, every
+few minutes (cos/systemd/cohors-watch.timer):
+
+- a run waits for an agent whose thread has failed or ended without handing off
+- a run says it is verifying, but nothing holds the verify lock
+- a one-off `cohors-*` systemd unit failed
+
+A problem must show in two looks in a row, so a retry has time to start. Each is
+reported once. `--dry-run` prints and changes nothing.
+"""
+import fcntl
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+STATE = Path.home() / ".local/state/cohors/watch.json"
+LOCK = Path(tempfile.gettempdir()) / "cohors-verify.lock"
+T3 = str(Path.home() / ".t3/bin/t3")
+DEAD = {"failed", "interrupted", "cancelled", "completed", "idle"}
+
+
+def run(*args):
+    return subprocess.run(args, capture_output=True, text=True, timeout=60, check=True).stdout
+
+
+def t3_json(*args):
+    data = json.loads(run(T3, *args, "--json"))
+    return data
+
+
+def lock_held():
+    if not LOCK.exists():
+        return False
+    with open(LOCK) as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
+def problems_in(run_info, steps, thread_status, verify_alive):
+    """The dead steps of one unfinished run, as (id, text)."""
+    found = []
+    for step in steps:
+        if step["status"] != "running":
+            continue
+        where = f"{run_info['title']} (run {run_info['runId'][:8]})"
+        key = f"{run_info['runId']}:{step['name']}:{step['startedAt']}"
+        if step["kind"] == "agent" and step.get("threadId"):
+            status = thread_status(step["threadId"])
+            if status in DEAD:
+                found.append((
+                    f"{key}:{step['threadId']}:{status}",
+                    f"{where} waits for its agent '{step['name']}', but the thread is {status}: {step['threadId']}",
+                ))
+        elif step["name"].startswith("verify") and not verify_alive():
+            found.append((key, f"{where} says '{step['name']}' is running, but no check is running"))
+    return found
+
+
+def look():
+    found = []
+    listing = t3_json("workflow", "list")
+    runs = listing if isinstance(listing, list) else listing["runs"]
+    for item in runs:
+        if item["workflow"] != "dux" or item["status"] not in ("running", "waiting", "paused"):
+            continue
+        detail = t3_json("workflow", "show", item["runId"])
+
+        def thread_status(thread_id):
+            shown = t3_json("thread", "show", thread_id)
+            return shown.get("thread", shown)["status"]
+
+        found += problems_in(detail["run"], detail["steps"], thread_status, lock_held)
+    units = run("systemctl", "--user", "list-units", "--state=failed", "--plain", "--no-legend", "cohors-*")
+    for line in units.splitlines():
+        unit = line.split()[0]
+        if unit.startswith("cohors-watch"):
+            continue
+        started = run("systemctl", "--user", "show", "-p", "InvocationID", "--value", unit).strip()
+        found.append((f"unit:{unit}:{started}", f"{unit} failed: journalctl --user -u {unit}"))
+    return found
+
+
+def main():
+    dry = "--dry-run" in sys.argv
+    try:
+        found = dict(look())
+    except (subprocess.SubprocessError, json.JSONDecodeError, OSError) as error:
+        # T3 Code is down or restarting. The next look tries again.
+        print(f"could not look: {error}", file=sys.stderr)
+        return
+    old = json.loads(STATE.read_text()) if STATE.exists() else {"seen": [], "told": []}
+    fresh = [key for key in found if key in old["seen"] and key not in old["told"]]
+    if dry:
+        print(json.dumps({"found": found, "would_tell": fresh}, indent=2))
+        return
+    told = [key for key in old["told"] if key in found]
+    if fresh:
+        dux = json.loads((ROOT / "tracker/data/coordinator.json").read_text())["thread_id"]
+        text = "[cohors] Work died without reporting:\n" + "\n".join(f"- {found[key]}" for key in fresh)
+        try:
+            run(T3, "thread", "send", dux, text)
+            told += fresh
+        except subprocess.SubprocessError as error:
+            print(f"could not tell the dux: {error}", file=sys.stderr)
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    temporary = STATE.with_suffix(".tmp")
+    temporary.write_text(json.dumps({"seen": list(found), "told": told}))
+    os.replace(temporary, STATE)
+
+
+if __name__ == "__main__":
+    main()

@@ -103,6 +103,9 @@ its run ends.
 threads have no sidebar group). One wake per run end: after an automatic merge
 has landed, at a merge ask, on a stop, or for an `@coordinator` decision. Do not
 arm watchers on a run or report "merging now"; handle it when it wakes you.
+`cohors-watch` looks every five minutes for work that died without reporting and
+wakes you with "Work died without reporting". Then find the cause, keep the
+unfinished work (commit it on its branch), cancel the dead run and start again.
 
 **Decide, don't relay.** Answer praefectus questions and workflow asks
 yourself when the choice is reversible and inside the task: x or y, continue,

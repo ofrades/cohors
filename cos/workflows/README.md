@@ -21,6 +21,7 @@ Gate 6: in_review wakes the dux only for a merge ask (mergeApproval = "ask")
 Gate 7: Merge — fast-forward push of the verified head; if the target moved,
         rebase, re-run verify, then push (conflict or failed verify stops)
 After:  cleanup, then in_review wakes the dux once; a stopped or failed run wakes it through @coordinator
+Outside: cohors-watch wakes the dux when T3 Code or the kernel killed the part that would have reported
 ```
 
 The dux relays the merge ask to the rex in chat and answers it with
@@ -34,11 +35,22 @@ Symlink the workflow into T3 Code's workflows directory:
 ln -sfn $(pwd)/cos/workflows/dux.ts ~/.t3/workflows/dux.ts
 ```
 
-**Important: T3 Code caches workflow definitions at server startup. After
-editing a workflow file, fully quit and reopen T3 Code (the desktop app
-hosts the server) — the file watcher does not reliably reload on a
-long-running server. Verify the loaded version with
-`t3 workflow show <runId> --json` → `run.version`.**
+After an edit, run `touch -h ~/.t3/workflows/dux.ts`. T3 Code keeps the old
+version while any of its runs is unfinished, then loads the new one. No restart.
+Check with `t3 workflow show <runId> --json` → `run.version`.
+
+Install the watcher and the daily cleaning of `/tmp` (held in memory, so old
+build output there gets agents killed):
+
+```bash
+mkdir -p ~/.config/user-tmpfiles.d
+ln -sf $(pwd)/cos/systemd/cohors-tmp.conf ~/.config/user-tmpfiles.d/
+systemctl --user link $(pwd)/cos/systemd/cohors-watch.service
+systemctl --user enable --now $(pwd)/cos/systemd/cohors-watch.timer systemd-tmpfiles-clean.timer
+```
+
+`cos/bin/cohors-watch --dry-run` shows what it sees. The service file names the
+checkout path: change it if yours differs.
 
 ## Payload
 

@@ -6,6 +6,7 @@ the kernel killed the part that would report, so this looks from outside, every
 few minutes (cos/systemd/cohors-watch.timer):
 
 - a run waits for an agent whose thread has failed or ended without handing off
+- a run is paused, for example because its provider ran out of quota
 - a run says it is verifying, but nothing holds the verify lock
 - a one-off `cohors-*` systemd unit failed
 
@@ -50,6 +51,9 @@ def lock_held():
 def problems_in(run_info, steps, thread_status, verify_alive):
     """The dead steps of one unfinished run, as (id, text)."""
     found = []
+    if run_info["status"] == "paused":
+        key = f"{run_info['runId']}:paused:{run_info['updatedAt']}"
+        found.append((key, f"{run_info['title']} (run {run_info['runId'][:8]}) is paused: {run_info['detail']}"))
     for step in steps:
         if step["status"] != "running":
             continue

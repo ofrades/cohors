@@ -81,10 +81,32 @@ tracker/                      Task tracker (CLI + board UI)
 │   ├── board.html            Real-time board UI + settings page
 │   ├── serve.ts              HTTP server + API routes
 │   └── overview.ts           Campaign overview
-└── test/                     96 tests
+└── src/*.test.ts             127 tests
 ```
 
 ## Quick Start
+
+### Set up with your agent
+
+If you already run T3 Code, paste this prompt into an agent session on the target machine:
+
+```text
+Set up Cohors (https://github.com/ofrades/cohors) on this machine.
+
+1. Check prerequisites: `bun`, `t3` (with workflows enabled in Labs), `git`/`gh`, and `tailscale` (optional). Check if port 4680 is free (pick another if taken) and inspect any existing `tailscale serve status` routes so you do not overwrite them.
+2. Clone the repo (e.g. to `~/Work/cohors` or wherever personal repos live here). Do not copy `tracker/data/`, `.env`, or `tracker/thread-sources.json` from another machine.
+3. Run `cd tracker && bun install && bun test` and confirm all tests pass.
+4. Create `.env` from `.env.example` (defaults work when `WORKSPACE_ROOT=.`).
+5. Create `tracker/thread-sources.json` from `tracker/thread-sources.example.json` using this machine's actual T3 project paths and short uppercase prefixes (list my T3 projects or ask me which repos to include). Keep `tracker/thread-sources.json` untracked.
+6. Symlink:
+   - `~/.local/bin/home-tasks` -> `<repo>/tracker/bin/home-tasks`
+   - `~/.t3/workflows/dux.ts` -> `<repo>/cos/workflows/dux.ts`
+7. Query live T3 capabilities (`orchestrator_capabilities`) and save `{"savedAt": "<ISO>", "providers": [...]}` to `tracker/data/capabilities.json` (include only enabled providers where `canRunChildTask` is true, or keep them accurately flagged so disabled providers are not offered).
+8. Propose a concrete per-role model routing table for `tracker/data/config.json` based on the enabled providers/models here (see `cos/routing/policy.md`): make sure `quaesitor` and `provocator` do not share `praefectus`'s exact `instanceId` + `model`. Ask before locking it in if multiple good options exist, or leave `routing: {}` for onboarding.
+9. Set up a systemd user service (`~/.config/systemd/user/home-tasks.service`) running `<repo>/tracker/bin/home-tasks serve --port 4680` with `~/.local/bin` and Bun's shims on `PATH` so `t3` is found. Enable and start it.
+10. If I asked for Tailscale access, run `tailscale serve --bg --set-path / 4680` (check existing `tailscale serve status` first so existing subpaths or other ports stay intact).
+11. Verify: `curl` `/` (200), `/api/board` (200), `/api/capabilities`, `/api/config`, `home-tasks list`, `t3 workflow list`, and `git status` is clean. Report which providers/models are enabled, the repos configured in `thread-sources.json`, and the board URL.
+```
 
 ### Prerequisites
 
@@ -102,12 +124,14 @@ tracker/                      Task tracker (CLI + board UI)
 # Install tracker dependencies
  cd tracker && bun install
 
-# Configure paths
+# Configure paths and per-machine thread sources
  cp .env.example .env
- # Edit .env with your paths
+ cp tracker/thread-sources.example.json tracker/thread-sources.json
+ # Edit .env and tracker/thread-sources.json with your local paths
 
-# Symlink workflow into T3 Code
- ln -s $(pwd)/cos/workflows/dux.ts ~/.t3/workflows/dux.ts
+# Symlink CLI and workflow
+ ln -sfn "$(pwd)/tracker/bin/home-tasks" ~/.local/bin/home-tasks
+ ln -sfn "$(pwd)/cos/workflows/dux.ts" ~/.t3/workflows/dux.ts
 
 # Run tests
  cd tracker && bun test
@@ -168,7 +192,7 @@ Config has two layers:
 | Praefectus rotation | `1` | Tasks per praefectus thread (1 = fresh per task) |
 | Default base ref | `main` | Git ref for worktree creation |
 | Board refresh interval | `30s` | Auto-refresh interval for the board UI |
-| Model routing | empty | Ordered matcher lists per role group (workers / reviewers / coordination) — see `cos/routing/policy.md` |
+| Model routing | empty | Concrete per-role provider/model/option selections (filled via onboarding or Settings UI) — see `cos/routing/policy.md` |
 
 Environment variables (`DUX_ROTATION_THRESHOLD`, `PRAEFECTUS_ROTATION_THRESHOLD`, `DEFAULT_BASE_REF`) override file config values. The workflow reads `config.json` at startup.
 
@@ -178,8 +202,8 @@ Environment variables (`DUX_ROTATION_THRESHOLD`, `PRAEFECTUS_ROTATION_THRESHOLD`
 # Local only
 bun run tracker/src/cli.ts serve --port 4680 --open
 
-# Exposed on your tailnet (requires Tailscale)
-bun run tracker/src/cli.ts serve --port 4680 --tailscale
+# Exposed on your tailnet (requires Tailscale; use --set-path / if you already serve other subpaths)
+tailscale serve --bg --set-path / 4680
 ```
 
 The board shows live task status, agent threads, and provides a Settings page for runtime config.

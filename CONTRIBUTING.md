@@ -12,7 +12,8 @@
 
 # Configure
  cp .env.example .env
- # Edit .env with your paths
+ cp tracker/thread-sources.example.json tracker/thread-sources.json
+ # Edit .env and tracker/thread-sources.json with your paths
 
 # Run tests
  bun test
@@ -24,7 +25,7 @@
 cd tracker && bun test
 ```
 
-All 96 tests must pass before submitting a PR.
+All 127 tests must pass before submitting a PR.
 
 ## Code style
 

@@ -1261,12 +1261,15 @@ function renderRoutingRoles() {
   const container = $("routingRoles");
   container.innerHTML = ROUTE_ROLES.map(([role, label]) => {
     const sel = routingState[role] || null;
-    const providers = capabilitiesSnapshot.providers || [];
+    const providers = (capabilitiesSnapshot.providers || []).filter(
+      (p) => p.canRunChildTask !== false || (sel && sel.instanceId === p.providerInstanceId)
+    );
     const providerOpts = [
       `<option value="">— default —</option>`,
-      ...providers.map((p) =>
-        `<option value="${esc(p.providerInstanceId)}" ${sel && sel.instanceId === p.providerInstanceId ? "selected" : ""}>${esc(p.displayName || p.providerInstanceId)}</option>`
-      ),
+      ...providers.map((p) => {
+        const disabledTag = p.canRunChildTask === false ? " (disabled)" : "";
+        return `<option value="${esc(p.providerInstanceId)}" ${sel && sel.instanceId === p.providerInstanceId ? "selected" : ""}>${esc((p.displayName || p.providerInstanceId) + disabledTag)}</option>`;
+      }),
     ].join("");
     const provider = sel ? providerById(sel.instanceId) : null;
     const models = provider ? provider.models || [] : [];

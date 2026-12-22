@@ -7,6 +7,7 @@ node_modules/
 
 # Tracker runtime data (contains personal task history)
 tracker/data/
+tracker/thread-sources.json
 
 # OS files
 .DS_Store

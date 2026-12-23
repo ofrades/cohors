@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -259,6 +259,61 @@ async function resolveMergeTarget(repoPath: string, explicit: string | undefined
   return ref.replace(/^origin\//, "");
 }
 
+/** Files a repo builds from its sources, and the command that builds them (HOM-27). */
+const GENERATED: Record<string, { files: RegExp; build: string }> = {
+  tesourofieis: {
+    files: /^(assets\/[\w-]+\.searchdata|public\/navigation\.json|public\/sitemap\.xml)$/,
+    build: "bun run prebuild",
+  },
+};
+
+/**
+ * Rebase onto the target. A clash in generated files alone takes the target's
+ * copy and rebuilds them at the end; a clash in any other file aborts.
+ */
+async function rebaseOnTarget(worktree: string, target: string): Promise<boolean> {
+  const common = await git(worktree, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+  const generated = GENERATED[basename(dirname(common))];
+  // `git rebase --continue` must not open an editor.
+  const rebase = (args: string[]) => git(worktree, ["-c", "core.editor=true", "rebase", ...args]);
+  let clashed = false;
+  let step = [`origin/${target}`];
+  for (;;) {
+    try {
+      await rebase(step);
+      break;
+    } catch {
+      const files = (await git(worktree, ["diff", "--name-only", "--diff-filter=U"])).split("\n").filter(Boolean);
+      if (!generated || files.length === 0 || !files.every((file) => generated.files.test(file))) {
+        await rebase(["--abort"]).catch(() => "");
+        return false;
+      }
+      clashed = true;
+      try {
+        // During a rebase "ours" is the target's side.
+        await git(worktree, ["checkout", "--ours", "--", ...files]);
+        await git(worktree, ["add", "--", ...files]);
+      } catch {
+        await rebase(["--abort"]).catch(() => "");
+        return false;
+      }
+      step = ["--continue"];
+    }
+  }
+  if (clashed && generated) {
+    await execFileAsync("bash", ["-c", generated.build], {
+      cwd: worktree,
+      timeout: 10 * 60_000,
+      maxBuffer: 1024 * 1024 * 20,
+    });
+    if (await git(worktree, ["status", "--porcelain"])) {
+      await git(worktree, ["add", "-u"]);
+      await git(worktree, ["commit", "--no-verify", "-m", "Rebuild the generated files after the rebase"]);
+    }
+  }
+  return true;
+}
+
 /**
  * Land the verified head on the target. If the target moved (parallel runs),
  * rebase, re-run the full verify on the new head, and only then push. Pushes
@@ -283,10 +338,7 @@ async function landOnTarget(
         if ((await git(worktree, ["rev-parse", "HEAD"])) !== current) {
           return { ok: false, detail: `worktree ${worktree} is no longer at ${current}`, head: current };
         }
-        try {
-          await git(worktree, ["rebase", `origin/${target}`]);
-        } catch {
-          await git(worktree, ["rebase", "--abort"]).catch(() => "");
+        if (!(await rebaseOnTarget(worktree, target))) {
           return { ok: false, detail: `rebase onto origin/${target} conflicts`, head: current };
         }
         current = await git(worktree, ["rev-parse", "HEAD"]);
@@ -441,6 +493,7 @@ diff against the merge base with ${payload.mergeTarget} (git diff origin/${paylo
 - Robustness: are error paths handled?
 - Interface conformance: does it match existing patterns?
 - Style: does it follow the repo's AGENTS.md?
+- Portuguese content: an exact quotation of a source is no pass. Compare every unknown word with the words the app already uses, look for Brazilian spelling and scanning errors, and read a sample of sentences alone, without the original.
 
 The workflow already ran the full check on this exact commit:
 ${payload.verifyCommand} — passed. Do NOT re-run it. Read the diff; run only

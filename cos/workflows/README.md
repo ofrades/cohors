@@ -39,6 +39,9 @@ ln -sfn $(pwd)/cos/workflows/dux.ts ~/.t3/workflows/dux.ts
 After an edit, run `touch -h ~/.t3/workflows/dux.ts`. T3 Code keeps the old
 version while any of its runs is unfinished, then loads the new one. No restart.
 Check with `t3 workflow show <runId> --json` → `run.version`.
+If it still refuses because an old run "has not ended", put the old file beside the
+new one (`git show <commit>:cos/workflows/dux.ts > ~/.t3/workflows/dux-v25.ts`):
+both versions load and new runs take the newest.
 
 Install the watcher and the daily cleaning of `/tmp` (held in memory, so old
 build output there gets agents killed):

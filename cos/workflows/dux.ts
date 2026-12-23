@@ -135,6 +135,8 @@ const DuxPayload = Schema.Struct({
       // Used once when the praefectus provider hits a quota or rate limit.
       praefectusFallback: Schema.optional(ModelSelection),
       quaesitor: Schema.optional(ModelSelection),
+      // Used when the quaesitor's provider hits a limit (HOM-35).
+      quaesitorFallback: Schema.optional(ModelSelection),
       provocator: Schema.optional(ModelSelection),
     }),
   ),
@@ -159,6 +161,9 @@ const ResearchReport = Schema.Struct({
   open: Schema.Array(Schema.String),
   worktree: Schema.String,
 });
+
+/** A provider that has run out, as opposed to work that failed. */
+const PROVIDER_LIMIT = /quota|rate.?limit|usage limit|usage is used up/i;
 
 const ReviewVerdict = Schema.Struct({
   verdict: Schema.Literals(["pass", "fail"]),
@@ -536,7 +541,9 @@ When finished, call t3_submit_output with JSON matching this shape:
   "verdict": "pass" | "fail",
   "findings": "concise findings",
   "severity": "none" | "low" | "medium" | "high"
-}`;
+}
+Severity is that of the worst finding. "low" means small only: spelling, names,
+wording, comments. Wrong meaning, broken behaviour or missing scope is never low.`;
 
 const provocatorBrief = (payload: {
   taskKey: string;
@@ -576,7 +583,7 @@ When finished, call t3_submit_output with JSON matching this shape:
 export default workflow(
   "dux",
   {
-    version: 25,
+    version: 26,
     payload: DuxPayload,
     returns: DuxResult,
     concurrency: 4,
@@ -770,7 +777,7 @@ export default workflow(
     let praefectus;
     if (first.outcome === "done") {
       praefectus = first;
-    } else if (fallbackModel && /quota|rate.?limit|usage limit/i.test(first.reason)) {
+    } else if (fallbackModel && PROVIDER_LIMIT.test(first.reason)) {
       yield* commentEffect(
         ws.cliPath,
         payload.taskKey,
@@ -967,8 +974,8 @@ export default workflow(
     if (payload.spec.rigor === "medium" || payload.spec.rigor === "high") {
       // A rejection gets one fix round, the verify command and a second
       // review. A second rejection stops the run.
-      const reviewOnce = (name: string, earlier: string) =>
-        agent(name, {
+      const reviewOnce = (name: string, earlier: string) => {
+        const options = {
           project: payload.repoPath,
           title: `⚖️ ${payload.taskKey} quaesitor`,
           brief:
@@ -985,19 +992,38 @@ export default workflow(
           returns: ReviewVerdict,
           workspace: reviewWorkspace(),
           ...(payload.models?.quaesitor ? { model: payload.models.quaesitor } : {}),
-          runtimeMode: "full-access",
-          timeout: "2 hours",
+          runtimeMode: "full-access" as const,
+          timeout: "2 hours" as const,
+        };
+        const fallback = payload.models?.quaesitorFallback;
+        if (!fallback) return agent(name, options);
+        return Effect.gen(function* () {
+          const first = yield* agent.try(name, options);
+          if (first.outcome === "done") return first;
+          const limited = PROVIDER_LIMIT.test(first.reason);
+          yield* commentEffect(
+            ws.cliPath,
+            payload.taskKey,
+            `[dux workflow 🦅] ${name} did not finish: ${first.reason}\n` +
+              (limited ? `Retrying on ${fallback.instanceId}/${fallback.model}.` : "Asking once more."),
+            "dux workflow 🦅",
+          );
+          // Any other failure is asked once more; a second one pauses the run.
+          return yield* agent(`${name}-retry`, limited ? { ...options, model: fallback } : options);
         });
+      };
       let review = yield* reviewOnce("quaesitor", "");
-      if (review.value.verdict === "fail") {
-        const findings = review.value.findings;
+      // One fix round: the author answers the findings, then the full check.
+      // Returns why the run must stop, or null.
+      const fixRound = (suffix: string, findings: string, note: string) =>
+        Effect.gen(function* () {
         yield* commentEffect(
           ws.cliPath,
           payload.taskKey,
-          `[dux 🦅] Quaesitor ⚖️ rejected, one fix round:\n${findings}`,
+          `[dux 🦅] Quaesitor ⚖️ rejected, ${note}:\n${findings}`,
           "dux workflow 🦅",
         );
-        const fix = yield* agent("praefectus-review-fix", {
+        const fix = yield* agent(`praefectus-${suffix}`, {
           thread: praefectus.thread,
           brief:
             `The quaesitor rejected ${payload.taskKey} at ${report.head}.\n` +
@@ -1009,10 +1035,10 @@ export default workflow(
           timeout: "2 hours",
         });
         if (fix.value.outcome !== "done") {
-          return yield* stop(`Praefectus ${fix.value.outcome} on the review fix.`);
+          return `Praefectus ${fix.value.outcome} on the review fix.`;
         }
         report = fix.value;
-        const rechecked = yield* verifyIn("verify-after-review", report.worktree, report.head);
+        const rechecked = yield* verifyIn(`verify-after-${suffix}`, report.worktree, report.head);
         if (!rechecked.passed) {
           yield* commentEffect(
             ws.cliPath,
@@ -1020,14 +1046,26 @@ export default workflow(
             `[dux 🦅] Verify FAILED after the review fix.\nOutput:\n${rechecked.output}`,
             "dux workflow 🦅",
           );
-          return yield* stop(`Verify failed after the review fix: ${payload.spec.verifyCommand}`);
+          return `Verify failed after the review fix: ${payload.spec.verifyCommand}`;
         }
         reviews.push(`fix after quaesitor: verify pass at ${report.head.slice(0, 10)}`);
+        return null;
+        });
+      if (review.value.verdict === "fail") {
+        const findings = review.value.findings;
+        const failed = yield* fixRound("review-fix", findings, "one fix round");
+        if (failed) return yield* stop(failed);
         review = yield* reviewOnce(
           "quaesitor-recheck",
           `\n\nA first review rejected an earlier head with these findings; check each:\n${findings}\n` +
             `The author's answer: ${report.evidence}`,
         );
+      }
+      // Only small things left after the second review: fix them and go on (HOM-34).
+      if (reviews.some((r) => r.startsWith("fix after quaesitor")) && review.value.verdict === "fail" && review.value.severity === "low") {
+        const failed = yield* fixRound("small-fix", review.value.findings, "small findings only, last fix without another review");
+        if (failed) return yield* stop(failed);
+        review = { ...review, value: { ...review.value, verdict: "pass" as const } };
       }
       reviews.push(`quaesitor: ${review.value.verdict} (${review.value.severity})`);
       if (review.value.verdict === "fail") {

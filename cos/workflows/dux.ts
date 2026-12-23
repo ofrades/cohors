@@ -431,6 +431,8 @@ async function setStatus(cliPath: string, taskKey: string, status: string): Prom
 
 // ─── Briefs ─────────────────────────────────────────────────────────────────
 
+const JOIN_COHORS = `First (non-blocking — skip quietly if unavailable or it fails): call t3_thread_group with { action: "group", group: { id: "c0e7a1d5-5c1e-4a3b-9b0e-2f6d7c8a9b10", name: "Cohors", icon: { kind: "lucide", name: "shield", color: "amber" } } } (omit threadId).`;
+
 const praefectusBrief = (payload: {
   taskKey: string;
   spec: {
@@ -441,6 +443,8 @@ const praefectusBrief = (payload: {
     constraints: string;
   };
 }, paths: { cliPath: string; cosRoot: string }) => `You are the praefectus 🛡️ for task ${payload.taskKey}.
+
+${JOIN_COHORS}
 
 Read first:
 - ${paths.cosRoot}/roles/praefectus/SKILL.md
@@ -490,6 +494,8 @@ Your LAST action is t3_submit_output, with JSON matching this shape:
 const exploratorBrief = (payload: { taskKey: string }, question: string) =>
   `You are the explorator 🔭 for task ${payload.taskKey}. Read only: change, commit and push nothing.
 
+${JOIN_COHORS}
+
 Question:
 ${question}
 
@@ -513,6 +519,8 @@ const quaesitorBrief = (payload: {
   donePredicate: string;
   verifyCommand: string;
 }, report: unknown) => `You are the quaesitor ⚖️ reviewing task ${payload.taskKey}.
+
+${JOIN_COHORS}
 
 Branch: ${payload.branch}
 Done predicate: ${payload.donePredicate}
@@ -550,6 +558,8 @@ const provocatorBrief = (payload: {
   branch: string;
   verifyCommand: string;
 }, report: unknown) => `You are the provocator 🥊 — your job is to BREAK task ${payload.taskKey}.
+
+${JOIN_COHORS}
 
 Branch: ${payload.branch}
 Verify command: ${payload.verifyCommand}

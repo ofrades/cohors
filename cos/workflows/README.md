@@ -9,6 +9,7 @@ The dux workflow — enforces the full pipeline:
 ```
 Gate 1: Spec validation (falsifiable predicate; verify scripts must exist),
         Spec comment posted on the task, merge target resolved
+Gate 1b: Research (only with `research` in the payload) — an explorator answers one question with sources; never blocks
 Gate 2: Praefectus agent (fresh worktree from the LOCAL baseRef). Work only:
         no reviews, no status changes, foreground only; reports head + worktree.
         Blocked/needs decision → rex ask; "resume" sends the same thread back.
@@ -19,7 +20,7 @@ Gate 4: Quaesitor review (medium+high) — own worktree at the head; a rejection
 Gate 5: Provocator adversarial pass (high) — own worktree at the head; a medium fail gets one fix round + verify
 Gate 6: in_review wakes the dux only for a merge ask (mergeApproval = "ask")
 Gate 7: Merge — fast-forward push of the verified head; if the target moved,
-        rebase, re-run verify, then push (conflict or failed verify stops)
+        rebase, re-run verify, then push (a conflict in generated files alone is rebuilt; any other conflict or a failed verify stops)
 After:  cleanup, then in_review wakes the dux once; a stopped or failed run wakes it through @coordinator
 Outside: cohors-watch wakes the dux when T3 Code or the kernel killed the part that would have reported
 ```

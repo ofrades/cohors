@@ -125,9 +125,12 @@ const DuxPayload = Schema.Struct({
     rigor: Rigor,
     constraints: Schema.String,
   }),
+  // A question to settle from sources before the work starts (HOM-29).
+  research: Schema.optional(Schema.String),
   // Optional resolved models. When absent, T3 Code picks its default.
   models: Schema.optional(
     Schema.Struct({
+      explorator: Schema.optional(ModelSelection),
       praefectus: Schema.optional(ModelSelection),
       // Used once when the praefectus provider hits a quota or rate limit.
       praefectusFallback: Schema.optional(ModelSelection),
@@ -147,6 +150,14 @@ const PraefectusReport = Schema.Struct({
   head: Schema.String,
   worktree: Schema.String,
   contract: Schema.String,
+});
+
+const ResearchReport = Schema.Struct({
+  answer: Schema.String,
+  // Every claim the work will rest on, with where it can be checked.
+  claims: Schema.Array(Schema.Struct({ claim: Schema.String, source: Schema.String })),
+  open: Schema.Array(Schema.String),
+  worktree: Schema.String,
 });
 
 const ReviewVerdict = Schema.Struct({
@@ -471,6 +482,25 @@ Your LAST action is t3_submit_output, with JSON matching this shape:
   "contract": "the full contract comment text"
 }}`;
 
+const exploratorBrief = (payload: { taskKey: string }, question: string) =>
+  `You are the explorator 🔭 for task ${payload.taskKey}. Read only: change, commit and push nothing.
+
+Question:
+${question}
+
+Answer from sources you opened, not from memory. For each claim give the source: a URL,
+or a file path with the line. Check what kind of source it is (edition, date, language
+variant, who published it) and say what makes it unfit, if anything does. Put in "open"
+whatever you could not settle; do not guess.
+
+Do not start other agents or background jobs. Your LAST action is t3_submit_output with:
+{
+  "answer": "the answer, at most 400 words",
+  "claims": [{ "claim": "…", "source": "URL or path:line" }],
+  "open": ["what stays unsettled"],
+  "worktree": "absolute path of your worktree (git rev-parse --show-toplevel)"
+}`;
+
 const quaesitorBrief = (payload: {
   taskKey: string;
   branch: string;
@@ -546,7 +576,7 @@ When finished, call t3_submit_output with JSON matching this shape:
 export default workflow(
   "dux",
   {
-    version: 24,
+    version: 25,
     payload: DuxPayload,
     returns: DuxResult,
     concurrency: 4,
@@ -636,6 +666,55 @@ export default workflow(
       ),
     );
 
+    // ─── Gate 1b: Research, only when the dux asks a question ───────────
+    let workBrief = praefectusBrief(payload, ws);
+    if (payload.research) {
+      // `.try`: research helps the work but never blocks it.
+      const research = yield* agent.try("explorator", {
+        project: payload.repoPath,
+        title: `🔭 ${payload.taskKey} explorator`,
+        brief: exploratorBrief(payload, payload.research),
+        returns: ResearchReport,
+        workspace: { type: "worktree" as const, baseRef: payload.baseRef, startFromOrigin: false },
+        ...(payload.models?.explorator ? { model: payload.models.explorator } : {}),
+        runtimeMode: "full-access",
+        timeout: "1 hour",
+      });
+      if (research.outcome === "done") {
+        // Without --force git refuses a changed worktree and the main checkout.
+        const path = research.value.worktree;
+        yield* step(
+          "explorator-cleanup",
+          { returns: Schema.Void },
+          Effect.promise(() =>
+            git(payload.repoPath, ["worktree", "remove", path], 120_000).then(
+              () => undefined,
+              () => undefined,
+            ),
+          ),
+        );
+      }
+      const found =
+        research.outcome === "done"
+          ? [
+              research.value.answer,
+              "Claims:",
+              ...research.value.claims.map((c) => `- ${c.claim} (${c.source})`),
+              "Open:",
+              ...(research.value.open.length > 0
+                ? research.value.open.map((o) => `- ${o}`)
+                : ["- none"]),
+            ].join("\n")
+          : `No research report: ${research.reason}`;
+      yield* commentEffect(
+        ws.cliPath,
+        payload.taskKey,
+        `[dux workflow 🦅] Research 🔭: ${payload.research}\n${found}`,
+        "dux workflow 🦅",
+      );
+      workBrief += `\n\n## Research done for you\nCheck the source of any claim your work rests on.\n${found}`;
+    }
+
     // ─── Gate 2: Praefectus does the work ───────────────────────────────
     const threadStore = praefectusThreadStore(payload.project);
     const threadInfo = yield* step(
@@ -657,7 +736,7 @@ export default workflow(
     const praefectusOptions = {
       project: payload.repoPath,
       title: `🛡️ ${payload.taskKey} praefectus`,
-      brief: praefectusBrief(payload, ws),
+      brief: workBrief,
       returns: PraefectusReport,
       ...(praefectusThreadId
         ? { thread: praefectusThreadId }
@@ -708,7 +787,7 @@ export default workflow(
           project: payload.repoPath,
           title: `🛡️ ${payload.taskKey} praefectus (fallback)`,
           brief:
-            praefectusBrief(payload, ws) +
+            workBrief +
             "\n\nAn earlier attempt stopped on a provider limit. Check origin for a branch it pushed before starting over.",
           returns: PraefectusReport,
           workspace: { type: "worktree" as const, baseRef: payload.baseRef, startFromOrigin: false },

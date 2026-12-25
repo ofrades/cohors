@@ -42,6 +42,12 @@ export const OVERVIEW_LABELS: Record<OverviewGroup, string> = {
  */
 export const NEEDS_OWNER_LABEL = "needs-rex";
 
+/** How long a delegate may work before its task counts as forgotten. */
+const DELEGATE_QUIET_MS = 3 * 60 * 60 * 1000;
+
+/** The work is built and checked, and goes live together with others: nobody works on it now. */
+export const AWAITS_RELEASE_LABEL = "awaits-release";
+
 export interface ThreadPullRequest {
   url: string;
   number: number | null;
@@ -153,6 +159,10 @@ export function classify(
   // task, asks nothing of anyone.
   if (!task || closed) return null;
 
+  if (task.labels.includes(AWAITS_RELEASE_LABEL)) {
+    return { group: "up_next", reason: "Built; waits for its release" };
+  }
+
   const dux = (reason: string) => ({ group: "awaiting_coordinator" as const, reason });
   const broken = live.find((thread) => BROKEN.has(thread.status));
   if (broken) return dux(`Thread ${broken.status}`);
@@ -168,6 +178,11 @@ export function classify(
       // An umbrella task's work runs in its children, which carry their own
       // threads and places on the overview.
       if (openChildren > 0) return null;
+      // `t3 thread list` leaves out the dux's own delegates, so a task without a
+      // thread is theirs for a while; one that stays silent needs a look.
+      if (threadsAvailable && threads.length === 0 && Date.now() - Date.parse(task.updated_at) < DELEGATE_QUIET_MS) {
+        return { group: "running", reason: "With an agent of the dux" };
+      }
       return threadsAvailable
         ? dux("In progress, no live thread")
         : { group: "running", reason: "In progress (no thread data)" };
@@ -304,7 +319,8 @@ export function buildOverview(
 
   for (const handoff of options.handoffs ?? []) {
     const task = byKey.get(handoff.task_key);
-    if (!task) continue;
+    // A notice about a closed task asks nothing of anyone any more.
+    if (!task || task.status === "done" || task.status === "canceled") continue;
     if (project && task.project.toUpperCase() !== project) continue;
     groups.awaiting_coordinator.push({
       group: "awaiting_coordinator",
@@ -446,6 +462,13 @@ async function listSource(
   }
 }
 
+/** The dux's own thread is always there: it is no work of its own. */
+function coordinatorThread(): string | null {
+  const file = join(process.env.HOME_TASKS_DATA ?? join(TRACKER_DIR, "data"), "coordinator.json");
+  if (!existsSync(file)) return null;
+  return (JSON.parse(readFileSync(file, "utf8")) as { thread_id?: string }).thread_id ?? null;
+}
+
 export async function loadThreads(
   sources: ThreadSourceConfig[],
 ): Promise<ThreadSourceResult> {
@@ -460,6 +483,7 @@ export async function loadThreads(
     sources.map((source) => listSource(binary, source)),
   );
   const threads = new Map<string, ThreadInfo>();
+  const coordinator = coordinatorThread();
   const errors: string[] = [];
   let anyOk = false;
   results.forEach((result, index) => {
@@ -470,6 +494,7 @@ export async function loadThreads(
     }
     anyOk = true;
     for (const thread of result.value) {
+      if (thread.id === coordinator) continue;
       // A child repo inside Home can resolve to its own project or to Home's;
       // keep the more specific source when the same thread appears twice.
       const existing = threads.get(thread.id);

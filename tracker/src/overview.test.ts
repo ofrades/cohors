@@ -251,3 +251,26 @@ describe("t3SpawnEnv", () => {
     expect(t3SpawnEnv({ PATH: "/usr/bin", HOME: undefined })).toEqual({ PATH: "/usr/bin" });
   });
 });
+
+describe("a clean board", () => {
+  test("built work that waits for its release is nobody's work now", () => {
+    const built = task("in_progress", { labels: ["awaits-release"] });
+    expect(place([built], []).get(built.key)).toBe("up_next: Built; waits for its release");
+  });
+
+  test("a task the dux gave to a delegate runs, and a silent one asks for a look", () => {
+    const fresh = task("in_progress", { updated_at: new Date().toISOString() });
+    const old = task("in_progress");
+    const where = place([fresh, old], []);
+    expect(where.get(fresh.key)).toBe("running: With an agent of the dux");
+    expect(where.get(old.key)).toBe("awaiting_coordinator: In progress, no live thread");
+  });
+
+  test("a hand-off notice of a closed task is not shown", () => {
+    const closed = task("done");
+    const overview = buildOverview([closed], { available: true, threads: [], errors: [] }, {
+      handoffs: [{ task_key: closed.key, delivery_note: null, created_at: "", event: "" } as never],
+    });
+    expect(overview.groups.awaiting_coordinator).toHaveLength(0);
+  });
+});

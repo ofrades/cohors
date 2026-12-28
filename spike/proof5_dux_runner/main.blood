@@ -1,0 +1,216 @@
+namespace proof5_dux_runner
+
+@derive(std.Json, Eq, Show)
+pub struct RunState {
+    pub phase: str,
+    pub thread_id: str,
+    pub reply: str,
+}
+
+priv fn save_state(path: str, st: RunState) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let encoded = std.json.encode(st)
+    std.sys.write_text(path, encoded)?
+}
+
+priv fn load_state(path: str) -> RunState needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if !std.sys.Fs.exists(path)? {
+        return RunState { phase: "init", thread_id: "", reply: "" }
+    }
+    let txt = std.sys.Fs.read_text(path)?
+    std.json.decode<RunState>(txt)?
+}
+
+priv fn run_t3(argv: Vec<str>) -> (i32, str, str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("t3")
+    for a in argv {
+        std.sys.arg(mut cmd, a)
+    }
+    let out = std.sys.run_bytes(cmd, 2 * 1024 * 1024)?
+    let stdout = std.bytes.Bytes.from_vec(move out.stdout).to_str() ?? ""
+    let stderr = std.bytes.Bytes.from_vec(move out.stderr).to_str() ?? ""
+    let rc = match out.status {
+        .Code { code } => code.to_i32(),
+        .Signal { number } => 0i32 - number.to_i32(),
+        .Unknown => -1i32,
+    }
+    (rc, stdout, stderr)
+}
+
+pub fn extract_thread_id(json_text: str) -> Option<str> {
+    let raw = std.bytes.of_str(json_text)
+    let c = std.json.Cursor.new(raw.view_of())
+    let direct = c.opt_str("threadId") ?? .None
+    if direct is .Some(id) && !id.is_empty() { return .Some(id) }
+    let alt = c.opt_str("id") ?? .None
+    if alt is .Some(id) && !id.is_empty() { return .Some(id) }
+    if (c.get_field("thread") ?? .None) is .Some(tc) {
+        let tid = tc.opt_str("threadId") ?? .None
+        if tid is .Some(id) && !id.is_empty() { return .Some(id) }
+        let tid2 = tc.opt_str("id") ?? .None
+        if tid2 is .Some(id) && !id.is_empty() { return .Some(id) }
+    }
+    .None
+}
+
+pub fn find_token_in_show(json_text: str, token: str) -> bool {
+    let raw = std.bytes.of_str(json_text)
+    let c = std.json.Cursor.new(raw.view_of())
+    if (c.get_field("thread") ?? .None) is .Some(tc) {
+        let status = tc.str_or("status", "") ?? ""
+        if status == "running" || status == "starting" || status == "working" {
+            return false
+        }
+    }
+    if (c.get_field("messages") ?? .None) is .Some(mc) {
+        let cur = mc
+        let matched = false
+        loop {
+            match cur.next_elem() ?? .None {
+                .Some(m) => {
+                    let role = m.str_or("role", "") ?? ""
+                    let txt = m.str_or("text", "") ?? ""
+                    if role == "assistant" && txt.contains(token) {
+                        matched = true
+                    }
+                    continue
+                },
+                .None => break,
+            }
+        }
+        return matched
+    }
+    false
+}
+
+priv fn sleep_one_sec() needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("sleep")
+    std.sys.arg(mut cmd, "1")
+    let _ = std.sys.run_bytes(cmd, 1024)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let project = args.get_cloned(0u64) ?? ""
+        let state_path = args.get_cloned(1u64) ?? ""
+        let pause_after_send = (args.get_view(2u64) ?? "") == "--pause-after-send"
+        if project.is_empty() || state_path.is_empty() {
+            std.sys.Stdio.eprintln("usage: proof5_dux_runner <project> <state.json> [--pause-after-send]")
+            return 2u8
+        }
+
+        return try {
+            let st = load_state(state_path)?
+            std.sys.Stdio.write_out("BOOT phase=${st.phase} thread_id=${st.thread_id}\n")?
+
+            if st.phase == "init" {
+                let (rc, out, err) = run_t3([
+                    "thread", "start",
+                    "--title", "HOM-39 Blood Dux Proof",
+                    "--provider", "antigravity",
+                    "--model", "gemini-helium",
+                    "--option", "thought_level=low",
+                    "--json",
+                    project.clone(),
+                    "Reply with ONLY the word READY.",
+                ])?
+                if rc != 0i32 {
+                    std.sys.Stdio.eprintln("t3 thread start failed (rc=$rc): $err $out")
+                    return 1u8
+                }
+                let .Some(tid) = extract_thread_id(out) else {
+                    std.sys.Stdio.eprintln("could not parse thread id from: $out")
+                    return 1u8
+                }
+                st = RunState { phase: "started", thread_id: tid.clone(), reply: "" }
+                save_state(state_path, st.clone())?
+                std.sys.Stdio.write_out("STARTED thread_id=$tid\n")?
+            }
+
+            if st.phase == "started" {
+                let (rc, out, err) = run_t3([
+                    "thread", "send",
+                    "--json",
+                    st.thread_id.clone(),
+                    "Now reply with ONLY this exact token: COHORS_BLOOD_OK",
+                ])?
+                if rc != 0i32 {
+                    std.sys.Stdio.eprintln("t3 thread send failed (rc=$rc): $err $out")
+                    return 1u8
+                }
+                st = RunState { phase: "sent", thread_id: st.thread_id.clone(), reply: "" }
+                save_state(state_path, st.clone())?
+                std.sys.Stdio.write_out("SENT thread_id=${st.thread_id}\n")?
+                if pause_after_send {
+                    // Stay alive so the test harness can SIGKILL us right here
+                    for _ in 0..30u64 { sleep_one_sec()? }
+                    return 0u8
+                }
+            }
+
+            if st.phase == "sent" {
+                let found = false
+                for _ in 0..60u64 {
+                    let (rc, out, _err) = run_t3([
+                        "thread", "show",
+                        "--messages", "10",
+                        "--json",
+                        st.thread_id.clone(),
+                    ])?
+                    if rc == 0i32 && find_token_in_show(out, "COHORS_BLOOD_OK") {
+                        found = true
+                        break
+                    }
+                    sleep_one_sec()?
+                }
+                if !found {
+                    std.sys.Stdio.eprintln("timed out waiting for COHORS_BLOOD_OK on ${st.thread_id}")
+                    return 1u8
+                }
+                st = RunState { phase: "read", thread_id: st.thread_id.clone(), reply: "COHORS_BLOOD_OK" }
+                save_state(state_path, st.clone())?
+                std.sys.Stdio.write_out("READ_OK thread_id=${st.thread_id} reply=COHORS_BLOOD_OK\n")?
+            }
+
+            if st.phase == "read" {
+                let (rc, out, err) = run_t3([
+                    "thread", "settle",
+                    "--json",
+                    st.thread_id.clone(),
+                ])?
+                if rc != 0i32 {
+                    std.sys.Stdio.eprintln("t3 thread settle failed (rc=$rc): $err $out")
+                    return 1u8
+                }
+                st = RunState { phase: "settled", thread_id: st.thread_id.clone(), reply: st.reply.clone() }
+                save_state(state_path, st.clone())?
+                std.sys.Stdio.write_out("SETTLED thread_id=${st.thread_id}\n")?
+            }
+
+            0u8
+        } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("io error ($path): $kind")
+                1u8
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("malformed utf8")
+                1u8
+            },
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("json error")
+                1u8
+            },
+        }
+    }
+}
+
+test "parse thread id and resume state serialization" {
+    assert extract_thread_id(r#"{"threadId":"thr_123","status":"ok"}"#) == .Some("thr_123")
+    assert extract_thread_id(r#"{"thread":{"id":"thr_456"}}"#) == .Some("thr_456")
+    assert find_token_in_show(r#"{"messages":[{"role":"assistant","text":"COHORS_BLOOD_OK"}]}"#, "COHORS_BLOOD_OK")
+    let st = RunState { phase: "sent", thread_id: "thr_123", reply: "" }
+    let encoded = std.json.encode(st)
+    let back = std.json.decode<RunState>(encoded)?
+    assert back == st
+}

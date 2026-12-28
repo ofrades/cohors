@@ -1,49 +1,22 @@
-# Blood 0.0.25 Phase 1 Spike (`cohors_spike`)
+# Blood 0.0.25 Phase 1 Spikes (`spike/`)
 
-Proves the four HOM-39 Phase 1 spike requirements using a pinned local Blood `0.0.25` toolchain (`.toolchain/blood-0.0.25/blood`, SHA-256 verified against `v0.0.25`) without touching `~/.blood/bin` (`0.0.19`) or any live service/data.
+All proofs run against pinned local Blood `0.0.25` (`.toolchain/blood-0.0.25/blood`, SHA-256 verified) without touching `~/.blood/bin` (`0.0.19`), live port `4680`, DND, or live data.
 
-## Layout
+## Proof Matrix (All 6 Spikes Verified Live)
 
-| File | Purpose |
-| --- | --- |
-| `package.blood` / `package.lock` | Pinned `toolchain: "0.0.25"`, `http` package (`v0.0.25`) with explicit `caps`/`grants`, and Linux `sd-bus` C shim (`-lsystemd`). |
-| `tracker.blood` | Zero-copy `std.json.Cursor` JSONL reader, SQLite-equivalent sort & filter (`prefix`, status rank, `f64` position, `number`), UTF-16-aware 56-char title truncation, exact `home-tasks list` table formatter. |
-| `server.blood` | `pkg/http` `http.App` serving `GET /health`, `GET /tasks`, `GET /api/tasks` on `127.0.0.1:<port>` (including ephemeral `--port 0`) with clean `SIGINT`/`SIGTERM` shutdown. |
-| `notify.blood` + `c/notify_sdbus.c` | Direct `sd-bus` (`<systemd/sd-bus.h>`) FFI sending `org.freedesktop.Notifications.Notify` with `default` + `approve` actions, listening for `ActionInvoked`/`NotificationClosed`, plus live session-bus `ActionInvoked` callback proof. |
-| `main.blood` | CLI entrypoint (`list`, `serve`, `notify`, `help`). |
-| `spike_tests.blood` | 7 unit + `http.call` loopback tests using synthetic fixtures only (no real task data). |
+| Spike | Folder | Build & Size | Dynamic Libs / Runtime | Verified Result |
+|---|---|---|---|---|
+| **0. Baseline list + HTTP** | `spike/` | `1.50 s`, `920 KiB` | `libc`, `libgcc_s` (+ `libsystemd` in early C shim, superseded by Proof 1) | 100% byte-for-byte match vs `home-tasks list` on 5 MB copy (`6.6 ms / 12.1 MiB` vs Bun `52.1 ms / 64.9 MiB`); loopback HTTP `8.8 MiB` RSS; `7/7` tests. |
+| **1. Pure-Blood D-Bus** | `spike/proof1_dbus/` | `406 KiB` | **`libc.so.6` only** (zero C, zero `libsystemd`/`libdbus`) | Connected via `std.sys.Unix` to `/run/user/1000/bus`, SASL `EXTERNAL` auth, `Hello` (`:1.5981`), live `Notify` -> Quickshell `id=8` + `NotificationClosed(8, 2)` (DND on), plus live session-bus `ActionInvoked(4242, "approve")`. |
+| **2. `pkg/bsqlite` volume & crash** | `spike/proof2_bsqlite/` | `5.0 MiB` | **`libc`, `libm` only** (zero `libsqlite3`) | Loaded all **7,508 real lines** from `/tmp` copy of `~/Work/scratch/cohors-public/tracker/data/tracker.jsonl` (`6` projects, `902` tasks, `4,357` comments, `200` labels, `1,463` task_labels, `520` attachments, `34` handoffs) in **87 ms** (`8.19 MB` WAL DB). Two concurrent writers (`synchronous=FULL`, `busy_timeout=5s`), Writer A `kill -9`ed mid-write (`40` committed; Writer B finished `400`; `-wal` `3.67 MB`). Reopened in both `bsqlite` and `sqlite3`: `PRAGMA integrity_check = ok`, **0 rows lost or corrupted**. |
+| **3. `blood-web` board + SSE** | `spike/proof3_board_web/` | `1.2 MiB` | `libc`, `libgcc_s` + `blood-dom.min.js` (`33.7 KiB` raw / `10.5 KiB` br) | `blood-web/pkg/web` (`0cad9e77`) compiles cleanly on Blood `0.0.25`. `web.LiveSession` + `http.Exchange` + `http.SseHub.Memory` served SSR light/dark board (`prefers-color-scheme` + `data-bw-theme`), streamed **3 live `event: bw-op` binary `BWOP` DOM patch frames** (resume + server push + click event), exited `0` on `SIGTERM`. |
+| **4. CF Worker Blood -> WASM + D1** | `spike/proof4_worker/` | `197 KiB` `.wasm` (`0` imports) | Cloudflare `workerd`/Miniflare + real D1 + 65-line ESM D1 bridge (`worker-entry.mjs`) | Compiled `wasm32-unknown-unknown --emit cdylib` (`0` imports). Against real local D1 (`inbox/schema.sql`): `GET /v1/health` `200`, `POST /v1/messages` (exact Tesouro shape) `201`, rate-limit burst `201,201,201,201,429`, `GET /v1/messages` (`X-Device-Code`) `200 (5)`, constant-time SHA-256 collector auth `bad=401 / ok=200 (5)`, `POST /ack` `200 (remaining=4)`. |
+| **5. Blood `dux` runner via `t3 thread`** | `spike/proof5_dux_runner/` | `520 KiB` | `libc`, `libgcc_s` + `t3` CLI | Added scratch project, ran `t3 thread start` (`antigravity`/`gemini-helium`), `t3 thread send`, **`kill -9`ed mid-run** (`phase=sent` persisted), restarted -> resumed cleanly -> read `COHORS_BLOOD_OK` when `thread.status == "completed"` -> `t3 thread settle` -> removed scratch project. |
 
-## Measured Results (2026-12-28, Linux x86_64, Clang 23.1.7, Omarchy + Quickshell 0.3.2)
+## Friction & Real Discoveries Log
 
-| Check / Metric | Result | Notes |
-| --- | --- | --- |
-| `blood check` | `ok: check` (0 errors) | — |
-| `blood lint` | `ok: 0 lint findings` | Caught 2 real style items (`manual_for_else`, `swappable_str_params`) before cleanup. |
-| `blood test` | **7/7 passed** in `0.864s` | Includes JSONL parse, Unicode truncation, table format, `http.call` loopback, action dispatch. |
-| Dev build (`--dev`) | `3.180s` (cold), **2.62 MiB** (`2,743,176` B) | Compiler peak RSS ~948 MiB. |
-| Release build | `1.502s` (warm), **920.2 KiB** (`942,296` B) | Links only `libsystemd.so.0`, `libc.so.6`, `libgcc_s.so.1`. |
-| `(a)` Real `tracker.jsonl` parity (5.03 MB, 5,628 lines, copied to `/tmp`) | **100% byte-for-byte match** (`default`, `--open`, `--status backlog,todo,in_progress,in_review --limit 500`) | 102 lines / 17,166 B; 9 lines / 1,488 B; 37 lines / 6,031 B — zero byte diffs vs `home-tasks list`. |
-| `(a)` CLI speed & memory (`--open`) | Blood: **6.6 ms**, **12.1 MiB** peak RSS | Bun `home-tasks`: **52.1 ms**, **64.9 MiB** peak RSS (**7.9× faster, 5.4× less RAM**). |
-| `(b)` Loopback HTTP (`--port 0`) | Bound `127.0.0.1:35311`, `GET /tasks` **byte-for-byte match**, **8.8 MiB** RSS (`VmHWM=9036 kB`) | `SIGTERM` exited cleanly with code `0`. |
-| `(c)` Desktop notification + callback proof | Live `Notify` -> Quickshell returned `id=5` then `NotificationClosed(id=5, reason=2)` in 9 ms (DND/fullscreen active); session-bus `ActionInvoked(4242, "approve")` -> `ActionDecision.Approve` | Proves both live Quickshell D-Bus round-trip and exact `on_action_invoked` C-to-Blood callback path. Also exposed Omarchy's silent-dismiss under DND/fullscreen. |
-
-## What Fought Us (Honest Friction Log)
-
-1. **Local clone vs `.Blood` tag resolution:** Pointing `BLOOD_PKG_OFFICIAL_REPO` at the shallow clone `~/.cache/checkouts-cohors/blood` failed (`refs/tags/v0.0.25` absent); fetching from GitHub worked cleanly in 15s and locked 5 deps.
-2. **Global `blood` (`0.0.19`) vs pinned `0.0.25`:** Required `BLOOD_TOOLCHAIN=local` whenever invoking `.toolchain/blood-0.0.25/blood` so it would not look for `~/.blood/toolchains/v0.0.25`.
-3. **`view str` vs owned `str`:** `(v.get_view(i) ?? "").clone()` stays `view str`; converting to owned `str` requires `.to_owned()` or `v.get_cloned(i)`.
-4. **Error handling quirks:** `try { pair.find("=") } catch ...` was rejected until `?` was added inside `try` (`pair.find("=")?`), and `http.RouteConflict` is an enum (struct pattern `{ .. }` rejected).
-5. **UTF-8 bytes vs JS UTF-16 column width:** Blood `str.len()` counts UTF-8 bytes while `home-tasks` (`format.ts`) pads/truncates by JS UTF-16 code units; writing a small `utf16_len` helper achieved 100% byte-for-byte parity on accented titles.
-6. **Omarchy DND/fullscreen dismissal:** Quickshell immediately closes live notifications (`NotificationClosed(id, 2)`) and strips `ActionInvoked` when DND or fullscreen is active — proving notifications can only be nudges, never the durable inbox.
-
-## Reproduce
-
-```bash
-BLOOD="$PWD/.toolchain/blood-0.0.25/blood"
-cd spike
-BLOOD_TOOLCHAIN=local "$BLOOD" check
-BLOOD_TOOLCHAIN=local "$BLOOD" lint
-BLOOD_TOOLCHAIN=local "$BLOOD" test
-BLOOD_TOOLCHAIN=local "$BLOOD" build cohors_spike.main -o build/cohors_spike
-./build/cohors_spike notify --wait-ms 2500 --prove-callback
-```
+1. **`t3 thread show --json` status nesting:** `status` lives under `thread.status`, not top-level; matching message text without checking `thread.status != "running"` caused an early `settle` refusal (`"Thread ... is still running"`). Fixed and verified.
+2. **Cloudflare D1 + WASM boundary:** Cloudflare Workers requires a ~65-line JS ESM loader (`worker-entry.mjs`) to instantiate the `.wasm` module and await `env.DB.prepare().bind().all()/run()` (D1 has no WASI ABI; `blood-web/js/blood-worker.js` does not have a `SQL` action yet).
+3. **`blood-web` board gaps found:** `connectLive` has no per-tab session ID or CSRF header; WASM islands have no built-in `EventSource` command; no HTML5 drag-and-drop; no binary file upload event; no general `localStorage` API beyond `bw-theme`; no dev server/HMR.
+4. **`bsqlite` production guardrails:** Always use `open_rw_with_key` (random SipKey), `set_clock_wall_ns` before SQL timestamps, `PRAGMA synchronous = FULL`, and periodic `PRAGMA wal_checkpoint(TRUNCATE)` well below the 262,144-frame WAL limit.
+5. **Omarchy DND/fullscreen:** Quickshell immediately closes live toasts (`NotificationClosed(id, 2)`) under DND/fullscreen — notifications are nudges only, never the durable inbox.

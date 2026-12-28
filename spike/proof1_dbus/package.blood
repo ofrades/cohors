@@ -1,0 +1,6 @@
+Package {
+    name: "proof1_dbus"
+    entry: "proof1_dbus.main"
+    toolchain: "0.0.25"
+    deps: []
+}

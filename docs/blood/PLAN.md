@@ -1,134 +1,155 @@
-# HOM-39 Phase 1 Plan: Moving Cohors to Blood
+# HOM-39 Plan: Full Blood, Full Cohors
 
-> **Status:** Phase 1 complete (investigation, spike, plan). No live service, data, or `~/.blood/bin` was touched.
-> **Evidence:** [01 Blood](findings/01-blood-lang-and-packages.md) · [02 Hex & Omarchy](findings/02-hex-linux-and-omarchy.md) · [03 Crypt & blood-watch](findings/03-crypt-and-blood-watch.md) · [04 Cohors Audit](findings/04-cohors-current-audit.md) · [Spike](../../spike/README.md)
+> **Status:** Phase 1 complete (revised after rex's full-Blood, full-Cohors decision and commit `5622fa0`). All 5 risky parts are proved live in `spike/`. No live service, data, DND setting, or `~/.blood/bin` was touched.
+> **Evidence:** [01 Blood](findings/01-blood-lang-and-packages.md) · [02 Hex & Omarchy](findings/02-hex-linux-and-omarchy.md) · [03 Crypt & blood-watch](findings/03-crypt-and-blood-watch.md) · [04 Cohors Audit](findings/04-cohors-current-audit.md) · [All 6 Spikes](../../spike/README.md)
 
 ## Recommendation
 
-**Go — with a strict boundary.** Move the local Cohors runtime (`tracker/` + `cohors-watch`) to **one pinned Blood `0.0.25` binary** (`cohors`, with symlink `home-tasks -> cohors`) backed by **system `libsqlite3` (WAL)**, a **loopback `pkg/http` API + SSE server** serving a **browser web UI** (keeping the future UI designer free), and a **thin `sd-bus` C shim** for Omarchy desktop notifications.
+**Go — full Blood `0.0.25`, full Cohors.** Build **one Blood binary (`cohors`)**, **one user systemd service (`cohors.service`)**, **one pure-Blood database (`pkg/bsqlite` WAL)**, **one pure-Blood D-Bus notifier** (zero C, zero `libsystemd`), **one `blood-web` live board & rex inbox**, **one Blood `dux` workflow engine** driving `t3 thread` CLI, and **one Blood→WASM Cloudflare Worker** (with the minimum ~65-line Cloudflare JS D1 loader required by `workerd`). At switchover, delete all TypeScript, Python, Bun, `home-tasks` names, and old units from the repository.
 
-**Keep three things out of Blood:** (1) `inbox/` Cloudflare Worker stays TypeScript, (2) `cos/workflows/dux.ts` stays TypeScript inside T3 Code, (3) do **not** build a native `pkg/ui` + `wgpu` window or use experimental `blood-web`.
-
-Why: the spike proved Blood `0.0.25` compiles in **1.5 s** to a **920 KiB** binary, matches `home-tasks list` **byte-for-byte** on a copy of the real 5 MB `tracker.jsonl` at **6.6 ms / 12.1 MiB RSS** (vs Bun's **52.1 ms / 64.9 MiB**), serves HTTP at **8.8 MiB RSS**, and talks to Omarchy's Quickshell over `sd-bus`. At the same time, our audit disproved two assumptions: Hex 4 has **no** Linux notifications/systemd/updater, and Blood's TLS/crypto are **unaudited** while minor releases break syntax heavily — so we pin `0.0.25`, keep outbound HTTPS on system `curl`, and keep storage on system `libsqlite3` (as Crypt does).
+**One explicit safety exception to bring to the rex (TLS):** Keep system `curl` (OpenSSL + Arch CA bundle) for the **single outbound HTTPS pull** from the Cloudflare Worker (`INBOX_COLLECTOR_TOKEN` + users' private messages) until Blood's `pkg/tls` is audited or `pkg/tls/openssl` ships in a pinned release. See §6 below.
 
 ## Decisions Only the Rex Can Make
 
-| # | Decision | Options | Recommended Default |
+*(Naming `cohors`, `pkg/bsqlite` WAL storage, and risk-first package order are settled with the dux.)*
+
+| # | Decision | Options | Recommendation |
 |---|---|---|---|
-| **D1** | **Go / no-go on Blood `0.0.25`** | Proceed to Phase 2 (Mistral/DeepSeek) vs stay on Bun TS and only add the rex inbox | **Proceed** with Phase 2, gated on Wave 1–2 (`01`–`02`) passing on schedule |
-| **D2** | **Binary & service name** | `cohors` binary + `home-tasks` symlink, `cohors.service` vs keeping `home-tasks` as primary name | **`cohors`** binary + **`home-tasks`** compatibility symlink, single `cohors.service` |
-| **D3** | **Storage engine** | System `libsqlite3` (WAL, Crypt pattern) + `export` to `tracker.jsonl` vs pure-Blood `pkg/bsqlite` vs keeping `tracker.jsonl` as primary | **System `libsqlite3` WAL** + canonical `tracker.jsonl` export for backups/rollback |
-| **D4** | **Merge approval from toast** | Clicking toast always opens inbox page (review before merge) vs allowing 1-click "Merge" button on toast | **Toast opens inbox page** for `merge_approval` (prevents accidental merges; FYI/ack allowed on toast) |
-| **D5** | **Tray icon** | Add minimal Omarchy `StatusNotifierItem` unread badge (`cohors`) vs notifications + browser only | **Defer tray icon** to a small follow-up after core service ships (notifications + board first) |
-| **D6** | **MCP server timing** | Include `cohors mcp` (stdio, `pkg/mcp`) in Phase 2 (Package 08) vs defer to Phase 3 | **Include in Package 08** (small on Blood `0.0.25`'s `pkg/mcp`, zero extra daemon surface) |
+| **R1** | **Outbound Worker pull TLS exception** | System `curl` for this single internet call until `pkg/tls` is audited / `pkg/tls/openssl` lands vs pure Blood `pkg/http` TLS now | **System `curl` for this single call** (safety of people's private messages wins over purity; ~30 lines, zero C of ours) |
+| **R2** | **Approve full Blood Phase 2 build** | Proceed to Phase 2 (Mistral/DeepSeek) starting with Wave 1 riskiest packages (`bsqlite` store + WASM Worker + pure-Blood D-Bus) vs pause | **Proceed**, gated by the stop lines in §8 |
+| **R3** | **Merge approval on desktop toast** | Clicking a `merge_approval` toast always opens the inbox item in browser vs adding a 1-click "Merge" button on the toast | **Always open inbox item** (prevents accidental merges; `fyi` toasts allow 1-click Dismiss) |
+| **R4** | **Switchover rollback window** | Accept that rolling back to the untouched old `cohors-public` folder after a day of use loses tasks/comments/decisions made during that day vs keeping a daily manual export during week 1 | **Accept clean break** after a 24 h port-4681 soak; keep old folder untouched until rex signs off |
 
 ---
 
-## 1. What Moves to Blood, What Stays, and Why
+## 1. What Every Part Becomes (Zero TS, Python, Bun, or Custom C Left)
 
-| Component | Current LOC | Verdict | Why (with evidence) |
+| Subsystem | Old Implementation | New Full-Blood Implementation | Proof Status (`spike/`) |
+|---|---|---|---|
+| **Core CLI + Daemon + Watchdog** | Bun TS `tracker/` + Python `cohors-watch` (3 systemd units) | Single Blood `0.0.25` binary `cohors` + single `cohors.service` (`pkg/http` + `std.sys.Unix` `ctl.sock` + periodic ticks) | **Proved** (`spike/`, `920 KiB`, `8.8 MiB` RSS) |
+| **Storage** | Full-snapshot `tracker.jsonl` loaded into in-memory `bun:sqlite` | Pure-Blood **`pkg/bsqlite` WAL** (`open_rw_with_key`, `synchronous=FULL`, clock sync, periodic checkpoint; zero `libsqlite3`) | **Proved** (`proof2_bsqlite`: 7,508 real lines in `87 ms`, 2 writers + `kill -9`, `integrity_check=ok`, `0` lost) |
+| **Omarchy Notifications** | None | **Pure-Blood D-Bus** over `$DBUS_SESSION_BUS_ADDRESS` (`std.sys.Unix`, SASL `EXTERNAL`, `Notify`/`ActionInvoked`/`NotificationClosed`; zero C, zero `libsystemd`) | **Proved** (`proof1_dbus`: `406 KiB`, links `libc` only, live Quickshell `id=8` + `ActionInvoked` round-trip) |
+| **Board & Rex Inbox UI** | 1,498-line hand-written `board.html` (30s poll) | **`blood-web` (`LiveSession` + `View<Msg>`)** served by `pkg/http` `BoundServer` + `SseHub.Memory` (`event: bw-op` live patches, light/dark via `prefers-color-scheme` + `data-bw-theme`; plain function only — visual design deferred) | **Proved** (`proof3_board_web`: `1.2 MiB`, `3` live `BWOP` SSE frames, light/dark, clean `SIGTERM`) |
+| **Public App Inbox Worker** | TS Cloudflare Worker + D1 (`inbox/`) | **Blood `caps: []` → zero-import `wasm32-unknown-unknown`** (`197 KiB`) + ~65-line Cloudflare JS ESM D1 loader (`worker-entry.mjs`; zero TS/Bun/app logic). Exact Tesouro/Mohshoo HTTP contract preserved | **Proved** (`proof4_worker`: real local `workerd`/Miniflare + D1, `/v1/health`, `/v1/messages`, rate-limit `429`, CT SHA-256 auth, `/ack`) |
+| **`dux` Gate Workflow** | TS `cos/workflows/dux.ts` inside T3 workflow sandbox | **Blood `libs/dux` engine inside `cohors.service`** driving `t3 thread start/send/show/settle` + durable `bsqlite` state + native rex inbox approvals | **Proved** (`proof5_dux_runner`: `520 KiB`, start + send + `kill -9` + resume + read + settle on `gemini-helium`) |
+| **Agent MCP** | None | Built-in **`cohors mcp`** (stdio only, Blood `pkg/mcp` + `pkg/mcp/stdio`) attaching to `ctl.sock` | Verified in `01-blood` / `03-crypt` |
+
+---
+
+## 2. Clean `cohors` Command Set & Old → New Table
+
+No `home-tasks` binary, symlink, unit, `~/.config/home-tasks`, or `HOME_TASKS_*` env var remains. All config/secrets move to `~/.config/cohors/` (`inbox.env`), data to `~/.local/share/cohors/` (`cohors.db`, `blobs/`, `inbox/`), runtime socket to `$XDG_RUNTIME_DIR/cohors/ctl.sock`, env overrides to `COHORS_DATA`, `COHORS_CONFIG`, `COHORS_OWNER=1`.
+
+| Old (`home-tasks` / `cohors-watch`) | New (`cohors`) | Notes |
+|---|---|---|
+| `home-tasks list [--project --status --priority --label --search --limit --json]` | `cohors task list [--project --status --priority --label --search --limit --json]` | Default still shows open or all via `--all`; strict flags kept |
+| `home-tasks show <KEY> [--json]` | `cohors task show <KEY> [--json]` | Includes comments (`#seq`), subtasks, attachments, active workflow/inbox |
+| `home-tasks create --project P --title T ...` | `cohors task new --project P --title T ...` | Same flags; auto-numbers per project |
+| `home-tasks update <KEY> [--status --priority ... --force]` | `cohors task edit <KEY> ...` / `cohors task move <KEY> <STATUS> [--force]` | Enforces `Spec:`, `Contract:`, non-bypassable `done`-requires-dux on BOTH CLI & HTTP |
+| `home-tasks comment <KEY> --body ...` | `cohors task comment <KEY> --body ...` | Same agent-shell identity guard & `@coordinator` handoff |
+| `home-tasks attach <KEY> --file PATH` | `cohors task attach <KEY> --file PATH` | Copies into `blobs/<ulid>/` |
+| `home-tasks overview` / `board` / `counts` | `cohors overview` / `cohors board` / `cohors counts` | Top-level read views |
+| `home-tasks project[s] list\|create\|delete` | `cohors project list\|new\|rm` | Same prefix rules |
+| `home-tasks label[s] list\|create` | `cohors label list\|new` | Same per-project uniqueness |
+| `home-tasks coordinator status\|login\|catch-up\|logout` | `cohors dux status\|login\|catch-up\|logout` | Plus `cohors run start\|list\|show\|cancel` for Blood-driven gate runs! |
+| *(new)* | `cohors inbox ask\|list\|show\|resolve\|wait` | Rex decision inbox (`decision`, `merge_approval`, `app_message`, `fyi`) |
+| `home-tasks inbox status\|show\|pull\|triage\|answer` | `cohors feedback status\|show\|pull\|triage\|reply` | Clean split: `inbox` = rex decisions; `feedback` = external app messages |
+| `home-tasks onboarding pending\|clear` / `resolve-models` / `group-workflows` | `cohors config onboarding pending\|clear` / `cohors config models` / `cohors dux group` | Consolidated under `config` & `dux` |
+| `home-tasks serve` / `open` / `init` / `export` | `cohors serve` / `cohors open [KEY]` / `cohors init` / `cohors backup <PATH>` / `cohors mcp` | No JSONL `export`; native SQLite `VACUUM INTO` / consistent snapshot backup |
+
+---
+
+## 3. Complete Machine Caller Inventory (Read-Only — Update Together at Switchover)
+
+Every file/unit/link on this machine referencing `home-tasks`, `HOME_TASKS*`, or `cohors-watch` (must be updated in the same switchover):
+
+| Category | Exact Paths Found | Action at Switchover |
+|---|---|---|
+| **Global docs & workspace** | `~/Work/AGENTS.md` (4 refs), `~/Work/docs/tracker.md` (58 refs), `~/Work/cos/preferences.md` | Rewrite commands/paths to `cohors` |
+| **Project agent docs** | `~/Work/ofrades/mohshoo/{AGENTS.md,CLAUDE.md}`, `~/Work/ofrades/tesourofieis/{AGENTS.md,CLAUDE.md}`, `~/Work/ofrades/bursa/AGENTS.md`, `~/Work/ofrades/codof/AGENTS.md` | Update CLI instructions to `cohors` |
+| **Repo docs & roles** | `README.md`, `cos/roles/dux/SKILL.md`, `cos/roles/praefectus/SKILL.md`, `cos/routing/policy.md`, `cos/workflows/README.md` | Rewrite for `cohors` CLI & Blood `dux` engine; delete `cos/workflows/dux.ts` & `cos/bin/cohors-watch` |
+| **T3 workflows dir** | `~/.t3/workflows/dux.ts` (symlink), `~/.t3/workflows/dux-v25.ts`, `~/.t3/workflows/repo-task.ts` | Remove old TS workflow files/symlink once Blood `dux` takes over |
+| **Systemd user units** | `~/.config/systemd/user/{home-tasks.service,home-tasks-inbox.service,home-tasks-inbox.timer,cohors-watch.service,cohors-watch.timer}` | Disable & remove all 5; enable single `cohors.service` |
+| **Binaries & config** | `~/.local/bin/home-tasks` (symlink), `~/.config/home-tasks/{inbox.env,inbox-wrangler.toml,.wrangler/}` | Remove symlink; copy secrets to `~/.config/cohors/inbox.env` (0600) |
+| **Agent memory files** | `~/.claude/projects/-home-ofrades-Work/memory/dont-steer-owner-run-threads.md` | Update `home-tasks` references to `cohors` |
+| **Stale scratch clones** | `~/Work/scratch/{m282-tree,moh279-snapshot,moh303-master,moh304-t2-head}/{AGENTS,CLAUDE}.md` | Ignore (old snapshots; delete when cleaning scratch) |
+
+---
+
+## 4. `blood-web` Gaps, Blood `dux` vs T3 Workflows & Upstream Notes
+
+### 4.1 What `blood-web` Cannot Do (and How Cohors Handles It)
+Proof 3 proved `web.LiveSession` + `http.SseHub.Memory` works cleanly in light & dark mode, and exposed 6 concrete gaps:
+1. **No per-tab session ID or CSRF token in `connectLive`:** `blood-dom.js` POSTs `{slot, kind, value}` to one URL. *Way through:* mint an unguessable per-connection `sid` in the SSR page (`connectLive('/events?sid=…','/event?sid=…')`), keep a bounded `SecureMap<str, LiveSession>` (max 32 tabs, idle-evicted), and enforce `Origin` + `Sec-Fetch-Site != cross-site` on `/event`.
+2. **No `EventSource` command in WASM islands:** Solved by using server-owned `LiveSession` (`connectLive`), which requires zero client WASM.
+3. **No HTML5 drag-and-drop (`dragstart`/`drop`):** Use click/select status controls (works cleanly with keyboard and mobile too).
+4. **No binary file upload event:** Attachments use a standard `<form method="post" enctype="multipart/form-data" action="/api/task/{key}/attach">` (zero custom JS).
+5. **No `localStorage` API beyond `bw-theme`:** Store unread comment markers per task in `bsqlite` (actually better — syncs across browsers/Tailscale!).
+6. **No dev server/HMR & upstream pre-alpha warning:** Pin `blood-web` to exact commit `0cad9e775519704e4b986a0b8c9a15ffa6078bd4`.
+- *Upstream report candidate (do not file ourselves):* adding `sid`/CSRF header support to `connectLive` in `blood-web/js/blood-dom.js` and adding a generic `SQL`/`HOST_CALL` action to `blood-web/js/blood-worker.js`.
+
+### 4.2 Blood `dux` Engine vs T3 Workflows (`cos/workflows/dux.ts`)
+Proof 5 proved `cohors` can drive T3 Code threads (`start`, `send`, `show`, `settle`) and survive `kill -9`. What T3 workflows give today vs Blood replacements:
+
+| T3 Workflow Primitive | Still Native in `t3 thread` CLI? | How Blood `cohors` Replaces It |
+|---|---|---|
+| **Git worktrees** | **Yes** (`t3 thread start --worktree <ref> --branch <name>`) | Zero loss — invoke `t3 thread start --worktree` directly |
+| **Structured results (`t3_submit_output`)** | **Yes** (`t3 thread start/send --output-schema <file> --json`) | Zero loss — write gate JSON schemas to temp/data dir and pass `--output-schema` |
+| **Model & reasoning options** | **Yes** (`--provider`, `--model`, `--option id=val`) | Zero loss — read from `bsqlite` `config` routing |
+| **Step replay & crash recovery** | Lost (was Effect journal) | Replaced by `workflow_runs` + `workflow_steps` rows in `bsqlite` (idempotent phase machine, proved in Proof 5!) |
+| **Time limits (`4h`/`2h`/`48h`)** | Lost (was `agent(..., timeout)`) | Replaced by `deadline_at` columns checked on daemon `TimerHeap` tick -> marks step timed out & alerts rex/dux |
+| **Concurrency cap (`within("praefecti", 4)`)** | Lost | Replaced by `bsqlite` active-run counter + FIFO queue inside the single-writer daemon |
+| **Human gates (`ask("decision")`, `ask("merge")`)** | Lost (was `t3 workflow signal`) | **Better:** native `inbox_items` inside the same `cohors` daemon (zero external signal hop; chat-thread answers still use `t3 thread send` with choice + note + item id per `5622fa0`!) |
+
+---
+
+## 5. Data: One-Time Import, Native Backups & Honest Rollback
+
+- **Live source of truth today:** `~/Work/scratch/cohors-public/tracker/data/tracker.jsonl` (`7,508` lines as of 28 Dec; **never** `~/Work/tracker/data/tracker.jsonl`, which is stale from 21 Dec).
+- **No living JSONL:** After switchover, `cohors.db` (`pkg/bsqlite` WAL, `open_rw_with_key`, `synchronous=FULL`, periodic `PRAGMA wal_checkpoint(TRUNCATE)`) is the sole store.
+- **One-time importer (`tools/import_legacy/`):** Built separately, **never linked into `cohors`**, and deleted from the repo after the rex accepts the switch. Imports all 10 record types + copies `blobs/` + verifies exact per-table row counts AND full field-by-field SHA-256 content hashes (tasks, comments, attachments, labels, task_labels, threads, handoffs, projects, folders, presets) before printing `IMPORT_VERIFIED`.
+- **Backups:** `cohors backup <dest.db>` checkpoints WAL under the single writer and copies a verified `PRAGMA integrity_check = ok` snapshot (`0600`) on demand + daily automatic rotation (keep 14 days in `~/.local/share/cohors/backups/`).
+- **Going back (plain truth):** Until the rex accepts the switch, `~/Work/scratch/cohors-public/` and its last `tracker.jsonl` remain completely untouched. Rolling back means stopping `cohors.service` and re-enabling the old `home-tasks.service` + symlink. **What is lost by rolling back after a day of use:** every task, status change, comment, attachment, feedback pull, workflow run, and rex inbox decision created in `cohors.db` after the cutover moment (no reverse JSONL exporter exists). Mitigate by soaking `cohors` on port `4681` for 24 h first, then cutting over at a quiet boundary.
+
+---
+
+## 6. Outbound Worker Pull TLS Security Argument (Argue, Not Assume)
+
+We inspected all **22** entries in `blood/tools/tls-limbo/xfail.tsv` (21 `false_accept`, 1 `false_reject`) and all **9** rules in `skips.tsv` (`01-blood`, verified directly):
+
+| Category in `x509-limbo` | Count | What `pkg/tls` Does Wrong | Can a Network Attacker Read/Modify Worker Traffic? |
 |---|---:|---|---|
-| `tracker/` (CLI, store, guards, HTTP board API, coordinator, overview, inbox collector, triage launcher) | 11,532 (incl. 3,066 tests) | **Move to Blood** | Core local service; benefits directly from 920 KiB binary, 8.8 MiB RSS, 8× faster CLI, single-writer concurrency, and direct `sd-bus` notifications (`spike/README.md`). |
-| `cos/bin/cohors-watch` | 127 (Python) | **Fold into Blood daemon** | Simple 5-min poll of `t3 workflow`/`thread` + lock + failed units (`04-audit:§6-7`). Folding into `cohors.service` removes Python + a separate timer unit. |
-| `tracker/src/board.html` (and future designed UI) | 1,498 (HTML/JS) | **Stay plain web assets** | Served from disk by Blood `pkg/http` (Crypt pattern, `03-crypt:§1.3`). `blood-web` is explicitly unstable with no HTTP host/dev server (`01-blood:§2.2`, `03-crypt:§2.2`). Leaves the future UI designer completely unconstrained. |
-| `inbox/` (Cloudflare Worker + D1) | 1,663 (TS) | **Stay TypeScript** | Runs on Cloudflare Workers + D1 (`04-audit:§5`). `blood-watch` is static-only (`03-crypt:§2.1`); `blood-web`'s Worker shim has no native D1 binding and Blood crypto is unaudited (`01-blood:§3.1`). Rewriting risks a live public endpoint for zero gain. |
-| `cos/workflows/dux.ts` | 1,276 (TS) | **Stay TypeScript** | Runs inside T3 Code's Effect workflow sandbox (`T3.{workflow,agent,ask,step,within,store}`, `04-audit:§6`). Decouples cleanly via 3 CLI calls (`show`, `comment`, `update`) + new decision-inbox hook. |
+| `rfc5280::aki::*`, `ski::*`, `root-non-critical-basic-constraints`, `webpki::aki::root-with-aki-all-fields` | 7 | Accepts missing AKI/SKI or non-critical BC on roots/intermediates/leaves | **No** — attacker still needs a cert signed by a trusted root CA for our exact hostname |
+| `webpki::cn::*` (case, IPv4/IPv6, punycode, not-in-san) | 9 | Ignores Subject CN when SAN is present (standard WebPKI behavior) | **No** — SAN hostname matching still runs |
+| `rfc5280::nc::invalid-dnsname-leading-period`, `san::underscore-dns`, `webpki::eku::*` | 4 | Accepts Go/OpenSSL-style leading-dot constraints, underscore SANs, missing leaf EKU / root EKU | **No** — still requires a trusted-CA-signed cert for our hostname |
+| `webpki::san::public-suffix-multi-label-wildcard-san` | 1 | No embedded Public Suffix List (would accept `*.workers.dev` if a trusted CA ever issued it) | **Theoretical only** (blocked by CA/B Forum + CT), still a real gap |
+| `skips.tsv`: `has-crl` (no CRL/OCSP), `has-policy-constraints` | — | No certificate revocation checks | **Yes if our cert/key is compromised & revoked** before expiry |
+| **Unaudited TLS 1.3 handshake + `std.crypto` + BoGo** (`pkg/tls/README.md:3-5,163`) | All | Handshake state machine, AEAD, X25519/ECDSA/RSA/Ed25519 are **unaudited**; BoGo has **20 `XFailTests`** and 5 fuzzers are **not in CI** | **YES — real unknown risk** of silent signature/handshake/parser bug allowing active MITM |
 
-## 2. Service Shape: One Binary, One Service, One Way
-
-Modelled on **Crypt's headless architecture** (`03-crypt:§1.1,§1.3`) — not Hex 4's GUI:
-
-| Aspect | Chosen Shape | Rejected Alternative & Why |
-|---|---|---|
-| **Packaging** | **One binary** (`cohors`) + symlink `home-tasks -> cohors` (`argv[0]` or subcommand dispatch) | Two binaries (CLI + daemon) — duplicates config/store logic and breaks "one way" |
-| **Background process** | **One user systemd unit** (`cohors.service`) owning SQLite writes, HTTP/SSE (`127.0.0.1:4680`), Omarchy `sd-bus` listener, periodic inbox pull, and watchdog | Keeping 3 separate units (`home-tasks.service` + 2 timers) — extra lock races and moving parts |
-| **UI surface** | **Browser page** served from `~/.local/share/cohors/web/` (optional chromeless Omarchy webapp via `.desktop` / `xdg-open`) | Native `pkg/ui` + `wgpu` window — costs ~10 Linux libs, 128+64 MiB GPU reservation, ~2.4k–4.6k LOC C shims, lacks Linux IME/a11y, and constrains UI design (`01-blood:§2.1`, `02-hex:§1`, `03-crypt:§1.4`) |
-| **CLI ↔ Daemon IPC** | `0600` Unix socket `$XDG_RUNTIME_DIR/cohors/ctl.sock` + `service.json` discovery. CLI/MCP talk to live daemon (instant SSE push, zero lock fights); fallback to direct WAL open if daemon is stopped | File `.lock` + full JSONL rewrite on every CLI call — current bottleneck and source of stale board views |
-| **Live updates** | **SSE** (`GET /api/events` via `pkg/http` `sse_writer`) pushing `{type, revision}` | WebSocket (`/api/connect`) — Blood's WS handshake touches unaudited `std.crypto` even on plaintext (`01-blood:§2.1`); 30s polling feels sluggish for an inbox |
-| **Auth / CSRF** | Fix current gap (`04-audit:§3`): require `fromBoardPage` (`Origin` + `Sec-Fetch-Site != cross-site`) on **every** mutating HTTP route, plus enforce `checkStatusGuard` + handoffs on `/api/task/:key/status` | Leaving `POST /api/tasks`, `/api/projects`, `/api/task/:key/status` unguarded as today |
-
-## 3. How Agents Talk to It: CLI Parity + Optional MCP
-
-- **CLI stays the primary universal contract.** Agents, `dux.ts`, and `cos/roles/*` call `home-tasks` constantly (`04-audit:§2`). The `home-tasks` symlink preserves **all 32 existing commands**, exact `ALLOWED_FLAGS` strict validation, exit codes, status guards (`Spec:`, `Contract:`, non-bypassable `done`-requires-dux), identity guard (`agent` vs `user`), and stdout/`--json` formats:
-  - *Read:* `list`, `overview`, `show`, `board`, `counts`, `projects`/`project list`, `labels`/`label list`, `onboarding pending`, `resolve-models`, `group-workflows`, `coordinator status`, `inbox status`, `inbox show`
-  - *Write:* `create`, `update`, `comment`, `attach`, `project create|delete`, `label create`, `onboarding clear`, `coordinator login|catch-up|logout`, `inbox pull|triage|answer`, `init`, `export`
-  - *Service:* `serve`, `open` (plus new `cohors import-jsonl`, `cohors mcp`, and `cohors decision ask|list|show|resolve|wait`)
-- **MCP (`cohors mcp`, stdio):** Worth adding in Package 08 using Blood `0.0.25`'s built-in `pkg/mcp` + `pkg/mcp/stdio` (`01-blood:§2.1`, `03-crypt:§1.5` — avoids Crypt's 8.2k LOC hand-roll). Stdio only (no network MCP port), talks over `ctl.sock` to the daemon (or short-lived direct WAL read if stopped), exposes typed read/write/decision tools with the same guards as CLI.
-
-## 4. How App Messages Arrive (Pull-Only, Zero Inbound Ports)
-
-- **No open ports on this machine.** Tesouro, Mohshoo, and future apps continue posting to the existing Cloudflare Worker (`inbox/` -> D1, `04-audit:§5`).
-- **Outbound HTTPS stays off Blood's unaudited TLS:** `pkg/tls` is pre-alpha with 21 `x509-limbo` `false_accept` xfails (`01-blood:§2.1`). The Blood daemon invokes system **`curl`** via `std.sys.Process` (bounded output, strict `--proto =https`, timeout — exact pattern used by Hex 4 in `linux_net.blood`, `02-hex:§1`) to call `/v1/collector/messages`, `/ack`, and `/answer`, loading `INBOX_URL`/`INBOX_COLLECTOR_TOKEN` from `EnvironmentFile=-%h/.config/home-tasks/inbox.env`.
-- **Same 3-phase safety + triage:** (1) atomic `0600` local original under `<dataDir>/inbox/<id>.json`, (2) dedup by `Inbox-ID:` and create task in SQLite, (3) ack Worker; then run no-tools `claude`/`pi` triage subprocess verifying `tools: []` in NDJSON (`04-audit:§5`), and create a rex inbox item (`kind = "app_message"`) + Omarchy notification.
-
-## 5. The Rex's Inbox (Model, Data, Notifications & Agent Round-Trip)
-
-Grounded in [Plannotator inbox for Cohors](t3-thread://v2/691705d3-37c1-4bf5-a9b9-fb8125cb65fb/e1b839db-adfc-47c0-8894-5ef29fda08ca) and our Omarchy Quickshell findings (`02-hex:§3`, `spike/README.md`). Visual layout is deliberately omitted for the later UI designer.
-
-| Item Kind | Producer | Bound Fields | Allowed Rex Actions | Effect on Resolution |
-|---|---|---|---|---|
-| `decision` | `dux.ts` `ask("decision")` or agent CLI `cohors decision ask` | `task_key`, `run_id`, `ask_name`, `choices[]`, `expires_at` | Pick choice (`resume`/`cancel`/custom) + optional note | Writes `user` comment on task; runs `t3 workflow signal` (or wakes `decision wait` caller) |
-| `merge_approval` | `dux.ts` `ask("merge")` | `task_key`, `run_id`, `branch`, `head_sha`, `merge_target`, `reviews`, `expires_at` | `merge` / `hold` + optional note | Writes `user` comment bound to exact `head_sha`; signals `dux.ts` (`ask("merge")`) — **inbox never merges git itself** |
-| `app_message` | Inbox collector after pull/triage | `task_key`, `inbox_msg_id`, `app`, `triage_summary`, `has_reply_email` | Reply (calls Worker `/answer`), promote to `todo`, dismiss | Sends reply / updates task / archives item |
-| `fyi` | Finished workflow, `awaits-release`, watchdog alert | `task_key` (optional), `event`, `summary` | Acknowledge / open task | Marks read; never blocks an agent |
-
-**Core data & safety invariants (`inbox_items` table):**
-- Columns: `id` (ULID), `kind`, `state` (`open|resolved|expired|superseded`), `task_id`, `run_id`, `ask_name`, `expected_head_sha`, `title`, `summary`, `payload_json`, `choices_json`, `resolution_choice`, `resolution_note`, `resolved_at`, `expires_at`, `created_at`.
-- **Single-winner atomic resolve:** `UPDATE inbox_items SET state='resolved', ... WHERE id=? AND state='open' AND (expires_at IS NULL OR expires_at > now) AND (expected_head_sha IS NULL OR expected_head_sha = ?)`. Late, duplicate, or head-mismatched answers fail closed (`409 Conflict`).
-- **Omarchy notifications (`sd-bus` C shim, proven in spike):**
-  - Sends standard D-Bus `org.freedesktop.Notifications.Notify` (`default` action + context buttons; never label/id `"settings"`, which Quickshell drops, `02-hex:§3`).
-  - **What it says:** `[<TASK-KEY>] <Kind>: <1-line title>` + body `<summary / branch@short-sha>`.
-  - **What clicking does:** Clicking the card (`default`) runs `xdg-open http://127.0.0.1:4680/#/inbox/<id>` (Quickshell auto-focuses the browser via Hyprland urgent tracking for 3 s, `02-hex:§3`). Clicking `ack` on an `fyi` item marks it read in-daemon via `ActionInvoked`.
-  - **DND / reload law (proven in spike):** Under Omarchy DND/fullscreen, Quickshell immediately closes live toasts (`NotificationClosed(id, 2)` in 9 ms) and reloaded history cards lose `ActionInvoked`. Therefore `NotificationClosed` **never** resolves or rejects an item — the web inbox is always authoritative.
-- **Returning answers to waiting agents:** (a) For `dux.ts` workflows, the daemon invokes `t3 workflow signal --run <run_id> --wait <ask_name> --id <inbox_item_id> '{"choice":"<c>"}'` (with retry + durable delivery status); (b) for a chat thread (the dux and the orchestrators, who end their turn instead of waiting), the item carries `reply_thread_id` and the daemon runs `t3 thread send` with the choice, the note and the item id, which wakes that thread; (c) for ad-hoc agents, `cohors decision wait <id> --timeout <sec>` blocks cleanly on the daemon's Unix socket until resolved/expired.
-
-## 6. Data: SQLite WAL, Lossless Import, Side-by-Side & Rollback
-
-- **Reality check:** Today `tracker.jsonl` is **not** an append-only event log — `Store.save()` rewrites all 10 tables (~5 MB) atomically on every mutation (`04-audit:§4`).
-- **Recommendation:** Store live state in **system `libsqlite3` WAL** (`cohors.db`, matching Crypt's hardened pragmas: `WAL` fail-closed, `FULLMUTEX`, `busy_timeout=5000`, `foreign_keys=ON`, `synchronous=FULL` for durability) via a thin Blood FFI package (`libs/sqlite`). Why not `pkg/bsqlite`? `bsqlite` is pre-alpha with a 262k-frame WAL cap and unseeded hash defaults (`01-blood:§2.1`); Crypt itself chose system `libsqlite3` (`03-crypt:§1.2`).
-- **Lossless import & verification:** `cohors import-jsonl <file>` loads all 10 record types in one transaction (`PRAGMA foreign_keys = OFF` during raw load so legacy rows import intact, then validates counts), and `cohors export` reproduces the exact sorted 10-table `tracker.jsonl` format (preserving optional-null stripping and `blobs/` paths). Proof: re-exporting an imported copy must match row counts 100% and diff cleanly against canonical `home-tasks export`.
-- **Which file is live:** `~/Work/scratch/cohors-public/tracker/data/tracker.jsonl` (gitignored; 7,506 lines on 28 Dec). `~/Work/tracker/data/tracker.jsonl` is an old copy from 21 Dec: never import from it or roll back to it.
-- **Side-by-side & rollback:** Run Blood daemon on port `4681` against `~/.local/share/cohors-blood/` during soak testing while live Bun stays untouched on `4680`. On cutover: stop old `home-tasks.service`, import latest `tracker.jsonl`, swap `~/.local/bin/home-tasks -> cohors`, start `cohors.service` on `4680`. **Rollback (< 1 min):** `cohors export > ~/Work/scratch/cohors-public/tracker/data/tracker.jsonl`, stop `cohors.service`, restore symlink, start old `home-tasks.service`.
-
-## 7. Install, Login Start, Update & Uninstall on Omarchy/Arch
-
-No `sudo`, no system package installs required (`clang 23.1.7`, `libsqlite3`, `libsystemd`, `libdbus-1`, `curl`, `xdg-open` are all already present on this machine, `02-hex:§1`):
-
-| Lifecycle | Mechanism |
-|---|---|
-| **Build toolchain** | `scripts/install-toolchain.sh` downloads & SHA-256-verifies Blood `0.0.25` into repo `.toolchain/` (never touches `~/.blood/bin`). |
-| **Install** | `scripts/install.sh` (user-owned): installs `~/.local/bin/cohors`, symlink `~/.local/bin/home-tasks -> cohors`, web UI to `~/.local/share/cohors/web/`, `~/.config/systemd/user/cohors.service`, optional `~/.local/share/applications/cohors.desktop`. |
-| **Start at login** | `cohors.service`: `After=graphical-session.target network-online.target`, `PartOf=graphical-session.target`, `UMask=0077`, `Restart=on-failure`, `RestartSec=3`, `EnvironmentFile=-%h/.config/home-tasks/inbox.env`, `WantedBy=graphical-session.target` (+ `loginctl enable-linger` optional if headless access via Tailscale is desired). |
-| **Update** | Re-run `scripts/install.sh`: builds + runs `blood test`, backs up `cohors.db` before schema migrations, atomically swaps `~/.local/bin/cohors.new -> cohors`, runs `systemctl --user restart cohors.service`. Data untouched. |
-| **Uninstall** | `scripts/uninstall.sh`: stops/disables `cohors.service`, removes binary, symlink, unit, web assets, `.desktop`. **Never deletes data.** `--restore-legacy` re-enables previous Bun units. |
-
-## 8. Honest Risks, Upgrade Breakage & Stop Line
-
-| Risk | Severity | Concrete Evidence & Mitigation |
-|---|---|---|
-| **High Blood `0.0.x` churn** | High | `v0.0.23→24` had 135 migration rules; pending `v0.0.26` silently breaks `{ CONST }` patterns and bumps cache format `37→43` (`01-blood:§3.2`). **Mitigation:** Pin `0.0.25` + `package.lock`; upgrade only on explicit schedule with `blood rewrite`. |
-| **HTTP handler traps kill daemon (`exit 101`)** | Medium | Any bounds/overflow/UTF-8 trap in `pkg/http` exits the whole process skipping `defer` (`01-blood:§2.1`). **Mitigation:** Ban raw `[i]`/unchecked math in handlers (`get_view`, `checked_add`, `Bytes.to_str()?`), fuzz HTTP parsers in `blood test`, `Restart=on-failure`. |
-| **Unaudited crypto / TLS & HashDoS defaults** | Medium | `pkg/tls` has 21 `x509-limbo` xfails; `std.Map` is unseeded (`01-blood:§3.1`). **Mitigation:** Outbound HTTPS via system `curl`; loopback HTTP (no TLS, no WS); `std.SecureMap` for untrusted HTTP/JSON maps. |
-| **Model unfamiliarity with Blood** | Medium | Mistral/DeepSeek have not seen Blood `0.0.25`. **Mitigation:** Every work package mandates reading `skills/blood/SKILL.md` + `docs/guide/`, stays small (< 800 LOC), and gates on `blood check && blood lint && blood test`. |
-| **No `blood-web` / `pkg/ui` lock-in** | Low | Avoided completely by serving plain web assets over HTTP/SSE. |
-
-**Stop / abort line (advise against continuing Blood migration if hit):**
-1. **Worker friction gate:** If Mistral/DeepSeek cannot pass `blood check && blood test` on Packages `01`–`02` within 2× their time budget, stop — keep Cohors in TypeScript/Bun and implement only the rex inbox + `sd-bus` notifier there.
-2. **Daemon stability gate:** If `pkg/http` SSE + Unix IPC shows leaks, crashes, or trap exits during the 24 h side-by-side soak test (Package `09`), do not cut over `4680`.
-3. **Upstream breakage gate:** If Blood `0.0.26+` drops `pkg/http` or `pkg/mcp` without a clean `blood rewrite` path and we need a compiler bugfix, freeze on `0.0.25` or revert via `cohors export`.
+**Recommendation (for rex decision R1):** The 21 `x509-limbo` xfails are mostly pedantic, **but the unaudited TLS 1.3 / `std.crypto` stack and missing revocation checks ARE a real risk on the public internet** for traffic carrying `INBOX_COLLECTOR_TOKEN` and people's private feedback messages. Blood's own authors added `pkg/tls/openssl` on `dev` for this exact reason. **Use system `curl` (`--proto =https --tlsv1.2`, auth header via stdin `-K -`) for this single outbound Worker pull** until `pkg/tls` is audited or `pkg/tls/openssl` lands in a pinned Blood release. Zero C of ours, ~30 lines of Blood `std.sys.Process`, trivial to swap later.
 
 ---
 
-## Work Package Map (`docs/blood/packages/`)
+## 7. Work Packages (Risk-First Wave Order — `docs/blood/packages/`)
 
-| Pkg | Name | Depends On | Parallel With | Time Limit | Proof Gate |
-|---|---|---|---|---|---|
-| [01](packages/01-toolchain-and-workspace.md) | Toolchain, workspace & core types | — | — | 45 min | `scripts/blood.sh check && test` |
-| [02](packages/02-sqlite-store-and-jsonl.md) | System `libsqlite3` store & JSONL I/O | `01` | `05` | 90 min | Round-trip diff = 0 on synthetic + copied DB |
-| [03](packages/03-guards-and-task-ops.md) | Domain CRUD, guards & overview | `02` | `04`, `05` | 90 min | Ported `guards`/`data`/`overview`/`coordinator` tests pass |
-| [04](packages/04-rex-inbox-state-machine.md) | Rex inbox items, atomic resolve & T3 signal | `02` | `03`, `05` | 75 min | Late/duplicate/stale-head refusal tests pass |
-| [05](packages/05-omarchy-dbus-notify.md) | Omarchy `sd-bus` notifier & callback loop | `01` | `02`, `03`, `04` | 60 min | Unit + live session-bus `ActionInvoked` proof |
-| [06](packages/06-app-inbox-collector-triage.md) | Pull-only collector (`curl`) & no-tools triage | `03`, `04` | — | 75 min | Mock Worker + NDJSON `tools:[]` isolation tests pass |
-| [07](packages/07-daemon-http-sse-and-ipc.md) | HTTP/SSE server, CSRF guards, Unix IPC & loops | `03`, `04`, `05`, `06` | — | 90 min | All 13+ routes, SSE push, `ctl.sock` round-trip pass |
-| [08](packages/08-cli-mcp-and-dux-bridge.md) | Single binary (`home-tasks` CLI), `pkg/mcp` & `dux.ts` | `07` | — | 90 min | All 32 CLI verbs + `mcp` stdio + `dux.ts` seam tests pass |
-| [09](packages/09-packaging-migration-and-soak.md) | Install/uninstall scripts, systemd, side-by-side soak | `08` | — | 60 min | Port 4681 soak + export/rollback drill passes |
+**Wave 1 runs the three riskiest subsystems FIRST** (`bsqlite` store, WASM Cloudflare Worker + D1, pure-Blood D-Bus) so any blocker surfaces immediately.
+
+| Wave | Pkg | Name | Depends On | Parallel With | Time | Proof Gate |
+|---|---|---|---|---|---|---|
+| **1** | [01](packages/01-toolchain-core-and-bsqlite.md) | Pinned Blood `0.0.25`, `libs/core`, `libs/store` (`pkg/bsqlite` WAL) | — | `02` | 90m | `bsqlite` schema, `open_rw_with_key`, crash & backup tests pass |
+| **1** | [02](packages/02-worker-wasm-d1.md) | Blood→WASM Cloudflare Worker + D1 (`worker/`) | — | `01` | 90m | `0`-import `.wasm` passes full Tesouro/collector/rate-limit suite on local `workerd`+D1 |
+| **1** | [03](packages/03-pure-blood-dbus-notify.md) | Pure-Blood D-Bus notifier & listener (`libs/notify`, zero C) | `01` | `02`, `04`, `05` | 75m | Unit + live session-bus `ActionInvoked` proof, links `libc` only |
+| **2** | [04](packages/04-domain-guards-and-overview.md) | Domain CRUD, guards, overview, config & watchdog (`libs/domain`) | `01` | `03`, `05` | 90m | Guards, `seq`, identity, overview, watchdog tests pass |
+| **2** | [05](packages/05-rex-inbox-and-dux-engine.md) | Rex inbox state machine + Blood `dux` gate engine (`libs/rex_inbox`, `libs/dux`) | `01` | `03`, `04` | 105m | Atomic resolve (late/dup/stale head refused), `t3 thread` gate + `kill -9` resume tests pass |
+| **2** | [06](packages/06-app-inbox-collector-triage.md) | Pull-only feedback collector (`curl` TLS exception) & no-tools triage (`libs/feedback`) | `04`, `05` | `07` | 75m | 3-phase dedup, `0600` originals, NDJSON `tools:[]` proof pass |
+| **3** | [07](packages/07-board-blood-web-ui.md) | `blood-web` live board & rex inbox UI (`libs/board_web`, light/dark, function only) | `04`, `05` | `06` | 90m | Per-tab `LiveSession`, CSRF, light/dark, `BWOP` SSE diff & multipart attach tests pass |
+| **3** | [08](packages/08-daemon-http-sse-ipc.md) | `cohors` daemon: `pkg/http` + `SseHub`, `ctl.sock`, ticks & signals (`libs/server`) | `03`, `04`, `05`, `06`, `07` | — | 90m | Zero-trap handlers, SSE broadcast, `ctl.sock` RPC, `SIGTERM` exit `0` pass |
+| **4** | [09](packages/09-cli-mcp-and-oneshot-import.md) | Single `cohors` binary (`cmd/cohors`), stdio `pkg/mcp` & throwaway `tools/import_legacy/` | `08` | — | 90m | All `cohors` commands, `mcp` stdio, and 100% content-hash import proof pass |
+| **4** | [10](packages/10-install-switchover-and-cleanup.md) | Omarchy `install.sh`/`uninstall.sh`, `cohors.service`, port-4681 soak & full cleanup runbook | `02`, `09` | — | 75m | Sandboxed install/uninstall, 24h soak checklist, caller migration & TS/Py/Bun deletion list verified |
+
+## 8. Stop / Abort Lines (Stop and Tell the Rex Immediately If Hit)
+
+1. **Wave 1 failure gate:** If Mistral/DeepSeek cannot pass Packages `01` (`bsqlite`), `02` (WASM Worker+D1), or `03` (pure-Blood D-Bus) within 2× their time budget, or hits an unrecoverable Blood `0.0.25` compiler bug.
+2. **Data integrity gate:** Any `PRAGMA integrity_check != ok`, lost committed transaction, or WAL frame exhaustion in `pkg/bsqlite` under concurrent soak.
+3. **`blood-web` / `pkg/http` soak gate:** Any unhandled runtime trap (`exit 101`), SSE memory growth, or broken DOM patch during the 24 h port-4681 soak test (Package `10`).
+4. **Public contract gate:** Any discrepancy in Worker responses for live Tesouro `/v1/messages` payloads on local `workerd`+D1 before cutover.

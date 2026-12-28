@@ -1,0 +1,524 @@
+namespace proof1_dbus
+
+// Pure-Blood D-Bus client over AF_UNIX session bus socket (no libsystemd, no libdbus, no C).
+// Wire protocol: D-Bus Specification v1, little-endian ('l'), SASL EXTERNAL auth.
+
+priv const MSG_METHOD_CALL: u8 = 1u8
+priv const MSG_METHOD_RETURN: u8 = 2u8
+priv const MSG_ERROR: u8 = 3u8
+priv const MSG_SIGNAL: u8 = 4u8
+
+priv const HDR_PATH: u8 = 1u8
+priv const HDR_INTERFACE: u8 = 2u8
+priv const HDR_MEMBER: u8 = 3u8
+priv const HDR_ERROR_NAME: u8 = 4u8
+priv const HDR_REPLY_SERIAL: u8 = 5u8
+priv const HDR_DESTINATION: u8 = 6u8
+priv const HDR_SENDER: u8 = 7u8
+priv const HDR_SIGNATURE: u8 = 8u8
+
+@derive(Eq, Show)
+pub enum DbusError {
+    NoSessionBus,
+    AuthFailed { detail: str },
+    Protocol { detail: str },
+    RemoteError { name: str },
+}
+
+priv fn pad_to(mut b: std.bytes.Bytes, align: u64) {
+    let rem = b.len() % align
+    if rem != 0u64 {
+        for _ in 0..(align - rem) {
+            b.push_byte(0u8)
+        }
+    }
+}
+
+priv fn push_dbus_str(mut b: std.bytes.Bytes, s: str) {
+    pad_to(mut b, 4u64)
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+    b.push_byte(0u8)
+}
+
+priv fn push_dbus_sig(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte(s.len().to_u8())
+    b.push_str(s)
+    b.push_byte(0u8)
+}
+
+priv fn push_hdr_str(mut fields: std.bytes.Bytes, code: u8, sig: str, val: str) {
+    pad_to(mut fields, 8u64)
+    fields.push_byte(code)
+    push_dbus_sig(mut fields, sig)
+    push_dbus_str(mut fields, val)
+}
+
+priv fn build_message(
+    msg_type: u8,
+    serial: u32,
+    dest: Option<str>,
+    path: str,
+    iface: str,
+    member: str,
+    body_sig: str,
+    body: [u8],
+) -> Vec<u8> {
+    let fields = std.bytes.Bytes.new()
+    push_hdr_str(mut fields, HDR_PATH, "o", path)
+    push_hdr_str(mut fields, HDR_INTERFACE, "s", iface)
+    push_hdr_str(mut fields, HDR_MEMBER, "s", member)
+    if dest is .Some(d) {
+        push_hdr_str(mut fields, HDR_DESTINATION, "s", d)
+    }
+    if !body_sig.is_empty() {
+        pad_to(mut fields, 8u64)
+        fields.push_byte(HDR_SIGNATURE)
+        push_dbus_sig(mut fields, "g")
+        push_dbus_sig(mut fields, body_sig)
+    }
+
+    let msg = std.bytes.Bytes.with_capacity(64u64 + fields.len() + body.len())
+    msg.push_byte('l')              // little-endian
+    msg.push_byte(msg_type)
+    msg.push_byte(0u8)              // flags
+    msg.push_byte(1u8)              // protocol version 1
+    msg.push_u32_le(body.len().to_u32())
+    msg.push_u32_le(serial)
+    msg.push_u32_le(fields.len().to_u32())
+    msg.push_bytes(fields.view_of())
+    pad_to(mut msg, 8u64)
+    msg.push_bytes(body)
+    std.bytes.Bytes.into_vec(move msg)
+}
+
+priv fn read_u32_le(b: [u8], off: u64) -> u32 fails { DbusError } {
+    if off + 4u64 > b.len() { fail .Protocol { detail: "short u32" } }
+    let b0 = b[off].to_u32()
+    let b1 = b[off + 1u64].to_u32()
+    let b2 = b[off + 2u64].to_u32()
+    let b3 = b[off + 3u64].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+priv fn align_up(pos: u64, align: u64) -> u64 {
+    let rem = pos % align
+    if rem == 0u64 { pos } else { pos + (align - rem) }
+}
+
+priv fn read_dbus_str(b: [u8], mut pos: u64) -> (str, u64) fails { DbusError } {
+    let p = align_up(pos, 4u64)
+    let n = read_u32_le(b, p)?.to_u64()
+    let start = p + 4u64
+    let end = start + n
+    if end + 1u64 > b.len() { fail .Protocol { detail: "short string" } }
+    let s = std.text.from_utf8_slice(b[start..end]) ?? ""
+    (s, end + 1u64)
+}
+
+pub struct DecodedMsg {
+    pub msg_type: u8,
+    pub serial: u32,
+    pub reply_serial: u32,
+    pub iface: str,
+    pub member: str,
+    pub error_name: str,
+    pub body: Vec<u8>,
+}
+
+priv fn decode_message(frame: [u8]) -> DecodedMsg fails { DbusError } {
+    if frame.len() < 16u64 { fail .Protocol { detail: "short header" } }
+    if frame[0u64] != 'l' { fail .Protocol { detail: "unsupported endianness" } }
+    let msg_type = frame[1u64]
+    let body_len = read_u32_le(frame, 4u64)?.to_u64()
+    let serial = read_u32_le(frame, 8u64)?
+    let fields_len = read_u32_le(frame, 12u64)?.to_u64()
+    let fields_end = 16u64 + fields_len
+    let body_start = align_up(fields_end, 8u64)
+    if body_start + body_len > frame.len() {
+        fail .Protocol { detail: "truncated frame" }
+    }
+
+    let reply_serial: u32 = 0u32
+    let iface = ""
+    let member = ""
+    let error_name = ""
+
+    loop (pos: u64 = 16u64) {
+        let p = align_up(pos, 8u64)
+        if p >= fields_end { break }
+        if p + 2u64 > fields_end { break }
+        let code = frame[p]
+        let sig_len = frame[p + 1u64].to_u64()
+        let sig_start = p + 2u64
+        let val_pos = sig_start + sig_len + 1u64
+        if val_pos > fields_end { break }
+        let sig = std.text.from_utf8_slice(frame[sig_start..(sig_start + sig_len)]) ?? ""
+        if sig == "s" || sig == "o" {
+            let (s, next_p) = read_dbus_str(frame, mut val_pos)?
+            if code == HDR_INTERFACE { iface = s }
+            else if code == HDR_MEMBER { member = s }
+            else if code == HDR_ERROR_NAME { error_name = s }
+            continue(next_p)
+        } else if sig == "u" {
+            let vp = align_up(val_pos, 4u64)
+            let v = read_u32_le(frame, vp)?
+            if code == HDR_REPLY_SERIAL { reply_serial = v }
+            continue(vp + 4u64)
+        } else if sig == "g" {
+            if val_pos >= fields_end { break }
+            let gl = frame[val_pos].to_u64()
+            continue(val_pos + 1u64 + gl + 1u64)
+        } else {
+            break
+        }
+    }
+
+    let body: Vec<u8> = Vec.with_capacity(body_len)
+    for i in 0..body_len {
+        body.push(frame[body_start + i])
+    }
+
+    DecodedMsg { msg_type, serial, reply_serial, iface, member, error_name, body }
+}
+
+priv fn hex_encode_ascii(s: str) -> str {
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(s.len() * 2u64)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(hex.byte((b >> 4u8).to_u64()))
+        out.push_byte(hex.byte((b & 0x0Fu8).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn read_self_uid() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, DbusError } {
+    let status = std.sys.Fs.read_text("/proc/self/status")?
+    for line in status.lines() {
+        if line.starts_with("Uid:") {
+            let rest: view str = line[4..line.len()]
+            let trimmed = rest.trim()
+            for tok in trimmed.split("\t") {
+                let t = tok.trim()
+                if !t.is_empty() { return t }
+            }
+        }
+    }
+    fail .AuthFailed { detail: "could not read Uid from /proc/self/status" }
+}
+
+pub fn parse_session_bus_path(addr: str) -> str fails { DbusError } {
+    // Handles unix:path=/run/user/1000/bus[,guid=...]
+    if !addr.starts_with("unix:") {
+        fail .NoSessionBus {}
+    }
+    let rest: str = addr[5..addr.len()].clone()
+    for part in rest.split(",") {
+        if part.starts_with("path=") {
+            return part[5..part.len()].clone()
+        }
+    }
+    fail .NoSessionBus {}
+}
+
+priv fn read_line(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> str
+    needs { std.sys.Net }
+    fails { std.sys.IoError, DbusError } {
+    loop {
+        let v = rx.view_of()
+        let found: Option<u64> = for i in 0..v.len() {
+            if v[i] == '\n' { break .Some(i) }
+        } else {
+            .None
+        }
+        if found is .Some(nl) {
+            let line = std.text.from_utf8_slice(v[0..nl]) ?? ""
+            let remain = std.bytes.Bytes.new()
+            if nl + 1u64 < v.len() {
+                remain.push_bytes(v[(nl + 1u64)..v.len()])
+            }
+            rx = move remain
+            return line.trim()
+        }
+        let n = std.sys.Net.recv(fd, mut rx)?
+        if n == 0u64 { fail .AuthFailed { detail: "eof during auth" } }
+        continue
+    }
+}
+
+priv fn recv_message(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> DecodedMsg
+    needs { std.sys.Net }
+    fails { std.sys.IoError, DbusError } {
+    loop {
+        if rx.len() >= 16u64 {
+            let v = rx.view_of()
+            let body_len = read_u32_le(v, 4u64)?.to_u64()
+            let fields_len = read_u32_le(v, 12u64)?.to_u64()
+            let total = align_up(16u64 + fields_len, 8u64) + body_len
+            if rx.len() >= total {
+                let msg = decode_message(v[0..total])?
+                let remain = std.bytes.Bytes.new()
+                if total < v.len() {
+                    remain.push_bytes(v[total..v.len()])
+                }
+                rx = move remain
+                return msg
+            }
+        }
+        let n = std.sys.Net.recv(fd, mut rx)?
+        if n == 0u64 { fail .Protocol { detail: "eof reading dbus message" } }
+        continue
+    }
+}
+
+priv fn connect_and_auth(path: str, uid: str) -> (std.os.Fd, std.bytes.Bytes)
+    needs { std.sys.Unix, std.sys.Net }
+    fails { std.sys.IoError, DbusError } {
+    let fd = std.sys.Unix.connect(path)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let auth = std.bytes.Bytes.new()
+    auth.push_byte(0u8)
+    auth.push_str("AUTH EXTERNAL ")
+    auth.push_str(hex_encode_ascii(uid))
+    auth.push_str("\r\n")
+    std.sys.Net.send(fd, auth.view_of())?
+
+    let rx = std.bytes.Bytes.new()
+    let resp = read_line(fd, mut rx)?
+    if !resp.starts_with("OK ") {
+        fail .AuthFailed { detail: resp }
+    }
+    let begin = std.bytes.of_str("BEGIN\r\n")
+    std.sys.Net.send(fd, begin.view_of())?
+    (move fd, move rx)
+}
+
+priv fn call_hello(fd: std.os.Fd, mut rx: std.bytes.Bytes, serial: u32) -> str
+    needs { std.sys.Net }
+    fails { std.sys.IoError, DbusError } {
+    let empty: Vec<u8> = []
+    let msg = build_message(
+        MSG_METHOD_CALL,
+        serial,
+        .Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "Hello",
+        "",
+        empty.view_of(),
+    )
+    std.sys.Net.send(fd, msg.view_of())?
+    loop {
+        let reply = recv_message(fd, mut rx)?
+        if reply.msg_type == MSG_ERROR && reply.reply_serial == serial {
+            fail .RemoteError { name: reply.error_name }
+        }
+        if reply.msg_type == MSG_METHOD_RETURN && reply.reply_serial == serial {
+            let p: u64 = 0u64
+            let (name, _) = read_dbus_str(reply.body.view_of(), mut p)?
+            return name
+        }
+        continue
+    }
+}
+
+priv fn call_add_match(fd: std.os.Fd, mut rx: std.bytes.Bytes, serial: u32, rule: str)
+    needs { std.sys.Net }
+    fails { std.sys.IoError, DbusError } {
+    let body = std.bytes.Bytes.new()
+    push_dbus_str(mut body, rule)
+    let msg = build_message(
+        MSG_METHOD_CALL,
+        serial,
+        .Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "AddMatch",
+        "s",
+        body.view_of(),
+    )
+    std.sys.Net.send(fd, msg.view_of())?
+    loop {
+        let reply = recv_message(fd, mut rx)?
+        if reply.msg_type == MSG_ERROR && reply.reply_serial == serial {
+            fail .RemoteError { name: reply.error_name }
+        }
+        if reply.msg_type == MSG_METHOD_RETURN && reply.reply_serial == serial {
+            return
+        }
+        continue
+    }
+}
+
+pub fn encode_notify_body(summary: str, body_txt: str, action_key: str, action_label: str, expire_ms: i32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    push_dbus_str(mut b, "Cohors")
+    pad_to(mut b, 4u64)
+    b.push_u32_le(0u32) // replaces_id
+    push_dbus_str(mut b, "") // app_icon
+    push_dbus_str(mut b, summary)
+    push_dbus_str(mut b, body_txt)
+
+    // actions: as = ["default", "Open", action_key, action_label]
+    let acts = std.bytes.Bytes.new()
+    push_dbus_str(mut acts, "default")
+    push_dbus_str(mut acts, "Open")
+    push_dbus_str(mut acts, action_key)
+    push_dbus_str(mut acts, action_label)
+    pad_to(mut b, 4u64)
+    b.push_u32_le(acts.len().to_u32())
+    b.push_bytes(acts.view_of())
+
+    // hints: a{sv} = { "urgency": variant(byte(1)) }
+    let hints = std.bytes.Bytes.new()
+    push_dbus_str(mut hints, "urgency")
+    push_dbus_sig(mut hints, "y")
+    hints.push_byte(1u8)
+    pad_to(mut b, 4u64)
+    b.push_u32_le(hints.len().to_u32())
+    pad_to(mut b, 8u64)
+    b.push_bytes(hints.view_of())
+
+    pad_to(mut b, 4u64)
+    b.push_u32_le(expire_ms.to_u32())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn call_notify(fd: std.os.Fd, mut rx: std.bytes.Bytes, serial: u32) -> u32
+    needs { std.sys.Net }
+    fails { std.sys.IoError, DbusError } {
+    let body = encode_notify_body(
+        "Cohors Pure-Blood D-Bus Proof",
+        "Zero C, zero libsystemd — straight over AF_UNIX",
+        "approve",
+        "Approve",
+        4000i32,
+    )
+    let msg = build_message(
+        MSG_METHOD_CALL,
+        serial,
+        .Some("org.freedesktop.Notifications"),
+        "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications",
+        "Notify",
+        "susssasa{sv}i",
+        body.view_of(),
+    )
+    std.sys.Net.send(fd, msg.view_of())?
+    loop {
+        let reply = recv_message(fd, mut rx)?
+        if reply.msg_type == MSG_ERROR && reply.reply_serial == serial {
+            fail .RemoteError { name: reply.error_name }
+        }
+        if reply.msg_type == MSG_METHOD_RETURN && reply.reply_serial == serial {
+            return read_u32_le(reply.body.view_of(), 0u64)?
+        }
+        continue
+    }
+}
+
+priv fn emit_test_action_signal(fd: std.os.Fd, serial: u32, id: u32, key: str)
+    needs { std.sys.Net }
+    fails { std.sys.IoError } {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_le(id)
+    push_dbus_str(mut body, key)
+    let msg = build_message(
+        MSG_SIGNAL,
+        serial,
+        .None,
+        "/org/cohors/PureBloodProof",
+        "org.cohors.PureBloodProof",
+        "ActionInvoked",
+        "us",
+        body.view_of(),
+    )
+    std.sys.Net.send(fd, msg.view_of())?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        return try {
+            let addr = std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? ""
+            let sock_path = parse_session_bus_path(addr)?
+            let uid = read_self_uid()?
+
+            let (fd1, rx1) = connect_and_auth(sock_path, uid)?
+            defer std.sys.Net.close_quiet(move fd1)
+            let bus_name = call_hello(fd1, mut rx1, 1u32)?
+            std.sys.Stdio.write_out("connected_pure_blood: bus_name=$bus_name sock=$sock_path\n")?
+
+            call_add_match(fd1, mut rx1, 2u32, "type='signal',interface='org.freedesktop.Notifications'")?
+            call_add_match(fd1, mut rx1, 3u32, "type='signal',interface='org.cohors.PureBloodProof'")?
+
+            // 1. Live org.freedesktop.Notifications.Notify to Quickshell
+            let notif_id = call_notify(fd1, mut rx1, 4u32)?
+            std.sys.Stdio.write_out("live_notify_id=$notif_id\n")?
+
+            // 2. Emit ActionInvoked(4242, "approve") from a second pure-Blood socket on the real session bus
+            let (fd2, rx2) = connect_and_auth(sock_path, uid)?
+            defer std.sys.Net.close_quiet(move fd2)
+            let _bus2 = call_hello(fd2, mut rx2, 1u32)?
+            emit_test_action_signal(fd2, 2u32, 4242u32, "approve")?
+
+            // 3. Receive signals on fd1 until we see our ActionInvoked (and log any NotificationClosed)
+            let got_action = false
+            loop (steps: u64 = 0u64) {
+                if steps >= 16u64 || got_action { break }
+                let m = recv_message(fd1, mut rx1)?
+                if m.msg_type == MSG_SIGNAL && m.iface == "org.freedesktop.Notifications" && m.member == "NotificationClosed" {
+                    let cid = read_u32_le(m.body.view_of(), 0u64)?
+                    let reason = read_u32_le(m.body.view_of(), 4u64)?
+                    std.sys.Stdio.write_out("live_signal: NotificationClosed(id=$cid, reason=$reason)\n")?
+                } else if m.msg_type == MSG_SIGNAL && m.iface == "org.cohors.PureBloodProof" && m.member == "ActionInvoked" {
+                    let aid = read_u32_le(m.body.view_of(), 0u64)?
+                    let pos: u64 = 4u64
+                    let (akey, _) = read_dbus_str(m.body.view_of(), mut pos)?
+                    std.sys.Stdio.write_out("callback_signal: ActionInvoked(id=$aid, key=$akey)\n")?
+                    if aid == 4242u32 && akey == "approve" {
+                        got_action = true
+                    }
+                }
+                continue(steps + 1u64)
+            }
+
+            if got_action { 0u8 } else { 1u8 }
+        } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("io error ($path): $kind")
+                1u8
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("malformed utf8")
+                1u8
+            },
+            e => {
+                std.sys.Stdio.eprintln("dbus error: $e")
+                1u8
+            },
+        }
+    }
+}
+
+test "parse session bus path and encode notify payload" {
+    assert parse_session_bus_path("unix:path=/run/user/1000/bus")? == "/run/user/1000/bus"
+    assert parse_session_bus_path("unix:path=/tmp/x.sock,guid=abc")? == "/tmp/x.sock"
+    let body = encode_notify_body("Hello", "Body", "approve", "Approve", 4000i32)
+    let wire = build_message(
+        MSG_METHOD_CALL,
+        1u32,
+        .Some("org.freedesktop.Notifications"),
+        "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications",
+        "Notify",
+        "susssasa{sv}i",
+        body.view_of(),
+    )
+    let dec = decode_message(wire.view_of())?
+    assert dec.msg_type == MSG_METHOD_CALL
+    assert dec.serial == 1u32
+    assert dec.iface == "org.freedesktop.Notifications"
+    assert dec.member == "Notify"
+    assert dec.body.len() == body.len()
+}

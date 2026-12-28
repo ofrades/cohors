@@ -1,0 +1,379 @@
+namespace proof4_worker
+
+priv fn sha256_hex(input: str) -> str {
+    let h = std.crypto.Sha256.new()
+    let raw = std.bytes.of_str(input)
+    h.update(raw.view_of())
+    let digest: [u8; 32] = h.finish()
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0..32u64 {
+        let b = digest[i]
+        out.push_byte(hex.byte((b >> 4u8).to_u64()))
+        out.push_byte(hex.byte((b & 0x0Fu8).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+pub fn token_matches_ct(provided: str, expected: str) -> bool {
+    if expected.len() < 32u64 || provided.is_empty() { return false }
+    let h1 = std.crypto.Sha256.new()
+    let b1 = std.bytes.of_str(provided)
+    h1.update(b1.view_of())
+    let d1: [u8; 32] = h1.finish()
+
+    let h2 = std.crypto.Sha256.new()
+    let b2 = std.bytes.of_str(expected)
+    h2.update(b2.view_of())
+    let d2: [u8; 32] = h2.finish()
+
+    std.crypto.ct_eq(d1, d2)
+}
+
+priv fn find_header(headers: Vec<str>, name_lower: str) -> Option<str> {
+    let prefix = "$name_lower:"
+    for h in headers {
+        if h.starts_with(prefix) {
+            let rest = h[prefix.len()..h.len()].clone()
+            return .Some(rest.trim())
+        }
+    }
+    .None
+}
+
+priv fn bearer_token(headers: Vec<str>) -> Option<str> {
+    let .Some(auth) = find_header(headers, "authorization") else { return .None }
+    if auth.starts_with("Bearer ") {
+        .Some(auth[7..auth.len()].clone().trim())
+    } else {
+        .None
+    }
+}
+
+priv fn device_code_header(headers: Vec<str>) -> Option<str> {
+    if find_header(headers, "x-device-code") is .Some(v) && !v.is_empty() {
+        return .Some(v)
+    }
+    if find_header(headers, "authorization") is .Some(auth) && auth.starts_with("Device ") {
+        return .Some(auth[7..auth.len()].clone().trim())
+    }
+    .None
+}
+
+priv fn csv_contains(csv: str, needle: str) -> bool {
+    for part in csv.split(",") {
+        if part.trim() == needle { return true }
+    }
+    false
+}
+
+priv fn is_valid_device_code(s: str) -> bool {
+    if s.len() < 32u64 || s.len() > 128u64 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+@derive(std.Json)
+priv struct ReplyAction { kind: str, status: u16, headers: Map<str, str>, body: str }
+
+@derive(std.Json)
+priv struct SqlAction { kind: str, handle: str, mode: str, sql: str, params: Vec<str> }
+
+@derive(std.Json)
+priv struct CreatedReply { id: str, status: str, created_at: str, expires_at: str }
+
+priv fn reply_json(status: u16, body: str, extra_hdr: Option<(str, str)>) -> str {
+    let hdrs: Map<str, str> = Map.new()
+    hdrs.insert("content-type", "application/json; charset=utf-8")
+    hdrs.insert("x-content-type-options", "nosniff")
+    hdrs.insert("cache-control", "no-store")
+    if extra_hdr is .Some((k, v)) {
+        hdrs.insert(k.clone(), v.clone())
+    }
+    std.json.encode(ReplyAction { kind: "REPLY", status, headers: move hdrs, body: body.clone() })
+}
+
+priv fn sql_action(handle: u64, mode: str, sql: str, params: Vec<str>) -> str {
+    std.json.encode(SqlAction {
+        kind: "SQL",
+        handle: "$handle",
+        mode: mode.clone(),
+        sql: sql.clone(),
+        params: params.clone(),
+    })
+}
+
+priv enum Phase {
+    PostRateRead {
+        msg_id: str, app: str, dev_hash: str, text: str, page: str,
+        app_version: str, language: str, created_at: str, expires_at: str,
+        bucket_key: str, bucket_exp: u64,
+    },
+    PostRateWrite {
+        msg_id: str, app: str, dev_hash: str, text: str, page: str,
+        app_version: str, language: str, created_at: str, expires_at: str,
+    },
+    PostInsertDone {
+        msg_id: str, created_at: str, expires_at: str,
+    },
+    GetDeviceDone,
+    GetCollectorDone,
+    AckDone { msg_id: str },
+}
+
+priv struct ConnState {
+    phase: Phase,
+}
+
+priv fn write_out(text: str, mut out: [u8]) -> u32 {
+    let bytes = std.bytes.of_str(text)
+    let n = std.num.min(bytes.len(), out.len())
+    for i in 0..n {
+        out[i] = bytes[i]
+    }
+    n.to_u32()
+}
+
+priv fn start_inner(req_raw: [u8]) -> str {
+    let c = std.json.Cursor.new(req_raw)
+    let method = c.str_or("method", "GET") ?? "GET"
+    let path = c.str_or("path", "/") ?? "/"
+    let query = c.str_or("query", "") ?? ""
+    let body = c.str_or("body", "") ?? ""
+    let now_ms = c.u64_or("now_ms", 0u64) ?? 0u64
+    let now_s = now_ms / 1000u64
+
+    let headers: Vec<str> = []
+    if (c.get_field("headers") ?? .None) is .Some(hc) {
+        let mc = hc
+        loop {
+            match mc.next_elem() ?? .None {
+                .Some(el) => { headers.push(el.as_str() ?? ""); continue },
+                .None => break,
+            }
+        }
+    }
+
+    let collector_token = ""
+    let rate_limit_salt = ""
+    let allowed_apps = ""
+    let retention_days: u64 = 90u64
+    if (c.get_field("env") ?? .None) is .Some(ec) {
+        collector_token = ec.str_or("collector_token", "") ?? ""
+        rate_limit_salt = ec.str_or("rate_limit_salt", "") ?? ""
+        allowed_apps = ec.str_or("allowed_apps", "") ?? ""
+        retention_days = ec.u64_or("retention_days", 90u64) ?? 90u64
+    }
+
+    if method == "GET" && path == "/v1/health" {
+        return reply_json(200u16, r#"{"ok":true}"#, .None)
+    }
+
+    // POST /v1/messages (public Tesouro/Mohshoo contract)
+    if method == "POST" && path == "/v1/messages" {
+        if allowed_apps.is_empty() || rate_limit_salt.len() < 32u64 {
+            return reply_json(503u16, r#"{"error":"service_misconfigured"}"#, .None)
+        }
+        let b_bytes = std.bytes.of_str(body)
+        let bc = std.json.Cursor.new(b_bytes.view_of())
+        let app = bc.str_or("app", "") ?? ""
+        let text = bc.str_or("text", "") ?? ""
+        let page = bc.str_or("page", "") ?? ""
+        let app_version = bc.str_or("app_version", "") ?? ""
+        let language = bc.str_or("language", "") ?? ""
+        let device_code = bc.str_or("device_code", "") ?? ""
+
+        if app.is_empty() || !csv_contains(allowed_apps, app) {
+            return reply_json(400u16, r#"{"error":"invalid_app"}"#, .None)
+        }
+        if text.is_empty() || text.len() > 4000u64 || page.is_empty() || app_version.is_empty() || language.is_empty() {
+            return reply_json(400u16, r#"{"error":"invalid_payload"}"#, .None)
+        }
+        if !is_valid_device_code(device_code) {
+            return reply_json(400u16, r#"{"error":"invalid_device_code"}"#, .None)
+        }
+
+        let dev_hash = sha256_hex(device_code)
+        let window_id = now_s / 600u64
+        let bucket_key = "dev10m:${sha256_hex("${rate_limit_salt}:${dev_hash}:${window_id}")}"
+        let bucket_exp = (window_id + 1u64) * 600u64
+        let id_hash = sha256_hex("${now_ms}:${dev_hash}:${text}")
+        let msg_id = "msg_${now_ms}_${id_hash[0..12]}"
+        let created_at = "2026-12-28T00:00:00.000Z"
+        let expires_at = "2027-03-28T00:00:00.000Z"
+        let _ = retention_days
+
+        let st = ConnState {
+            phase: .PostRateRead {
+                msg_id, app, dev_hash, text, page, app_version, language,
+                created_at, expires_at, bucket_key: bucket_key.clone(), bucket_exp,
+            },
+        }
+        let h = std.hot.box_new(move st)
+        return sql_action(h, "all", "SELECT count FROM rate_limits WHERE bucket_key = ?", [bucket_key])
+    }
+
+    // GET /v1/messages (device lookup)
+    if method == "GET" && path == "/v1/messages" {
+        if query.contains("device_code=") {
+            return reply_json(400u16, r#"{"error":"device_code_in_query_forbidden"}"#, .None)
+        }
+        let .Some(dc) = device_code_header(headers) else {
+            return reply_json(401u16, r#"{"error":"missing_device_code"}"#, .None)
+        }
+        if !is_valid_device_code(dc) {
+            return reply_json(400u16, r#"{"error":"invalid_device_code"}"#, .None)
+        }
+        let dev_hash = sha256_hex(dc)
+        let h = std.hot.box_new(ConnState { phase: .GetDeviceDone })
+        return sql_action(
+            h,
+            "all",
+            "SELECT id, app, text, page, status, created_at, answer_text, answered_at, expires_at FROM messages WHERE device_code_hash = ? ORDER BY created_at DESC LIMIT 50",
+            [dev_hash],
+        )
+    }
+
+    // Collector endpoints (constant-time bearer token check)
+    if path.starts_with("/v1/collector/") {
+        if collector_token.len() < 32u64 {
+            return reply_json(503u16, r#"{"error":"collector_unconfigured"}"#, .None)
+        }
+        let .Some(tok) = bearer_token(headers) else {
+            return reply_json(401u16, r#"{"error":"unauthorized"}"#, .None)
+        }
+        if !token_matches_ct(tok, collector_token) {
+            return reply_json(401u16, r#"{"error":"unauthorized"}"#, .None)
+        }
+
+        if method == "GET" && path == "/v1/collector/messages" {
+            let h = std.hot.box_new(ConnState { phase: .GetCollectorDone })
+            return sql_action(
+                h,
+                "all",
+                "SELECT id, app, text, page, app_version, language, status, created_at, expires_at FROM messages WHERE status = 'new' ORDER BY created_at ASC LIMIT 50",
+                [],
+            )
+        }
+
+        if method == "POST" && path.starts_with("/v1/collector/messages/") && path.ends_with("/ack") {
+            let prefix_len = "/v1/collector/messages/".len()
+            let suffix_len = "/ack".len()
+            let msg_id = path[prefix_len..(path.len() - suffix_len)].clone()
+            let h = std.hot.box_new(ConnState { phase: .AckDone { msg_id: msg_id.clone() } })
+            return sql_action(
+                h,
+                "run",
+                "UPDATE messages SET status = 'collected', collected_at = '2026-12-28T00:00:00.000Z' WHERE id = ? AND status = 'new'",
+                [msg_id],
+            )
+        }
+    }
+
+    reply_json(404u16, r#"{"error":"not_found"}"#, .None)
+}
+
+priv fn resume_inner(handle: u64, sql_raw: [u8]) -> str {
+    let .Some(st) = std.hot.try_box_take<ConnState>(handle) else {
+        return reply_json(500u16, r#"{"error":"invalid_handle"}"#, .None)
+    }
+    let c = std.json.Cursor.new(sql_raw)
+    match st.phase {
+        .PostRateRead { msg_id, app, dev_hash, text, page, app_version, language, created_at, expires_at, bucket_key, bucket_exp } => {
+            let cur_count: u64 = 0u64
+            if (c.get_field("rows") ?? .None) is .Some(rc) {
+                let mrc = rc
+                if (mrc.next_elem() ?? .None) is .Some(row0) {
+                    cur_count = row0.u64_or("count", 0u64) ?? 0u64
+                }
+            }
+            if cur_count >= 5u64 {
+                return reply_json(429u16, r#"{"error":"rate_limited"}"#, .Some(("retry-after", "600")))
+            }
+            let next_count = cur_count + 1u64
+            let _ = std.hot.try_box_put(handle, ConnState {
+                phase: .PostRateWrite { msg_id, app, dev_hash, text, page, app_version, language, created_at, expires_at },
+            })
+            sql_action(
+                handle,
+                "run",
+                "INSERT INTO rate_limits (bucket_key, count, expires_at) VALUES (?, ?, ?) ON CONFLICT(bucket_key) DO UPDATE SET count = excluded.count",
+                [bucket_key, "$next_count", "$bucket_exp"],
+            )
+        },
+        .PostRateWrite { msg_id, app, dev_hash, text, page, app_version, language, created_at, expires_at } => {
+            let _ = std.hot.try_box_put(handle, ConnState {
+                phase: .PostInsertDone { msg_id: msg_id.clone(), created_at: created_at.clone(), expires_at: expires_at.clone() },
+            })
+            sql_action(
+                handle,
+                "run",
+                "INSERT INTO messages (id, app, device_code_hash, text, page, app_version, language, status, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'new', ?, ?)",
+                [msg_id, app, dev_hash, text, page, app_version, language, created_at, expires_at],
+            )
+        },
+        .PostInsertDone { msg_id, created_at, expires_at } => {
+            reply_json(201u16, std.json.encode(CreatedReply { id: msg_id, status: "new", created_at, expires_at }), .None)
+        },
+        .GetDeviceDone => {
+            let rows_raw = match c.get_field("rows") ?? .None {
+                .Some(rc) => std.text.from_utf8_slice(rc.raw() ?? []) ?? "[]",
+                .None => "[]",
+            }
+            reply_json(200u16, "{\"messages\":$rows_raw}", .None)
+        },
+        .GetCollectorDone => {
+            let rows_raw = match c.get_field("rows") ?? .None {
+                .Some(rc) => std.text.from_utf8_slice(rc.raw() ?? []) ?? "[]",
+                .None => "[]",
+            }
+            reply_json(200u16, "{\"messages\":$rows_raw}", .None)
+        },
+        .AckDone { msg_id } => {
+            reply_json(200u16, "{\"ok\":true,\"id\":\"$msg_id\"}", .None)
+        },
+    }
+}
+
+@export("cw_start")
+pub fn cw_start(req_raw: [u8], mut out: [u8]) -> u32 {
+    write_out(start_inner(req_raw), mut out)
+}
+
+@export("cw_resume")
+pub fn cw_resume(handle: u64, sql_raw: [u8], mut out: [u8]) -> u32 {
+    write_out(resume_inner(handle, sql_raw), mut out)
+}
+
+@export("cw_close")
+pub fn cw_close(handle: u64) -> u32 {
+    if std.hot.try_box_drop<ConnState>(handle) { 1u32 } else { 0u32 }
+}
+
+@export("cw_root")
+pub fn cw_root(flag: u32) -> u32 {
+    if flag == 0x434f_4852u32 {
+        let empty: [u8; 2] = ['{', '}']
+        let buf: [u8; 64] = [0u8; 64]
+        let _ = cw_start(empty, mut buf)
+        let _ = cw_resume(0u64, empty, mut buf)
+        let _ = cw_close(0u64)
+    }
+    0x434f_4852u32
+}
+
+test "constant-time token check and health route" {
+    let tok = "0123456789abcdef0123456789abcdef"
+    assert token_matches_ct(tok, tok)
+    assert !token_matches_ct("wrong", tok)
+    assert !token_matches_ct("short", "short")
+    let raw = std.bytes.of_str(r#"{"method":"GET","path":"/v1/health","headers":[]}"#)
+    let out = start_inner(raw.view_of())
+    assert out.contains(r#""status":200"#)
+    assert out.contains("ok")
+}

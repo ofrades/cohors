@@ -41,6 +41,9 @@ inbox/.mf/
 # Pinned Blood toolchain & spike build artifacts
 .toolchain/
 spike/build/
+spike/*/build/
 spike/.blood-db/
+spike/*/.blood-db/
 spike/tmp/
+
 

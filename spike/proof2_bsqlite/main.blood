@@ -1,0 +1,331 @@
+namespace proof2_bsqlite
+
+priv fn schema_sql() -> str {
+    """
+    PRAGMA journal_mode = WAL;
+    PRAGMA synchronous = FULL;
+    CREATE TABLE IF NOT EXISTS folders (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_folder_id TEXT, created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS projects (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, prefix TEXT NOT NULL UNIQUE COLLATE NOCASE,
+      next_task_number INTEGER NOT NULL DEFAULT 1, color TEXT NOT NULL,
+      folder_id TEXT, linked_bb_project_id TEXT, created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS tasks (
+      id TEXT PRIMARY KEY, project_id TEXT NOT NULL, number INTEGER NOT NULL,
+      title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', status TEXT NOT NULL,
+      priority TEXT NOT NULL, due_date TEXT, parent_task_id TEXT, position REAL NOT NULL,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE (project_id, number)
+    );
+    CREATE TABLE IF NOT EXISTS labels (
+      id TEXT PRIMARY KEY, project_id TEXT NOT NULL, name TEXT NOT NULL COLLATE NOCASE, color TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS task_labels (
+      task_id TEXT NOT NULL, label_id TEXT NOT NULL, PRIMARY KEY (task_id, label_id)
+    );
+    CREATE TABLE IF NOT EXISTS comments (
+      id TEXT PRIMARY KEY, task_id TEXT NOT NULL, kind TEXT NOT NULL, author_name TEXT NOT NULL,
+      preset_name TEXT, thread_id TEXT, body TEXT NOT NULL, notified_count INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL, delivered_at TEXT, delivered_to TEXT, delivery_note TEXT, seq INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS attachments (
+      id TEXT PRIMARY KEY, task_id TEXT, comment_id TEXT, file_name TEXT NOT NULL,
+      mime TEXT NOT NULL, size_bytes INTEGER NOT NULL, blob_path TEXT NOT NULL,
+      is_image INTEGER NOT NULL, created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS task_threads (
+      id TEXT PRIMARY KEY, task_id TEXT NOT NULL, thread_id TEXT NOT NULL,
+      preset_name TEXT NOT NULL, title TEXT NOT NULL, live_status TEXT NOT NULL,
+      attached_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS handoff_notices (
+      id TEXT PRIMARY KEY, task_id TEXT NOT NULL, event TEXT NOT NULL, author_name TEXT NOT NULL,
+      message TEXT NOT NULL, created_at TEXT NOT NULL, delivered_at TEXT,
+      delivered_to TEXT, delivery_note TEXT
+    );
+    CREATE TABLE IF NOT EXISTS presets (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, provider_id TEXT NOT NULL,
+      model_id TEXT NOT NULL, reasoning_level TEXT NOT NULL, permission_mode TEXT NOT NULL,
+      instructions TEXT NOT NULL, builtin INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL,
+      environment_kind TEXT NOT NULL DEFAULT 'project-default', base_branch TEXT,
+      machine_id TEXT, service_tier TEXT
+    );
+    CREATE TABLE IF NOT EXISTS stress_log (
+      worker TEXT NOT NULL, seq INTEGER NOT NULL, payload TEXT NOT NULL,
+      PRIMARY KEY (worker, seq)
+    );
+    CREATE INDEX IF NOT EXISTS idx_tasks_board ON tasks(project_id, status, position);
+    CREATE INDEX IF NOT EXISTS idx_comments_task ON comments(task_id, created_at, id);
+    """
+}
+
+priv fn opt_text(c: std.json.Cursor, key: str) -> bsqlite.OwnedVal fails { std.json.Bad } {
+    match c.opt_str(key)? {
+        .Some(s) => bsqlite.OwnedVal.text(s),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+priv fn opt_i64(c: std.json.Cursor, key: str) -> bsqlite.OwnedVal fails { std.json.Bad } {
+    match c.opt_i64(key)? {
+        .Some(n) => bsqlite.OwnedVal.Int(n),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+priv fn req_text(c: std.json.Cursor, key: str) -> bsqlite.OwnedVal fails { std.json.Bad } {
+    bsqlite.OwnedVal.text(c.str_or(key, "")?)
+}
+
+pub fn load_jsonl_into_db(jsonl_raw: [u8], db_path: str) -> u64
+    needs { std.sys.Fs }
+    fails { bsqlite.Error, std.json.Bad } {
+    let db = bsqlite.Database.open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(schema_sql())?
+    let _ = db.exec("BEGIN IMMEDIATE;")?
+
+    let total: u64 = 0u64
+    let cur = std.json.Cursor.new(jsonl_raw)
+    loop {
+        match cur.next_doc()? {
+            .None => break,
+            .Some(doc) => {
+                let rec = doc.str_or("type", "")?
+                if rec == "folder" {
+                    let p: Vec<bsqlite.OwnedVal> = [
+                        req_text(doc, "id")?, req_text(doc, "name")?,
+                        opt_text(doc, "parent_folder_id")?, req_text(doc, "created_at")?,
+                    ]
+                    let _ = db.exec_params("INSERT INTO folders VALUES (?,?,?,?)", p.view_of())?
+                    total += 1u64
+                } else if rec == "project" {
+                    let p: Vec<bsqlite.OwnedVal> = [
+                        req_text(doc, "id")?, req_text(doc, "name")?, req_text(doc, "prefix")?,
+                        bsqlite.OwnedVal.Int(doc.i64_or("next_task_number", 1i64)?),
+                        req_text(doc, "color")?, opt_text(doc, "folder_id")?,
+                        opt_text(doc, "linked_bb_project_id")?, req_text(doc, "created_at")?,
+                    ]
+                    let _ = db.exec_params("INSERT INTO projects VALUES (?,?,?,?,?,?,?,?)", p.view_of())?
+                    total += 1u64
+                } else if rec == "task" {
+                    let p: Vec<bsqlite.OwnedVal> = [
+                        req_text(doc, "id")?, req_text(doc, "project_id")?,
+                        bsqlite.OwnedVal.Int(doc.i64_or("number", 1i64)?),
+                        req_text(doc, "title")?, req_text(doc, "description")?,
+                        req_text(doc, "status")?, req_text(doc, "priority")?,
+                        opt_text(doc, "due_date")?, opt_text(doc, "parent_task_id")?,
+                        bsqlite.OwnedVal.Real(doc.f64_or("position", 0.0)?),
+                        req_text(doc, "created_at")?, req_text(doc, "updated_at")?,
+                    ]
+                    let _ = db.exec_params("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", p.view_of())?
+                    total += 1u64
+                } else if rec == "label" {
+                    let p: Vec<bsqlite.OwnedVal> = [
+                        req_text(doc, "id")?, req_text(doc, "project_id")?,
+                        req_text(doc, "name")?, req_text(doc, "color")?,
+                    ]
+                    let _ = db.exec_params("INSERT INTO labels VALUES (?,?,?,?)", p.view_of())?
+                    total += 1u64
+                } else if rec == "task_label" {
+                    let p: Vec<bsqlite.OwnedVal> = [req_text(doc, "task_id")?, req_text(doc, "label_id")?]
+                    let _ = db.exec_params("INSERT INTO task_labels VALUES (?,?)", p.view_of())?
+                    total += 1u64
+                } else if rec == "comment" {
+                    let p: Vec<bsqlite.OwnedVal> = [
+                        req_text(doc, "id")?, req_text(doc, "task_id")?, req_text(doc, "kind")?,
+                        req_text(doc, "author_name")?, opt_text(doc, "preset_name")?,
+                        opt_text(doc, "thread_id")?, req_text(doc, "body")?,
+                        bsqlite.OwnedVal.Int(doc.i64_or("notified_count", 0i64)?),
+                        req_text(doc, "created_at")?, opt_text(doc, "delivered_at")?,
+                        opt_text(doc, "delivered_to")?, opt_text(doc, "delivery_note")?,
+                        opt_i64(doc, "seq")?,
+                    ]
+                    let _ = db.exec_params("INSERT INTO comments VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", p.view_of())?
+                    total += 1u64
+                } else if rec == "attachment" {
+                    let p: Vec<bsqlite.OwnedVal> = [
+                        req_text(doc, "id")?, opt_text(doc, "task_id")?, opt_text(doc, "comment_id")?,
+                        req_text(doc, "file_name")?, req_text(doc, "mime")?,
+                        bsqlite.OwnedVal.Int(doc.i64_or("size_bytes", 0i64)?),
+                        req_text(doc, "blob_path")?,
+                        bsqlite.OwnedVal.Int(doc.i64_or("is_image", 0i64)?),
+                        req_text(doc, "created_at")?,
+                    ]
+                    let _ = db.exec_params("INSERT INTO attachments VALUES (?,?,?,?,?,?,?,?,?)", p.view_of())?
+                    total += 1u64
+                } else if rec == "task_thread" {
+                    let p: Vec<bsqlite.OwnedVal> = [
+                        req_text(doc, "id")?, req_text(doc, "task_id")?, req_text(doc, "thread_id")?,
+                        req_text(doc, "preset_name")?, req_text(doc, "title")?,
+                        req_text(doc, "live_status")?, req_text(doc, "attached_at")?,
+                        req_text(doc, "updated_at")?,
+                    ]
+                    let _ = db.exec_params("INSERT INTO task_threads VALUES (?,?,?,?,?,?,?,?)", p.view_of())?
+                    total += 1u64
+                } else if rec == "handoff_notice" {
+                    let p: Vec<bsqlite.OwnedVal> = [
+                        req_text(doc, "id")?, req_text(doc, "task_id")?, req_text(doc, "event")?,
+                        req_text(doc, "author_name")?, req_text(doc, "message")?,
+                        req_text(doc, "created_at")?, opt_text(doc, "delivered_at")?,
+                        opt_text(doc, "delivered_to")?, opt_text(doc, "delivery_note")?,
+                    ]
+                    let _ = db.exec_params("INSERT INTO handoff_notices VALUES (?,?,?,?,?,?,?,?,?)", p.view_of())?
+                    total += 1u64
+                } else if rec == "preset" {
+                    let p: Vec<bsqlite.OwnedVal> = [
+                        req_text(doc, "id")?, req_text(doc, "name")?, req_text(doc, "provider_id")?,
+                        req_text(doc, "model_id")?, req_text(doc, "reasoning_level")?,
+                        req_text(doc, "permission_mode")?, req_text(doc, "instructions")?,
+                        bsqlite.OwnedVal.Int(doc.i64_or("builtin", 0i64)?),
+                        req_text(doc, "created_at")?, req_text(doc, "environment_kind")?,
+                        opt_text(doc, "base_branch")?, opt_text(doc, "machine_id")?,
+                        opt_text(doc, "service_tier")?,
+                    ]
+                    let _ = db.exec_params("INSERT INTO presets VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", p.view_of())?
+                    total += 1u64
+                }
+                continue
+            },
+        }
+    }
+    let _ = db.exec("COMMIT;")?
+    total
+}
+
+priv fn query_i64(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query(sql)?
+    match rs.cell(0u64, 0u64) {
+        .Some(v) => v.as_i64() ?? -1i64,
+        .None => -1i64,
+    }
+}
+
+priv fn query_str(mut db: bsqlite.Database, sql: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query(sql)?
+    match rs.cell(0u64, 0u64) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+pub fn run_writer(db_path: str, worker: str, count: u64) -> (u64, u64)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { bsqlite.Error, std.sys.IoError } {
+    let db = bsqlite.Database.open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.millis(5000i64))
+    let _ = db.exec("PRAGMA synchronous = FULL;")?
+
+    let committed: u64 = 0u64
+    let retries: u64 = 0u64
+    for seq in 1..=count {
+        let done = false
+        loop (attempt: u64 = 0u64) {
+            if attempt >= 200u64 { break }
+            let ok = try {
+                let p: Vec<bsqlite.OwnedVal> = [
+                    bsqlite.OwnedVal.text(worker.clone()),
+                    bsqlite.OwnedVal.Int(seq.to_i64()),
+                    bsqlite.OwnedVal.text("payload-${worker}-${seq}"),
+                ]
+                let _ = db.exec_params("INSERT INTO stress_log VALUES (?,?,?)", p.view_of())?
+                true
+            } catch {
+                _ => {
+                    retries += 1u64
+                    false
+                },
+            }
+            if ok {
+                done = true
+                break
+            }
+            continue(attempt + 1u64)
+        }
+        if done {
+            committed += 1u64
+            std.sys.Stdio.write_out("COMMITTED $worker $seq\n")?
+        }
+    }
+    (committed, retries)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let cmd = args.get_view(0u64) ?? "help"
+        return try {
+            if cmd == "load" {
+                let src = args.get_cloned(1u64) ?? ""
+                let dst = args.get_cloned(2u64) ?? ""
+                let raw = std.sys.Fs.read(src)?
+                let n = load_jsonl_into_db(raw.view_of(), dst)?
+                std.sys.Stdio.write_out("loaded_rows=$n\n")?
+                0u8
+            } else if cmd == "write" {
+                let db_path = args.get_cloned(1u64) ?? ""
+                let worker = args.get_cloned(2u64) ?? "w1"
+                let count = std.num.parse_u64(args.get_view(3u64) ?? "100") ?? 100u64
+                let (committed, retries) = run_writer(db_path, worker, count)?
+                std.sys.Stdio.write_out("DONE $worker committed=$committed retries=$retries\n")?
+                0u8
+            } else if cmd == "verify" {
+                let db_path = args.get_cloned(1u64) ?? ""
+                let db = bsqlite.Database.open_rw(db_path)?
+                defer bsqlite.Database.close(move db)
+                let ic = query_str(mut db, "PRAGMA integrity_check;")?
+                let jm = query_str(mut db, "PRAGMA journal_mode;")?
+                let n_proj = query_i64(mut db, "SELECT count(*) FROM projects;")?
+                let n_tasks = query_i64(mut db, "SELECT count(*) FROM tasks;")?
+                let n_comments = query_i64(mut db, "SELECT count(*) FROM comments;")?
+                let n_labels = query_i64(mut db, "SELECT count(*) FROM labels;")?
+                let n_tl = query_i64(mut db, "SELECT count(*) FROM task_labels;")?
+                let n_att = query_i64(mut db, "SELECT count(*) FROM attachments;")?
+                let n_ho = query_i64(mut db, "SELECT count(*) FROM handoff_notices;")?
+                let n_sA = query_i64(mut db, "SELECT count(*) FROM stress_log WHERE worker = 'A';")?
+                let n_sB = query_i64(mut db, "SELECT count(*) FROM stress_log WHERE worker = 'B';")?
+                let max_sA = query_i64(mut db, "SELECT coalesce(max(seq), 0) FROM stress_log WHERE worker = 'A';")?
+                let max_sB = query_i64(mut db, "SELECT coalesce(max(seq), 0) FROM stress_log WHERE worker = 'B';")?
+                std.sys.Stdio.write_out(
+                    "integrity=$ic journal=$jm projects=$n_proj tasks=$n_tasks comments=$n_comments labels=$n_labels task_labels=$n_tl attachments=$n_att handoffs=$n_ho stressA=$n_sA(max=$max_sA) stressB=$n_sB(max=$max_sB)\n"
+                )?
+                if ic == "ok" { 0u8 } else { 1u8 }
+            } else {
+                std.sys.Stdio.write_out("usage: proof2_bsqlite load|write|verify ...\n")?
+                0u8
+            }
+        } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("io error ($path): $kind")
+                1u8
+            },
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("json error")
+                1u8
+            },
+            e => {
+                std.sys.Stdio.eprintln("bsqlite error: $e")
+                1u8
+            },
+        }
+    }
+}
+
+test "bsqlite loads synthetic jsonl and passes integrity_check" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bsqlite-proof-")?
+        defer std.r#test.TempDir.close(move dir) ?? ()
+        let db_path = dir.join("test.db")?
+        let sample = r#"{"type":"project","id":"p1","name":"Alpha","prefix":"ALP","next_task_number":2,"color":"blue","folder_id":null,"linked_bb_project_id":null,"created_at":"2026-01-01T00:00:00Z"}
+{"type":"task","id":"t1","project_id":"p1","number":1,"title":"Synth","description":"","status":"todo","priority":"high","due_date":null,"parent_task_id":null,"position":1.0,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}"#
+        let raw = std.bytes.of_str(sample)
+        let n = load_jsonl_into_db(raw.view_of(), db_path)?
+        assert n == 2u64
+        let db = bsqlite.Database.open(db_path)?
+        defer bsqlite.Database.close(move db)
+        assert query_str(mut db, "PRAGMA integrity_check;")? == "ok"
+        assert query_i64(mut db, "SELECT count(*) FROM tasks;")? == 1i64
+    }
+}

@@ -1,0 +1,187 @@
+namespace cohors_spike
+
+priv fn usage() -> str {
+    "cohors_spike — Blood 0.0.25 Phase 1 spike\n\nUsage:\n  cohors_spike list [--data FILE] [--project P] [--status CSV] [--open] [--limit N] [--json]\n  cohors_spike serve [--data FILE] [--port 0] [--project P] [--status CSV] [--open] [--limit N]\n  cohors_spike notify [--wait-ms 3000] [--no-auto-close] [--prove-callback]\n"
+}
+
+priv fn load_tracker(path: str) -> TrackerData
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.json.Bad } {
+    let raw: Vec<u8> = std.sys.Fs.read(path)?
+    parse_jsonl(raw.view_of())?
+}
+
+priv fn parse_common_flags(args: Vec<str>, start: u64) -> (str, u16, ListFilter, bool)
+    needs { std.sys.Env } {
+    let data_path = std.sys.Env.var("HOME_TASKS_DATA") ?? ""
+    let port: u16 = 0u16
+    let project: Option<str> = .None
+    let statuses: Vec<str> = []
+    let limit: u64 = 100u64
+    let as_json = false
+
+    loop (i: u64 = start) {
+        if i >= args.len() { break }
+        let tok = args.get_view(i) ?? ""
+        if tok == "--data" && i + 1u64 < args.len() {
+            data_path = args.get_cloned(i + 1u64) ?? ""
+            continue(i + 2u64)
+        } else if tok == "--port" && i + 1u64 < args.len() {
+            let p = std.num.parse_u64(args.get_view(i + 1u64) ?? "0") ?? 0u64
+            port = std.num.min(p, 65535u64).to_u16()
+            continue(i + 2u64)
+        } else if tok == "--project" && i + 1u64 < args.len() {
+            project = args.get_cloned(i + 1u64)
+            continue(i + 2u64)
+        } else if tok == "--status" && i + 1u64 < args.len() {
+            statuses = parse_status_csv(args.get_view(i + 1u64) ?? "")
+            continue(i + 2u64)
+        } else if tok == "--open" {
+            statuses = ["todo", "in_progress", "in_review"]
+            continue(i + 1u64)
+        } else if tok == "--limit" && i + 1u64 < args.len() {
+            limit = std.num.parse_u64(args.get_view(i + 1u64) ?? "100") ?? 100u64
+            continue(i + 2u64)
+        } else if tok == "--json" {
+            as_json = true
+            continue(i + 1u64)
+        } else {
+            continue(i + 1u64)
+        }
+    }
+
+    (data_path, port, ListFilter { project, statuses, limit }, as_json)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, NotifyDbus } {
+        let args = std.os.args()
+        if args.is_empty() {
+            std.sys.Stdio.write_out(usage()) ?? ()
+            return 0u8
+        }
+        let cmd = args.get_view(0u64) ?? "help"
+        if cmd == "help" || cmd == "--help" || cmd == "-h" {
+            std.sys.Stdio.write_out(usage()) ?? ()
+            return 0u8
+        }
+
+        if cmd == "list" {
+            let (data_path, _port, filter, as_json) = parse_common_flags(args, 1u64)
+            if data_path.is_empty() {
+                std.sys.Stdio.eprintln("error: pass --data /path/to/tracker.jsonl")
+                return 2u8
+            }
+            return try {
+                let data = load_tracker(data_path)?
+                let tasks = list_tasks(data, filter)
+                if as_json {
+                    let body = std.json.encode(tasks)
+                    std.sys.Stdio.write_out("$body\n")?
+                } else {
+                    let body = format_list(tasks)
+                    std.sys.Stdio.write_out("$body\n")?
+                }
+                0u8
+            } catch {
+                std.sys.IoError { path, kind } => {
+                    std.sys.Stdio.eprintln("io error ($path): $kind")
+                    1u8
+                },
+                std.json.Bad { .. } => {
+                    std.sys.Stdio.eprintln("json parse error")
+                    1u8
+                },
+            }
+        }
+
+        if cmd == "serve" {
+            let (data_path, port, filter, _as_json) = parse_common_flags(args, 1u64)
+            if data_path.is_empty() {
+                std.sys.Stdio.eprintln("error: pass --data /path/to/tracker.jsonl")
+                return 2u8
+            }
+            return try {
+                let data = load_tracker(data_path)?
+                serve_tasks(data, port, filter)?
+                0u8
+            } catch {
+                std.sys.IoError { path, kind } => {
+                    std.sys.Stdio.eprintln("io error ($path): $kind")
+                    1u8
+                },
+                std.json.Bad { .. } => {
+                    std.sys.Stdio.eprintln("json parse error")
+                    1u8
+                },
+                e => {
+                    std.sys.Stdio.eprintln("route conflict: $e")
+                    1u8
+                },
+            }
+        }
+
+        if cmd == "notify" {
+            let wait_ms: i32 = 3000i32
+            let auto_close = true
+            let prove = false
+            loop (i: u64 = 1u64) {
+                if i >= args.len() { break }
+                let tok = args.get_view(i) ?? ""
+                if tok == "--wait-ms" && i + 1u64 < args.len() {
+                    let n = std.num.parse_u64(args.get_view(i + 1u64) ?? "3000") ?? 3000u64
+                    wait_ms = std.num.min(n, 30000u64).to_i32()
+                    continue(i + 2u64)
+                } else if tok == "--no-auto-close" {
+                    auto_close = false
+                    continue(i + 1u64)
+                } else if tok == "--prove-callback" {
+                    prove = true
+                    continue(i + 1u64)
+                } else {
+                    continue(i + 1u64)
+                }
+            }
+
+            return try {
+                let outcome = send_desktop_notification(NotificationSpec {
+                    summary: "Cohors Blood Spike (HOM-39)",
+                    body: "Phase 1 test notification — click Approve or ignore (auto-closes)",
+                    action_key: "approve",
+                    action_label: "Approve",
+                    expire_ms: 4000i32,
+                    wait_ms,
+                    auto_close,
+                })?
+                std.sys.Stdio.write_out("desktop_notification: $outcome\n")?
+                if outcome is .ActionInvoked { id, action_key } {
+                    let dec = dispatch_action(id, action_key)
+                    std.sys.Stdio.write_out("dispatched: $dec\n")?
+                }
+                if prove {
+                    let proof = prove_dbus_callback(4242u32, "approve")?
+                    std.sys.Stdio.write_out("callback_proof: $proof\n")?
+                    if proof is .ActionInvoked { id, action_key } {
+                        let dec = dispatch_action(id, action_key)
+                        std.sys.Stdio.write_out("callback_dispatched: $dec\n")?
+                    } else {
+                        return 1u8
+                    }
+                }
+                0u8
+            } catch {
+                std.sys.IoError { path, kind } => {
+                    std.sys.Stdio.eprintln("io error ($path): $kind")
+                    1u8
+                },
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("malformed cstring")
+                    1u8
+                },
+            }
+        }
+
+        std.sys.Stdio.eprintln("error: unknown command '$cmd'")
+        2u8
+    }
+}

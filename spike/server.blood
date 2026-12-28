@@ -1,0 +1,94 @@
+namespace cohors_spike
+
+@derive(std.Json)
+pub struct HealthReply {
+    pub ok: bool,
+    pub service: str,
+}
+
+pub fn parse_status_csv(csv: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in csv.split(",") {
+        let trimmed = part.trim()
+        if !trimmed.is_empty() {
+            out.push(trimmed)
+        }
+    }
+    out
+}
+
+priv fn query_param(q: str, want: str) -> Option<str> {
+    if q.is_empty() { return .None }
+    for pair in q.split("&") {
+        let eq = try { pair.find("=")? } catch { std.NotFound {} => continue }
+        let k: view str = pair[0..eq]
+        if k == want {
+            let v: view str = pair[(eq + 1u64)..pair.len()]
+            return .Some(v.to_owned())
+        }
+    }
+    .None
+}
+
+pub layer SpikeHttpApp(data: TrackerData, default_filter: ListFilter): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 0u32)?
+        b.add(.Get, "/tasks", 1u32)?
+        b.add(.Get, "/api/tasks", 2u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) {
+            return answer
+        }
+        let q = http.query_text(req.rx.view_of(), req.head)
+        let filter = ListFilter {
+            project: match query_param(q, "project") {
+                .Some(p) => .Some(p),
+                .None => default_filter.project.clone(),
+            },
+            statuses: match query_param(q, "status") {
+                .Some(csv) => parse_status_csv(csv),
+                .None => default_filter.statuses.clone(),
+            },
+            limit: match query_param(q, "limit") {
+                .Some(raw_lim) => std.num.parse_u64(raw_lim) ?? default_filter.limit,
+                .None => default_filter.limit,
+            },
+        }
+        match req.route_id {
+            0u32 => http.Response.json(200u16, HealthReply { ok: true, service: "cohors-spike" }),
+            1u32 => {
+                let tasks = list_tasks(data, filter)
+                if query_param(q, "format") is .Some(fmt) && fmt == "json" {
+                    http.Response.json(200u16, tasks)
+                } else {
+                    let body = format_list(tasks)
+                    let out = std.bytes.Bytes.with_capacity(body.len() + 1u64)
+                    out.push_str(body)
+                    out.push_byte('\n')
+                    http.Response.text(200u16, out.to_str() ?? "")
+                }
+            },
+            2u32 => {
+                let tasks = list_tasks(data, filter)
+                http.Response.json(200u16, tasks)
+            },
+            _ => http.Response.text(404u16, "not found\n"),
+        }
+    }
+}
+
+pub fn serve_tasks(data: TrackerData, port: u16, filter: ListFilter)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError, http.RouteConflict } {
+    provide { SpikeHttpApp(data, filter) } {
+        let listener = http.listen(port)?
+        defer std.sys.Net.close_quiet(move listener)
+        let actual_port = std.sys.Net.local_port(listener)?
+        std.sys.Stdio.write_out("http://127.0.0.1:$actual_port\n")?
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer { signals.close() ?? () }
+        http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+    }
+}

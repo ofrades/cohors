@@ -1,0 +1,102 @@
+namespace cohors_spike
+
+priv fn sample_jsonl() -> str {
+    let lines: Vec<str> = [
+        r#"{"type":"project","id":"p_alpha","name":"Alpha Project","prefix":"ALP","next_task_number":4,"color":"blue","folder_id":null,"linked_bb_project_id":null,"created_at":"2026-01-01T00:00:00.000Z"}"#,
+        r#"{"type":"project","id":"p_beta","name":"Beta Service","prefix":"BET","next_task_number":2,"color":"green","folder_id":null,"linked_bb_project_id":null,"created_at":"2026-01-01T00:00:00.000Z"}"#,
+        r#"{"type":"label","id":"l_bug","project_id":"p_alpha","name":"bug","color":"red"}"#,
+        r#"{"type":"label","id":"l_api","project_id":"p_alpha","name":"API","color":"purple"}"#,
+        r#"{"type":"task","id":"t1","project_id":"p_alpha","number":1,"title":"Build   compact\tparser for synthetic fixtures","description":"","status":"todo","priority":"high","due_date":null,"parent_task_id":null,"position":2.0,"created_at":"2026-01-02T10:00:00.000Z","updated_at":"2026-01-03T12:34:56.000Z"}"#,
+        r#"{"type":"task","id":"t2","project_id":"p_alpha","number":2,"title":"Ação de revisão muito longa com acentos portugueses para testar o limite exato de cinquenta e seis caracteres","description":"","status":"in_progress","priority":"urgent","due_date":null,"parent_task_id":null,"position":1.5,"created_at":"2026-01-02T10:00:00.000Z","updated_at":"2026-01-04T08:00:00.000Z"}"#,
+        r#"{"type":"task","id":"t3","project_id":"p_alpha","number":3,"title":"Finished archival task","description":"","status":"done","priority":"low","due_date":null,"parent_task_id":null,"position":1.0,"created_at":"2026-01-01T00:00:00.000Z","updated_at":"2026-01-05T00:00:00.000Z"}"#,
+        r#"{"type":"task","id":"t4","project_id":"p_beta","number":1,"title":"Review HTTP health endpoint","description":"","status":"in_review","priority":"medium","due_date":null,"parent_task_id":null,"position":0.5,"created_at":"2026-01-02T00:00:00.000Z","updated_at":"2026-01-06T09:15:00.000Z"}"#,
+        r#"{"type":"task_label","task_id":"t1","label_id":"l_bug"}"#,
+        r#"{"type":"task_label","task_id":"t1","label_id":"l_api"}"#,
+        r#"{"type":"comment","id":"c1","task_id":"t2","kind":"agent","author_name":"scout","preset_name":null,"thread_id":null,"body":"Spec: synthetic test","notified_count":0,"created_at":"2026-01-04T08:01:00.000Z"}"#,
+        r#"{"type":"comment","id":"c2","task_id":"t2","kind":"system","author_name":"sys","preset_name":null,"thread_id":null,"body":"Contract: synthetic test","notified_count":0,"created_at":"2026-01-04T08:02:00.000Z"}"#,
+    ]
+    std.text.join(lines, "\n")
+}
+
+test "parse and sort tasks matching home-tasks list order" {
+    let raw = std.bytes.of_str(sample_jsonl())
+    let data = parse_jsonl(raw.view_of())?
+    let all_tasks = list_tasks(data, ListFilter {})
+    assert all_tasks.len() == 4u64
+    // ALP comes before BET; within ALP: in_progress (t2), todo (t1), done (t3)
+    assert all_tasks[0u64].key == "ALP-2"
+    assert all_tasks[0u64].comment_count == 2u64
+    assert all_tasks[1u64].key == "ALP-1"
+    // COLLATE NOCASE sorts "API" before "bug"
+    assert all_tasks[1u64].labels.len() == 2u64
+    assert all_tasks[1u64].labels[0u64] == "API"
+    assert all_tasks[1u64].labels[1u64] == "bug"
+    assert all_tasks[2u64].key == "ALP-3"
+    assert all_tasks[3u64].key == "BET-1"
+}
+
+test "status filter selects open tasks only" {
+    let raw = std.bytes.of_str(sample_jsonl())
+    let data = parse_jsonl(raw.view_of())?
+    let open_tasks = list_tasks(data, ListFilter {
+        statuses: ["todo", "in_progress", "in_review"],
+    })
+    assert open_tasks.len() == 3u64
+    assert open_tasks[0u64].key == "ALP-2"
+    assert open_tasks[1u64].key == "ALP-1"
+    assert open_tasks[2u64].key == "BET-1"
+}
+
+test "unicode truncation and whitespace collapse match JS 56-unit width" {
+    let collapsed = truncate_title("  hello\t\n  world  ", 56u64)
+    assert collapsed == "hello world"
+
+    let accented = "Ação de revisão muito longa com acentos portugueses para testar o limite exato"
+    let cut = truncate_title(accented, 56u64)
+    assert utf16_len(cut) == 56u64
+    assert cut.ends_with("…")
+}
+
+test "empty task list formats as No tasks." {
+    assert format_list([]) == "No tasks."
+}
+
+test "format_list builds header, U+2500 divider, and aligned columns" {
+    let raw = std.bytes.of_str(sample_jsonl())
+    let data = parse_jsonl(raw.view_of())?
+    let open_tasks = list_tasks(data, ListFilter {
+        project: .Some("bet"),
+        statuses: ["in_review"],
+    })
+    let table = format_list(open_tasks)
+    let lines = table.lines()
+    assert lines.len() == 3u64
+    assert lines[0u64].starts_with("KEY    STATUS     PRIORITY  TITLE")
+    assert lines[1u64].starts_with("─────  ─────────  ────────")
+    assert lines[2u64].contains("BET-1  in_review  medium    Review HTTP health endpoint  -       0         2026-01-06")
+}
+
+test "http loopback serves health, plain tasks table, and json api" {
+    let raw = std.bytes.of_str(sample_jsonl())
+    let data = parse_jsonl(raw.view_of())?
+    provide { SpikeHttpApp(data, ListFilter { statuses: ["todo", "in_progress", "in_review"] }) } {
+        let r_health = http.call(.Get, "/health")
+        assert r_health.status == 200u16
+
+        let r_tasks = http.call(.Get, "/tasks")
+        assert r_tasks.status == 200u16
+
+        let r_json = http.call(.Get, "/api/tasks?project=BET")
+        assert r_json.status == 200u16
+
+        let r_miss = http.call(.Get, "/nope")
+        assert r_miss.status == 404u16
+    }
+}
+
+test "notification action dispatcher routes callbacks" {
+    assert dispatch_action(7u32, "default") == ActionDecision.OpenBoard { id: 7u32 }
+    assert dispatch_action(7u32, "approve") == ActionDecision.Approve { id: 7u32 }
+    assert dispatch_action(7u32, "hold") == ActionDecision.Hold { id: 7u32 }
+    assert dispatch_action(7u32, "other") == ActionDecision.Unknown { id: 7u32, key: "other" }
+}

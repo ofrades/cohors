@@ -1,0 +1,23 @@
+Package {
+    name: "cohors_spike"
+    entry: "cohors_spike.main"
+    toolchain: "0.0.25"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "cohors_notify_send_and_wait",
+            "cohors_notify_prove_callback"
+        ]
+        linux: Link {
+            c_sources: ["c/notify_sdbus.c"]
+            libs: ["systemd"]
+        }
+    }
+}

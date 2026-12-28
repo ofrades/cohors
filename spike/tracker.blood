@@ -1,0 +1,431 @@
+namespace cohors_spike
+
+@derive(std.Json, Eq, Show)
+pub struct TaskSummary {
+    pub key: str,
+    pub id: str,
+    pub project: str,
+    pub project_name: str,
+    pub number: u64,
+    pub title: str,
+    pub status: str,
+    pub priority: str,
+    pub labels: Vec<str>,
+    pub comment_count: u64,
+    pub updated_at: str,
+}
+
+pub struct Project {
+    pub id: str,
+    pub name: str,
+    pub prefix: str,
+}
+
+pub struct TaskRecord {
+    pub id: str,
+    pub project_id: str,
+    pub number: u64,
+    pub title: str,
+    pub status: str,
+    pub priority: str,
+    pub position: f64,
+    pub updated_at: str,
+}
+
+pub struct LabelRecord {
+    pub id: str,
+    pub name: str,
+}
+
+pub struct TrackerData {
+    pub projects: Map<str, Project>,
+    pub tasks: Vec<TaskRecord>,
+    pub labels: Map<str, LabelRecord>,
+    pub task_labels: Map<str, Vec<str>>,
+    pub comment_counts: Map<str, u64>,
+}
+
+pub struct ListFilter {
+    pub project: Option<str> = .None,
+    pub statuses: Vec<str> = [],
+    pub limit: u64 = 100u64,
+}
+
+pub fn parse_jsonl(raw: [u8]) -> TrackerData fails { std.json.Bad } {
+    let projects: Map<str, Project> = Map.new()
+    let tasks: Vec<TaskRecord> = []
+    let labels: Map<str, LabelRecord> = Map.new()
+    let task_labels: Map<str, Vec<str>> = Map.new()
+    let comment_counts: Map<str, u64> = Map.new()
+
+    let cur = std.json.Cursor.new(raw)
+    loop {
+        match cur.next_doc()? {
+            .None => break,
+            .Some(doc) => {
+                let rec_type = doc.str_or("type", "")?
+                if rec_type == "project" {
+                    let id = doc.str_or("id", "")?
+                    let name = doc.str_or("name", "")?
+                    let prefix = doc.str_or("prefix", "")?
+                    if !id.is_empty() {
+                        projects.insert(id.clone(), Project { id, name, prefix })
+                    }
+                } else if rec_type == "task" {
+                    let id = doc.str_or("id", "")?
+                    let project_id = doc.str_or("project_id", "")?
+                    let number = doc.u64_or("number", 0u64)?
+                    let title = doc.str_or("title", "")?
+                    let status = doc.str_or("status", "")?
+                    let priority = doc.str_or("priority", "none")?
+                    let position = doc.f64_or("position", 0.0)?
+                    let updated_at = doc.str_or("updated_at", "")?
+                    if !id.is_empty() {
+                        tasks.push(TaskRecord {
+                            id,
+                            project_id,
+                            number,
+                            title,
+                            status,
+                            priority,
+                            position,
+                            updated_at,
+                        })
+                    }
+                } else if rec_type == "label" {
+                    let id = doc.str_or("id", "")?
+                    let name = doc.str_or("name", "")?
+                    if !id.is_empty() {
+                        labels.insert(id.clone(), LabelRecord { id, name })
+                    }
+                } else if rec_type == "task_label" {
+                    let task_id = doc.str_or("task_id", "")?
+                    let label_id = doc.str_or("label_id", "")?
+                    if !task_id.is_empty() && !label_id.is_empty() {
+                        let existing: Vec<str> = task_labels.remove(task_id) ?? []
+                        existing.push(label_id)
+                        task_labels.insert(task_id, move existing)
+                    }
+                } else if rec_type == "comment" {
+                    let task_id = doc.str_or("task_id", "")?
+                    if !task_id.is_empty() {
+                        let prev = comment_counts.lookup(task_id) ?? 0u64
+                        comment_counts.insert(task_id, prev + 1u64)
+                    }
+                }
+                continue
+            },
+        }
+    }
+
+    TrackerData {
+        projects,
+        tasks,
+        labels,
+        task_labels,
+        comment_counts,
+    }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+pub fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cmp_ascii_nocase(a: str, b: str) -> Ordering {
+    let min_len = std.num.min(a.len(), b.len())
+    for i in 0..min_len {
+        let ca = ascii_lower_byte(a.byte(i))
+        let cb = ascii_lower_byte(b.byte(i))
+        if ca < cb { return Ordering.Less }
+        if ca > cb { return Ordering.Greater }
+    }
+    if a.len() < b.len() { return Ordering.Less }
+    if a.len() > b.len() { return Ordering.Greater }
+    Ordering.Equal
+}
+
+priv fn cmp_str_bytes(a: str, b: str) -> Ordering {
+    let min_len = std.num.min(a.len(), b.len())
+    for i in 0..min_len {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca < cb { return Ordering.Less }
+        if ca > cb { return Ordering.Greater }
+    }
+    if a.len() < b.len() { return Ordering.Less }
+    if a.len() > b.len() { return Ordering.Greater }
+    Ordering.Equal
+}
+
+priv fn status_rank(status: str) -> u64 {
+    if status == "in_progress" { 0u64 }
+    else if status == "in_review" { 1u64 }
+    else if status == "todo" { 2u64 }
+    else if status == "backlog" { 3u64 }
+    else if status == "done" { 4u64 }
+    else { 5u64 }
+}
+
+priv struct SortableTask {
+    prefix: str,
+    project_name: str,
+    task_idx: u64,
+    status_ord: u64,
+    position: f64,
+    number: u64,
+}
+
+priv fn cmp_f64(a: f64, b: f64) -> Ordering {
+    if a < b { Ordering.Less }
+    else if a > b { Ordering.Greater }
+    else { Ordering.Equal }
+}
+
+pub fn list_tasks(data: TrackerData, filter: ListFilter) -> Vec<TaskSummary> {
+    let matched: Vec<SortableTask> = []
+
+    for i in 0..data.tasks.len() {
+        let .Some(t) = data.tasks.get_view(i) else { continue }
+        let .Some(proj) = data.projects.get_view(t.project_id) else { continue }
+
+        if filter.project is .Some(req_proj) {
+            if !ascii_eq_ignore_case(proj.prefix, req_proj) {
+                continue
+            }
+        }
+
+        if !filter.statuses.is_empty() {
+            let ok = for s in filter.statuses {
+                if s == t.status { break true }
+            } else {
+                false
+            }
+            if !ok { continue }
+        }
+
+        matched.push(SortableTask {
+            prefix: proj.prefix.clone(),
+            project_name: proj.name.clone(),
+            task_idx: i,
+            status_ord: status_rank(t.status),
+            position: t.position,
+            number: t.number,
+        })
+    }
+
+    matched.sort_by({ (a: SortableTask, b: SortableTask) -> Ordering =>
+        let c1 = cmp_str_bytes(a.prefix, b.prefix)
+        if c1 != Ordering.Equal { return c1 }
+        if a.status_ord < b.status_ord { return Ordering.Less }
+        if a.status_ord > b.status_ord { return Ordering.Greater }
+        let c3 = cmp_f64(a.position, b.position)
+        if c3 != Ordering.Equal { return c3 }
+        if a.number < b.number { Ordering.Less }
+        else if a.number > b.number { Ordering.Greater }
+        else { Ordering.Equal }
+    })
+
+    let capped = std.num.clamp(filter.limit, 1u64, 500u64)
+    let take_n = std.num.min(matched.len(), capped)
+    let out: Vec<TaskSummary> = Vec.with_capacity(take_n)
+
+    for j in 0..take_n {
+        let .Some(st) = matched.get_view(j) else { continue }
+        let .Some(t) = data.tasks.get_view(st.task_idx) else { continue }
+
+        let label_names: Vec<str> = []
+        if data.task_labels.get_view(t.id) is .Some(lids) {
+            for lid in lids {
+                if data.labels.get_view(lid) is .Some(lbl) {
+                    label_names.push(lbl.name.clone())
+                }
+            }
+        }
+        label_names.sort_by({ (a: str, b: str) -> Ordering =>
+            let c = cmp_ascii_nocase(a, b)
+            if c != Ordering.Equal { c } else { cmp_str_bytes(a, b) }
+        })
+
+        let comments = data.comment_counts.lookup(t.id) ?? 0u64
+        out.push(TaskSummary {
+            key: "${st.prefix}-${t.number}",
+            id: t.id.clone(),
+            project: st.prefix.clone(),
+            project_name: st.project_name.clone(),
+            number: t.number,
+            title: t.title.clone(),
+            status: t.status.clone(),
+            priority: t.priority.clone(),
+            labels: move label_names,
+            comment_count: comments,
+            updated_at: t.updated_at.clone(),
+        })
+    }
+
+    out
+}
+
+priv fn is_js_whitespace(cp: u32) -> bool {
+    cp == 0x09u32 || cp == 0x0Au32 || cp == 0x0Bu32 || cp == 0x0Cu32 || cp == 0x0Du32
+        || cp == 0x20u32 || cp == 0xA0u32 || cp == 0xFEFFu32
+        || (cp >= 0x2000u32 && cp <= 0x200Au32)
+        || cp == 0x2028u32 || cp == 0x2029u32 || cp == 0x202Fu32 || cp == 0x205Fu32 || cp == 0x3000u32
+}
+
+pub fn utf16_len(s: str) -> u64 {
+    let n: u64 = 0u64
+    for cp in s.chars() {
+        n += if cp > 0xFFFFu32 { 2u64 } else { 1u64 }
+    }
+    n
+}
+
+priv fn push_char_utf8(mut buf: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        buf.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        buf.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        buf.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        buf.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+pub fn truncate_title(value: str, width: u64) -> str {
+    let collapsed = std.bytes.Bytes.with_capacity(value.len())
+    let in_ws = false
+    let started = false
+    for cp in value.chars() {
+        if is_js_whitespace(cp) {
+            if started { in_ws = true }
+        } else {
+            if in_ws {
+                collapsed.push_byte(' ')
+                in_ws = false
+            }
+            started = true
+            push_char_utf8(mut collapsed, cp)
+        }
+    }
+    let one_line = collapsed.to_str() ?? ""
+    if utf16_len(one_line) <= width {
+        return one_line
+    }
+    let keep = if width > 0u64 { width - 1u64 } else { 0u64 }
+    let out = std.bytes.Bytes.with_capacity(one_line.len() + 3u64)
+    let used: u64 = 0u64
+    for cp in one_line.chars() {
+        let u16s = if cp > 0xFFFFu32 { 2u64 } else { 1u64 }
+        if used + u16s > keep { break }
+        push_char_utf8(mut out, cp)
+        used += u16s
+    }
+    out.push_str("…")
+    out.to_str() ?? ""
+}
+
+priv fn slice_date10(iso: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(10u64)
+    let count: u64 = 0u64
+    for cp in iso.chars() {
+        if count >= 10u64 { break }
+        push_char_utf8(mut out, cp)
+        count += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn trim_end_spaces(s: str) -> str {
+    let end = s.len()
+    loop (e: u64 = end) {
+        if e == 0u64 { break "" }
+        let b = s.byte(e - 1u64)
+        if b == ' ' || b == '\t' { continue(e - 1u64) }
+        break s[0..e].clone()
+    }
+}
+
+priv fn format_row_line(cells: Vec<str>, widths: Vec<u64>) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..cells.len() {
+        if i > 0u64 { b.push_str("  ") }
+        let cell = cells.get_view(i) ?? ""
+        let w = widths.get_view(i) ?? 0u64
+        b.push_str(cell)
+        let clen = utf16_len(cell)
+        if w > clen {
+            for _ in 0..(w - clen) {
+                b.push_byte(' ')
+            }
+        }
+    }
+    let line = b.to_str() ?? ""
+    trim_end_spaces(line)
+}
+
+pub fn format_list(tasks: Vec<TaskSummary>) -> str {
+    if tasks.is_empty() { return "No tasks." }
+
+    let headers: Vec<str> = ["KEY", "STATUS", "PRIORITY", "TITLE", "LABELS", "COMMENTS", "UPDATED"]
+    let rows: Vec<Vec<str>> = Vec.with_capacity(tasks.len())
+    let widths: Vec<u64> = []
+    for h in headers {
+        widths.push(utf16_len(h))
+    }
+
+    for t in tasks {
+        let lbls = if t.labels.is_empty() { "-" } else { std.text.join(t.labels, ", ") }
+        let row: Vec<str> = [
+            t.key.clone(),
+            t.status.clone(),
+            t.priority.clone(),
+            truncate_title(t.title, 56u64),
+            lbls,
+            "${t.comment_count}",
+            slice_date10(t.updated_at),
+        ]
+        for idx in 0..row.len() {
+            let clen = utf16_len(row.get_view(idx) ?? "")
+            if clen > widths[idx] {
+                widths[idx] = clen
+            }
+        }
+        rows.push(move row)
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str(format_row_line(headers, widths))
+    out.push_byte('\n')
+
+    let sep_cells: Vec<str> = Vec.with_capacity(widths.len())
+    for w in widths {
+        let sb = std.bytes.Bytes.with_capacity(w * 3u64)
+        for _ in 0..w { sb.push_str("─") }
+        sep_cells.push(sb.to_str() ?? "")
+    }
+    out.push_str(format_row_line(sep_cells, widths))
+
+    for row in rows {
+        out.push_byte('\n')
+        out.push_str(format_row_line(row, widths))
+    }
+
+    out.to_str() ?? ""
+}

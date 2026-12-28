@@ -1,0 +1,136 @@
+namespace cohors_spike
+
+extern service NotifyDbus {
+    fn send_and_wait(
+        app_name: std.ffi.CStr,
+        summary: std.ffi.CStr,
+        body: std.ffi.CStr,
+        action_key: std.ffi.CStr,
+        action_label: std.ffi.CStr,
+        expire_ms: i32,
+        wait_ms: i32,
+        auto_close: i32,
+        mut out_id: u32,
+        mut out_close_reason: u32,
+        @ptr mut out_action_buf: [u8],
+        out_action_cap: std.ffi.CSize,
+        mut out_action_len: std.ffi.CSize,
+    ) -> i32 = "cohors_notify_send_and_wait"
+
+    fn prove_callback(
+        test_id: u32,
+        test_key: std.ffi.CStr,
+        @ptr mut out_action_buf: [u8],
+        out_action_cap: std.ffi.CSize,
+        mut out_action_len: std.ffi.CSize,
+    ) -> i32 = "cohors_notify_prove_callback"
+}
+
+@derive(Eq, Show)
+pub enum NotifyOutcome {
+    ActionInvoked { id: u32, action_key: str },
+    Closed { id: u32, reason: u32 },
+    TimedOut { id: u32 },
+    BusError { code: i32 },
+}
+
+@derive(Eq, Show)
+pub enum ActionDecision {
+    OpenBoard { id: u32 },
+    Approve { id: u32 },
+    Hold { id: u32 },
+    Unknown { id: u32, key: str },
+}
+
+pub fn dispatch_action(id: u32, key: str) -> ActionDecision {
+    if key == "default" || key == "open" {
+        .OpenBoard { id }
+    } else if key == "approve" {
+        .Approve { id }
+    } else if key == "hold" {
+        .Hold { id }
+    } else {
+        .Unknown { id, key: key.clone() }
+    }
+}
+
+pub struct NotificationSpec {
+    pub summary: str,
+    pub body: str,
+    pub action_key: str,
+    pub action_label: str,
+    pub expire_ms: i32 = 4000i32,
+    pub wait_ms: i32 = 3000i32,
+    pub auto_close: bool = true,
+}
+
+pub fn send_desktop_notification(spec: NotificationSpec) -> NotifyOutcome
+    needs { NotifyDbus }
+    fails { std.Malformed } {
+    provide { std.mem.Arena } {
+        let c_app = std.ffi.CStr.from_str("Cohors")?
+        let c_summary = std.ffi.CStr.from_str(spec.summary)?
+        let c_body = std.ffi.CStr.from_str(spec.body)?
+        let c_key = std.ffi.CStr.from_str(spec.action_key)?
+        let c_label = std.ffi.CStr.from_str(spec.action_label)?
+
+        let out_id: u32 = 0u32
+        let out_reason: u32 = 0u32
+        let buf: Vec<u8> = Vec.filled(128u64, 0u8)
+        let out_len = std.ffi.CSize.from_u64(0u64)
+
+        let rc = NotifyDbus.send_and_wait(
+            c_app,
+            c_summary,
+            c_body,
+            c_key,
+            c_label,
+            spec.expire_ms,
+            spec.wait_ms,
+            if spec.auto_close { 1i32 } else { 0i32 },
+            mut out_id,
+            mut out_reason,
+            mut buf.items.slice_mut(0u64, 128u64),
+            std.ffi.CSize.from_u64(128u64),
+            mut out_len,
+        )
+
+        if rc == 1i32 {
+            let n = std.num.min(out_len.to_u64(), 128u64)
+            let key = std.text.from_utf8_slice(buf.view_of()[0..n]) ?? ""
+            .ActionInvoked { id: out_id, action_key: key }
+        } else if rc == 2i32 {
+            .Closed { id: out_id, reason: out_reason }
+        } else if rc == 3i32 {
+            .TimedOut { id: out_id }
+        } else {
+            .BusError { code: rc }
+        }
+    }
+}
+
+pub fn prove_dbus_callback(test_id: u32, test_key: str) -> NotifyOutcome
+    needs { NotifyDbus }
+    fails { std.Malformed } {
+    provide { std.mem.Arena } {
+        let c_key = std.ffi.CStr.from_str(test_key)?
+        let buf: Vec<u8> = Vec.filled(128u64, 0u8)
+        let out_len = std.ffi.CSize.from_u64(0u64)
+        let rc = NotifyDbus.prove_callback(
+            test_id,
+            c_key,
+            mut buf.items.slice_mut(0u64, 128u64),
+            std.ffi.CSize.from_u64(128u64),
+            mut out_len,
+        )
+        if rc == 1i32 {
+            let n = std.num.min(out_len.to_u64(), 128u64)
+            let key = std.text.from_utf8_slice(buf.view_of()[0..n]) ?? ""
+            .ActionInvoked { id: test_id, action_key: key }
+        } else if rc == 0i32 {
+            .TimedOut { id: test_id }
+        } else {
+            .BusError { code: rc }
+        }
+    }
+}

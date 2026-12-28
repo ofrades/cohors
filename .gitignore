@@ -37,3 +37,10 @@ cos/routing/model-routing.state.json
 inbox/node_modules/
 inbox/.wrangler/
 inbox/.mf/
+
+# Pinned Blood toolchain & spike build artifacts
+.toolchain/
+spike/build/
+spike/.blood-db/
+spike/tmp/
+

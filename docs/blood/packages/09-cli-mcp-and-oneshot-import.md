@@ -29,8 +29,8 @@ Assemble:
 
 - `cohors/workspace.blood` (add `"cmd/*"`, `"tools/*"` to `members` + root `grants` for `http`/`mcp`)
 - `cohors/cmd/cohors/package.blood` (`name: "cohors"`, `entry: "cohors.main"`, deps: `cohors_*` + `mcp` + `mcp.stdio`)
-- `cohors/cmd/cohors/main.blood` (clean CLI router with strict per-command `ALLOWED_FLAGS`: `task`, `overview`, `board`, `counts`, `project`, `label`, `dux`, `run`, `inbox`, `feedback`, `config`, `serve`, `open`, `init`, `backup`, `mcp`, `help`)
-- `cohors/cmd/cohors/mcp_server.blood` (`cohors mcp [--read-only]` on `pkg/mcp` + `pkg/mcp/stdio`, attach-to-`ctl.sock` or short-lived WAL read)
+- `cohors/cmd/cohors/main.blood` (clean CLI router with strict per-command `ALLOWED_FLAGS`: `peer`, `conflict`, `task`, `overview`, `board`, `counts`, `project`, `label`, `dux`, `run`, `inbox`, `feedback`, `config`, `serve`, `open`, `init`, `backup`, `mcp`, `help`)
+- `cohors/cmd/cohors/mcp_server.blood` (`cohors mcp [--read-only]` on `pkg/mcp` + `pkg/mcp/stdio`, attach to `ctl.sock` only, including read-only requests)
 - `cohors/cmd/cohors/cli_tests.blood`
 - `cohors/tools/import_legacy/package.blood`, `main.blood`, `import_tests.blood` (standalone throwaway importer binary `cohors-import-legacy`, deleted post-switch!)
 
@@ -46,8 +46,10 @@ Matches `PLAN.md` §2 table 1:1 with strict unknown-flag refusal (exit `1` + all
 - `cohors inbox ask|list|show|resolve|wait` (Rex decision inbox; `resolve` refuses agent shells!)
 - `cohors feedback status|show|pull|triage|reply`
 - `cohors config onboarding pending|clear` · `cohors config models`
-- `cohors serve [--port 4680] [--open] [--tailscale]` · `cohors open [KEY]` · `cohors init` · `cohors backup <PATH>` · `cohors mcp [--read-only]`
-- **Service only:** every command goes through `$XDG_RUNTIME_DIR/cohors/ctl.sock`. Only the service opens `cohors.db`. Two processes opening it at the same moment fail with `Error.Busy` at once: `set_busy_timeout` does not cover the open itself (dux check, 28 Dec: about half of 16 tries had at least one refused; no data was harmed). If the socket does not answer, start `cohors.service` with `systemctl --user start`, wait up to 5 s, retry once, then exit 1 with one clear line. Test: 50 commands started at the same time all succeed, also when the service was stopped before.
+- `cohors serve [--port 4680] [--peer-port 4682] [--open] [--local-only]` · `cohors open [KEY]` · `cohors init` · `cohors backup <PATH>` · `cohors mcp [--read-only]`
+- `cohors peer add NODE [--web]`, `cohors peer remove NODE` and `cohors peer status` per [08a](08a-tailnet-peers.md). Owner-only mutations on the desktop, no agent or MCP administration. Resolve NODE to a verified stable node ID. Show unconfirmed counts, stalled origins, missing content, revocations and retention warnings.
+- `cohors conflict list` and `cohors conflict resolve ID --heads SET --choice VALUE` expose the same choices as the web UI. Include permanent IDs, qualified keys, home and workspace in JSON. Reject ambiguous lookups. Report pending, accepted and refused distinctly. Reuse stable submission IDs across retries.
+- **Service only:** every client command goes through `$XDG_RUNTIME_DIR/cohors/ctl.sock`. Only the service opens `cohors.db`. Two processes opening it at the same moment fail with `Error.Busy` at once: `set_busy_timeout` does not cover the open itself (dux check, 28 Dec: about half of 16 tries had at least one refused; no data was harmed). If the socket does not answer, start the configured service with `systemctl --user start`, wait up to 5 s, retry once, then exit 1 with one clear line. Never fall back to file access or activate the live unit from an isolated profile. Test: 50 commands started at the same time all succeed, also when the service was stopped before.
 
 ### 2. Stdio MCP (`cohors mcp`)
 Built on `pkg/mcp` + `pkg/mcp/stdio` (supporting `2025-06-18`, `2025-11-25`, `2026-07-28`):
@@ -56,14 +58,17 @@ Built on `pkg/mcp` + `pkg/mcp/stdio` (supporting `2025-06-18`, `2025-11-25`, `20
 
 ### 3. Throwaway One-Time Importer (`tools/import_legacy/`)
 - `cohors-import-legacy --from <legacy_data_dir> --to <new_cohors_data_dir>`:
-  1. Fails closed if `<new_cohors_data_dir>/cohors.db` already exists.
-  2. Imports all 10 tables from `<legacy_data_dir>/tracker.jsonl` (`PRAGMA foreign_keys = OFF` during raw load, then restores `ON`), migrates `coordinator.json`, `config.json`, `onboarding-queue.json` into `kv_meta`, copies `blobs/` and `0600` `inbox/*.json` originals into `feedback/`.
-  3. **Content verification pass:** re-reads every imported row from `cohors.db`, computes per-table counts + canonical SHA-256 content digest across every column of all 10 tables, compares against the source `tracker.jsonl` digest, and exits `0` printing `IMPORT_VERIFIED` ONLY on 100% exact match!
+  1. Launch the same service binary in private bootstrap mode via `cohors serve --bootstrap --data-dir DIR` with a fresh runtime directory. The service alone creates and opens the destination, failing closed if any DB exists. No live unit, network, sync, notifications or effects during import. The throwaway importer is an IPC client.
+  2. Parse all ten record types, retain original IDs and field values, send typed records in dependency order with foreign keys on. Stage unresolved references and fail visibly on orphans. Bind legacy threads, tasks and workspaces to the initial desktop. Preserve legacy blob paths as metadata for verification, store actual bytes by digest. Send original files only to the local private store. Separate local handles and onboarding from shared routing config.
+  3. Through the private socket re-read all rows and blob digests. Compare per-table counts and canonical SHA-256 across every legacy column and all blob bytes. Only after matching, finalize signed baseline history, seal the bootstrap endpoint and print `IMPORT_VERIFIED`. Discard failed staging directories. Never import independently on another replica. Test that an empty peer reconstructs the same public projections with no historical effects or secrets.
+  4. Normal IPC, backup, MCP and verification use the installed service only. `cohors open` redeems a local browser ticket. Production enrollment uses the configured authority. Do not merge unrelated initialized clusters automatically.
 
 ## Tests to Write
 
 - `cli_tests.blood`: strict flag rejection for every command group; end-to-end `init -> project new -> task new -> task comment Spec: -> task move in_progress -> task list -> backup`; `inbox ask -> resolve` (agent shell refused, stale head refused); `mcp.Session` JSON-RPC tests (`initialize`, `2026-07-28` `server/discover`, `tools/list`, `tools/call`, `--read-only` check).
 - `import_tests.blood`: synthetic 10-table legacy dir + `blobs/` + `config.json` -> `cohors-import-legacy` -> asserts `IMPORT_VERIFIED`, exact counts, exact blob bytes, and fails closed if target DB already exists or a row is corrupted.
+
+- Cover peer add/remove, denied MCP administration, qualified duplicate keys, stale resolution and a pending answer through receipt. Verify no DB open from any client process and no live service activation during tests.
 
 ## Proof Command
 

@@ -61,7 +61,7 @@ pub service DesktopNotifier {
     fn poll_event(timeout_ms: i32) -> Option<DesktopEvent> fails { cohors_core.CohorsError }
 }
 ```
-- `open_inbox_url(base_url: str, item_id: str) needs { std.sys.Process }` -> `xdg-open "$base_url/#/inbox/$item_id"` (no shell).
+- `open_inbox_url(base_url: str, item_id: str) needs { std.sys.Process }` -> `cohors open` for the stable item route via a single-use local ticket (no shell).
 - Graceful headless behavior: if `DBUS_SESSION_BUS_ADDRESS` is unset/unreachable, `DesktopNotifier.Dbus` returns `CohorsError.External` without crashing or trapping the daemon.
 
 ## Dispatch boundary

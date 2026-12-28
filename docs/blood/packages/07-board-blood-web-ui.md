@@ -15,6 +15,7 @@ Build the pure-Blood `blood-web` UI in `cohors/libs/board_web/` using `web.LiveS
 2. `spike/proof3_board_web/main.blood` (verified `blood-web` `0cad9e77` + `web.LiveSession` + `http.SseHub` + light/dark `data-bw-theme`!)
 3. `docs/blood/PLAN.md` (§4.1 "`blood-web` Gaps & How Cohors Handles Them")
 4. `cohors/libs/domain/` (Package `04`) and `cohors/libs/rex_inbox/` + `cohors/libs/dux/` (Package `05`)
+5. [Sync rules](../SYNC.md) and 08a admission contract.
 
 ## Safety Rules (Strict)
 
@@ -35,21 +36,30 @@ Build the pure-Blood `blood-web` UI in `cohors/libs/board_web/` using `web.LiveS
 
 Namespace `cohors_board_web`. Consumed by Package `08` (`cohors_server`):
 - `pub struct BoardUiHub` (holds bounded `std.SecureMap<str, TabSession>` keyed by unguessable per-tab `sid` from `std.sys.Random`, max 32 sessions).
-- `BoardUiHub.render_initial_page(mut hub, mut store, sid: str, route: str) -> str`:
+- `BoardUiHub.render_initial_page(mut hub, mut store, principal: Principal, sid: str, route: str) -> str`:
   - Builds initial `TabState` snapshot from `bsqlite`, renders resumable SSR HTML via `LiveSession.init_view`, injects `<html data-bw-theme-init>`, `/assets/base.css`, `[data-bw-theme]` toggle button, and `<script type="module">import{connectLive,initClientOps}from'/assets/blood-dom.min.js';initClientOps();connectLive('/events?sid=$sid','/event?sid=$sid',document.getElementById('app'));</script>`.
 - `BoardUiHub.initial_resume_frame(mut hub, sid: str) -> Option<(str, str)>` -> returns `(event_id, b64_bwop)` for initial SSE frame.
-- `BoardUiHub.handle_event(mut hub, mut store, sid: str, slot: u32, kind: u8, value: str) -> Result<UiActionResult, cohors_core.CohorsError>`:
-  - Applies UI navigation locally (tab switch, project filter, open drawer, mark task read in `bsqlite`) OR dispatches store mutations (`move_task`, `add_comment`, `resolve_inbox_item`, `create_task`, `save_config`) with `CallerContext { is_owner: true, thread_id: .None }`.
+- `BoardUiHub.handle_event(mut hub, mut store, principal: Principal, sid: str, slot: u32, kind: u8, value: str) -> Result<UiActionResult, cohors_core.CohorsError>`:
+  - Applies UI navigation locally (tab switch, project filter, open drawer, mark task read in `bsqlite`) OR dispatches store mutations (`move_task`, `add_comment`, `resolve_inbox_item`, `create_task`, `save_config`) with a CallerContext derived from the verified principal bound to this session.
   - Returns affected per-tab `(sid, event_id, b64_bwop)` diff frames for `SseHub` to push!
 - `BoardUiHub.broadcast_refresh(mut hub, mut store) -> Vec<(str, str, str)>`:
-  - Called whenever CLI, MCP, feedback pull, or `dux` mutates `bsqlite` — recomputes each active tab's `LiveSession.commit` and returns `(sid, event_id, b64_bwop)` frames so every open browser updates live!
+  - Called after local or remote commits, peer status changes and blob verification — recomputes each active tab's `LiveSession.commit` and returns `(sid, event_id, b64_bwop)` frames so every open browser updates live!
+
+## Offline and remote states
+
+- Serve the same responsive web page on desktop, laptop and enrolled phone. Keep navigation keyboard and touch accessible. Show the serving machine, per-peer state, last contact, unconfirmed changes, pending attachments and possible collection gaps. Distinguish an unavailable page from a reachable service with offline peers.
+- Show qualified duplicate task keys and comment numbers. Use stable IDs in URLs, form bindings and state, including multipart uploads. Display conflicts side by side with both machines and a restore or confirm-delete action. Resolutions carry all observed heads. Never overwrite an unsent draft on SSE refresh.
+- Display the host for tasks, runs, threads and inbox items. Show repository, run and full SHA on merge. Remote submission returns **Pending — waiting for HOST**, disables duplicate submission and remains pending across reload until an owner receipt arrives. Show accepted choice or explicit rejection, including stale head or a competing winner. A private feedback draft is visibly unsent until delivered to its collector.
+- Bind every tab, form, SSE subscription and event to the admitted principal. Expire sessions on revocation. Include a CSRF nonce in multipart forms. Render escaped values, never embed credentials or private originals.
 
 ## Tests to Write (`board_web_tests.blood`)
 
 - SSR output includes `data-bw-theme-init`, `data-bw-theme`, light/dark CSS tokens, Overview/Board/Inbox sections, and per-tab `sid` in `connectLive` URLs.
-- `handle_event`: switching views, opening task drawer (marks unread `seq` in `bsqlite`), advancing status (enforces guards!), resolving an inbox item (returns `Conflict` on wrong head SHA!), all emit valid `BWOP` base64 frames (`magic == "BWOP"`).
-- `broadcast_refresh`: external DB task creation emits a minimal `BWOP` diff to all active sessions.
+- `handle_event`: switching views, opening task drawer (marks only visible comment IDs read), advancing status (enforces guards!), resolving an inbox item (returns `Conflict` on wrong head SHA!), all emit valid `BWOP` base64 frames (`magic == "BWOP"`).
+- `broadcast_refresh`: remote task ingestion via the service emits a minimal `BWOP` diff to all active sessions.
 - Session cap eviction: opening 33 tabs evicts oldest idle tab cleanly without growing unbounded.
+
+- Exercise phone width, duplicate keys, queued reply and owner receipt after reload, stale conflict resolution, peer disconnect, attachment readiness, cross-principal sid reuse and revocation during SSE.
 
 ## Proof Command
 

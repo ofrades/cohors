@@ -1,0 +1,24 @@
+# Package 08a. Tailscale admission and peer exchange
+
+Wave 2 after 01a. Budget 90 minutes. Own only `cohors/libs/peers/`. Read [SYNC](../SYNC.md), [01a](01a-replication.md), the Blood skill, proof 6 and pinned `http/server/{server,exchange}.blood`. Stub LocalAPI and use ephemeral loopback sockets in tests. No real network configuration, device changes or live data.
+
+## Access boundary for 08
+
+- Provide `TailIdentity` with live and fake layers. Read status from the local Unix socket. Expose the board and sync on separate sockets bound to the exact current Tailscale IPv4 address, never wildcard, LAN, Funnel or an unauthenticated proxy. Keep the existing loopback board separate. Close tail listeners and connections on logout, lookup failure or address change. Retry discovery without interrupting local use.
+- On accepted TCP descriptors obtain the kernel peer IP via Blood `std.os.peer_addr`. Call [WhoIs](https://raw.githubusercontent.com/tailscale/tailscale/main/client/local/local.go) over the Unix socket. Verify untagged node, correct tailnet, pinned numeric rex user ID, stable node ID and active role. Require tailnet-only ingress and ACLs. Verify outbound destinations the same way using current local status, never DNS names alone. Ignore all forwarded identity headers. Reject unknown nodes before serving bytes.
+- Pinned `http.RequestMeta` has no peer IP. Authenticate before passing a stream to HTTP. For example, pump admitted connections into private 0600 `BoundServer.bind_unix` listeners per principal, with the verified principal captured in each Exchange layer. Bound connections, idle time, request sizes and backpressure. Recheck membership on every request and periodically for streams. Close revoked SSE sessions. Exercise this adapter before building routes. Fail closed if identity cannot be carried through.
+- Browser access for enrolled web and replica nodes is restricted to board routes. Bind session, SSE and CSRF tokens to the principal and exact allowed Host and Origin. No browser peer API. Replica traffic also requires a signed single-use server challenge bound to cluster, both node IDs, request method, path and body digest. Reject browser Origins there. Membership administration is owner-only on the desktop control socket.
+
+## Enrollment and revocation
+
+The desktop seeds the cluster ID, membership signing key, user ID and collector assignment. Install other services in unpaired mode pinned to this desktop's stable node and user ID. No data until admission. `peer add NODE` on the desktop resolves the same owner's device from local status, contacts its restricted enrollment endpoint and pins its new origin and public key with proof of possession. Only the pinned desktop can use that endpoint. A web-only add needs no endpoint. Retry a queued add when the node returns. Return an explicit pending or enrolled state.
+
+Persist a signed, monotonic full membership revision including role, origin, public key and immutable revocations. Distribute it before data and verify against the pinned authority. Reject rollback, same-revision forks and reuse of a removed origin. `peer remove NODE` commits even if the device is absent. Broadcast immediately, revoke sessions and remove it from polling. Seal the last trusted contiguous prefix of its stream at removal. Retain historical keys for verifying that prefix, quarantine later or divergent work visibly and rebuild affected projections without effects. A disconnected peer enforces revocation on receipt. Alert that local copies remain on a lost device. Revoke Tailscale and repository credentials independently. Never auto-transfer runs.
+
+## Exchange
+
+Provide `PeerManager.tick`, `on_commit`, `status`, `add`, `remove`. Poll active peers every two seconds, trigger on local commit and link-up, retry failures with jitter and bounded backoff. Use HTTP over the tailnet for versioned membership, frontier, missing page and blob range routes. Exchange in both directions. No network waits under a store transaction. Bound one in-flight page per peer, use monotonic deadlines, resume from durable frontiers and confirm only after commit. Treat missing dependencies, stalled transfers, unreconciled writes, skew and unsupported versions as visible state. Cap retry delay at five seconds for reachable peers. New peers replay retained history before enabling effects. Check assignment epochs again at dispatch.
+
+## Gate
+
+Run `../scripts/blood.sh test libs/peers` from `cohors`, check and lint. Simulate peer IP changes, spoofed headers, same-user unlisted devices, other users, phone replication, replayed challenges, revoked sessions, wrong outbound identities, daemon loss and closed membership during sync. Prove signed two-way automatic catch-up and third-node relay, including a removal while offline. Verify exact bound addresses. A real two-machine admission and latency check remains a separate authorized soak gate.

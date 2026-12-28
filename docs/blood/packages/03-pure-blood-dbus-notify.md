@@ -64,6 +64,10 @@ pub service DesktopNotifier {
 - `open_inbox_url(base_url: str, item_id: str) needs { std.sys.Process }` -> `xdg-open "$base_url/#/inbox/$item_id"` (no shell).
 - Graceful headless behavior: if `DBUS_SESSION_BUS_ADDRESS` is unset/unreachable, `DesktopNotifier.Dbus` returns `CohorsError.External` without crashing or trapping the daemon.
 
+## Dispatch boundary
+
+Only the inbox owner dispatches `notify:<item_id>` from its durable effects table. 08 claims before calling D-Bus. On restart suppress duplicates if the call may have succeeded, expose uncertain delivery and keep the inbox item visible. Skip already terminal items. A closed notification never acknowledges a decision. Route an explicit FYI dismissal through the owner resolution path. Test that replica refresh and projection rebuild emit no toasts.
+
 ## Tests to Write (`notify_tests.blood`)
 
 - Wire round-trip tests: `Hello`, `AddMatch`, `Notify` (with multiple actions + `a{sv}` hints alignment on 8-byte boundaries!), `CloseNotification`, `ActionInvoked`, `NotificationClosed`, truncated/corrupt frames fail cleanly (never trap!).

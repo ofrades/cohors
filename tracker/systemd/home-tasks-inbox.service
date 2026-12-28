@@ -1,0 +1,11 @@
+[Unit]
+Description=Pull and triage inbox messages into home-tasks
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=%h/.config/home-tasks/inbox.env
+ExecStart=%h/.local/bin/home-tasks inbox pull --triage
+TimeoutStartSec=120

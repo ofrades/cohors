@@ -32,3 +32,8 @@ cos/preferences.md
 cos/projects/
 cos/routing/cooldowns.json
 cos/routing/model-routing.state.json
+
+# Inbox local/build files
+inbox/node_modules/
+inbox/.wrangler/
+inbox/.mf/

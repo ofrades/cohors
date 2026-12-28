@@ -1,0 +1,207 @@
+namespace proof6_sync
+
+// Two trusted loopback fixtures, one common item on run R, owned by A.
+priv const SCHEMA: str = """
+    PRAGMA journal_mode=WAL;
+    PRAGMA synchronous=FULL;
+    CREATE TABLE IF NOT EXISTS ops (
+      origin TEXT NOT NULL, seq INTEGER NOT NULL, doc TEXT NOT NULL,
+      PRIMARY KEY(origin,seq)
+    );
+    CREATE TABLE IF NOT EXISTS gate (
+      item TEXT PRIMARY KEY, run TEXT, expected TEXT, current_head TEXT, winner TEXT
+    );
+    INSERT OR IGNORE INTO gate VALUES ('I','R','abc','abc',NULL);
+    """
+
+@derive(std.Json, Eq)
+priv struct Op {
+    origin: str,
+    seq: i64,
+    kind: str,
+    target: str,
+    value: str,
+}
+
+priv fn id(op: Op) -> str { "${op.origin}:${op.seq}" }
+
+priv fn cursor(mut db: bsqlite.Database, origin: str) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT coalesce(max(seq),0) FROM ops WHERE origin=?", [bsqlite.OwnedVal.text(origin)])?
+    let .Some(v) = rows.cell(0, 0) else { return 0 }
+    v.as_i64() ?? 0
+}
+
+priv fn read_ops(mut db: bsqlite.Database, origin: str, after: i64) -> Vec<Op>
+    needs { std.sys.Fs } fails { bsqlite.Error, std.json.Bad } {
+    let rows = db.query_params(
+        "SELECT doc FROM ops WHERE (origin=? OR ?='*') AND seq>? ORDER BY origin,seq",
+        [bsqlite.OwnedVal.text(origin), bsqlite.OwnedVal.text(origin), bsqlite.OwnedVal.Int(after)])?
+    let ops: Vec<Op> = []
+    for i in 0..rows.len() {
+        let .Some(v) = rows.cell(i, 0) else { break }
+        ops.push(std.json.decode<Op>(v.as_str() ?? "")?)
+    }
+    ops
+}
+
+priv fn record(mut db: bsqlite.Database, op: Op)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("INSERT INTO ops VALUES (?,?,?)", [
+        bsqlite.OwnedVal.text(op.origin), bsqlite.OwnedVal.Int(op.seq), bsqlite.OwnedVal.text(std.json.encode(op)),
+    ])?
+}
+
+// Called inside the same transaction as the request. A issues the only receipt.
+// B can only project A's receipt, never accept an answer locally.
+priv fn apply(mut db: bsqlite.Database, me: str, op: Op) -> str
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    record(mut db, op)?
+    if op.kind == "accepted" && op.origin == "A" {
+        let _ = db.exec_params("UPDATE gate SET winner=? WHERE item='I' AND winner IS NULL",
+            [bsqlite.OwnedVal.text(op.target)])?
+    }
+    if op.kind != "answer" { return "stored" }
+    if me != "A" { return "pending" }
+    let _ = db.exec_params(
+        "UPDATE gate SET winner=? WHERE item='I' AND run='R' AND expected=? AND current_head=expected AND winner IS NULL",
+        [bsqlite.OwnedVal.text(id(op)), bsqlite.OwnedVal.text(op.target)])?
+    let kind = if db.changes() == 1 { "accepted" } else { "refused" }
+    let seq = cursor(mut db, me)? + 1
+    record(mut db, Op { origin: me.clone(), seq, kind: kind.clone(), target: id(op), value: op.value.clone() })?
+    kind
+}
+
+priv fn line(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < 65536 && std.sys.Net.recv(fd, mut buf)? > 0 {
+        if buf.view_of()[buf.len() - 1] == 10 { return buf.to_str()?.trim() }
+    }
+    ""
+}
+
+priv fn pull(mut db: bsqlite.Database, me: str, port: u64, cut: bool, client: std.os.Fd) -> str
+    needs { std.sys.Fs, std.sys.Net } fails { bsqlite.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    if port < 1024 || port > 65535 { return "bad port" }
+    let peer = if me == "A" { "B" } else { "A" }
+    let after = cursor(mut db, peer)?
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "since $after\n")?
+    let batch = std.json.decode<Vec<Op>>(line(fd)?)?
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    for op in batch {
+        if op.origin != peer || op.seq != cursor(mut db, peer)? + 1 ||
+            (peer != "A" && (op.kind == "accepted" || op.kind == "refused")) {
+            let _ = db.exec("ROLLBACK")?
+            return "invalid stream"
+        }
+        let _ = apply(mut db, me, op)?
+        if cut {
+            // Deterministic SIGKILL window after writing but before commit.
+            std.sys.Net.send(client, "uncommitted\n")?
+            let _ = line(client)?
+            let _ = db.exec("ROLLBACK")?
+            return "aborted"
+        }
+    }
+    let _ = db.exec("COMMIT")?
+    "received ${batch.len()}"
+}
+
+priv fn display_key(ops: Vec<Op>, task: Op) -> str {
+    for other in ops {
+        if other.kind == "task" && other.target == task.target && id(other) != id(task) {
+            return "${task.target}@${id(task)}"
+        }
+    }
+    task.target.clone()
+}
+
+priv fn dump(mut db: bsqlite.Database) -> str
+    needs { std.sys.Fs } fails { bsqlite.Error, std.json.Bad } {
+    let ops = read_ops(mut db, "*", 0)?
+    let keys: Vec<str> = []
+    for op in ops {
+        if op.kind == "task" { keys.push(display_key(ops, op)) }
+    }
+    let rows = db.query("SELECT coalesce(winner,'open') FROM gate")?
+    let check = db.query("PRAGMA integrity_check")?
+    let .Some(v) = rows.cell(0, 0) else { return "missing gate" }
+    let .Some(ic) = check.cell(0, 0) else { return "missing integrity" }
+    std.json.encode(Snapshot { ops, keys, winner: v.as_str() ?? "", integrity: ic.as_str() ?? "" })
+}
+
+@derive(std.Json)
+priv struct Snapshot {
+    ops: Vec<Op>,
+    keys: Vec<str>,
+    winner: str,
+    integrity: str,
+}
+
+priv fn handle(mut db: bsqlite.Database, me: str, client: std.os.Fd) -> str
+    needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError, std.Malformed, bsqlite.Error, std.json.Bad } {
+    let parts = line(client)?.split(" ")
+    let cmd = parts.get_cloned(0) ?? ""
+    let arg = parts.get_cloned(1) ?? ""
+    let value = parts.get_cloned(2) ?? ""
+    if cmd == "dump" { return dump(mut db)? }
+    if cmd == "since" { return std.json.encode(read_ops(mut db, me, std.num.parse_i64(arg) ?? 0)?) }
+    if cmd == "pull" || cmd == "cut" {
+        return pull(mut db, me, std.num.parse_u64(arg) ?? 0, cmd == "cut", client)?
+    }
+    if cmd != "task" && cmd != "comment" && cmd != "answer" { return "bad command" }
+    if cmd == "answer" && value != "hold" && value != "merge" { return "bad choice" }
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let seq = cursor(mut db, me)? + 1
+    let op = Op { origin: me.clone(), seq, kind: cmd, target: arg, value }
+    let result = apply(mut db, me, op)?
+    let _ = db.exec("COMMIT")?
+    "$result ${id(op)}"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let me = args.get_view(0) ?? ""
+        if me == "whois" { return probe() }
+        let .Some(path) = args.get_view(1) else { return 2 }
+        if me != "A" && me != "B" { return 2 }
+        return try {
+            let db = bsqlite.Database.open_rw_with_key(path, std.crypto.SipKey.random()?)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec(SCHEMA)?
+            let server = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+            defer std.sys.Net.close_quiet(move server)
+            std.sys.Stdio.write_out("${std.sys.Net.local_port(server)?}\n")?
+            loop {
+                let client = std.sys.Net.accept(server)?
+                defer std.sys.Net.close_quiet(move client)
+                let reply = handle(mut db, me, client)?
+                std.sys.Net.send(client, "$reply\n")?
+                continue
+            }
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("I/O error: $kind")
+                1u8
+            },
+            std.json.Bad { .. } => 3u8,
+            std.Malformed { .. } => 4u8,
+            std.os.Errno { .. } => 5u8,
+            e => {
+                std.sys.Stdio.eprintln("proof failed: $e")
+                1u8
+            },
+        }
+    }
+}
+
+test "ambiguous task numbers qualify both keys and preserve IDs" {
+    let a = Op { origin: "A", seq: 1, kind: "task", target: "HOM-40", value: "red" }
+    let b = Op { origin: "B", seq: 1, kind: "task", target: "HOM-40", value: "blue" }
+    assert display_key([a.clone()], a) == "HOM-40"
+    assert display_key([b.clone(), a.clone()], a) == "HOM-40@A:1"
+    assert display_key([a.clone(), b.clone()], b) == "HOM-40@B:1"
+}

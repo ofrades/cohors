@@ -104,4 +104,35 @@ expect A dump "$snapshot"
 jq -e '.integrity == "ok" and .winner == "B:1" and
        ([.ops[] | select(.kind=="accepted") | .target] == ["B:1"])' <<< "$snapshot" >/dev/null
 echo 'Remote answer won at A; later local answer refused'
+# Advance a synthetic day per write, keeping B offline. No host clock changes.
+expect A 'task HOM-41 original' 'stored A:4'
+expect B "pull ${port[A]}" 'received 1'
+for day in {1..31}; do
+    expect A "edit A:4 day-$day $day" "stored A:$((day+4))"
+done
+expect B 'edit A:4 skewed 9000' 'stored B:2'
+expect B 'delete A:4 tombstone -90' 'stored B:3'
+expect A "pull ${port[B]}" 'received 2'
+expect B "pull ${port[A]}" 'received 31'
+snapshot=$(call B dump)
+expect A dump "$snapshot"
+jq -e '.active == ["A:35","B:3"] and
+       ([.ops[] | select(.kind=="edit")] | length) == 32 and
+       (.ops[-1] | .day == -90 and .kind == "delete")' <<< "$snapshot" >/dev/null
+# B explicitly restores after observing both conflicting versions.
+expect B 'edit A:4 restored -91' 'stored B:4'
+expect A "pull ${port[B]}" 'received 1'
+snapshot=$(call A dump)
+expect B dump "$snapshot"
+jq -e '.active == ["B:4"] and .integrity == "ok" and
+       ([.ops[] | select(.kind=="delete")] | length) == 1' <<< "$snapshot" >/dev/null
+echo '31 simulated days: skewed clock ignored, concurrent delete and edit retained, restore converged'
+expect A 'edit A:4 left 32' 'stored A:36'
+expect B 'edit A:4 right -92' 'stored B:5'
+expect B "pull ${port[A]}" 'received 1'
+expect A "pull ${port[B]}" 'received 1'
+snapshot=$(call A dump)
+expect B dump "$snapshot"
+jq -e '.active == ["A:36","B:5"]' <<< "$snapshot" >/dev/null
+echo 'Concurrent edits of the same field retain both values'
 timeout 5 build/proof6 whois

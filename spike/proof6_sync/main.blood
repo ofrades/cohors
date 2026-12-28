@@ -21,6 +21,9 @@ priv struct Op {
     kind: str,
     target: str,
     value: str,
+    // In a two-origin log, seq-1 and seen_peer fully describe causal context.
+    seen_peer: i64 = 0,
+    day: i64 = 0,
 }
 
 priv fn id(op: Op) -> str { "${op.origin}:${op.seq}" }
@@ -68,7 +71,7 @@ priv fn apply(mut db: bsqlite.Database, me: str, op: Op) -> str
         [bsqlite.OwnedVal.text(id(op)), bsqlite.OwnedVal.text(op.target)])?
     let kind = if db.changes() == 1 { "accepted" } else { "refused" }
     let seq = cursor(mut db, me)? + 1
-    record(mut db, Op { origin: me.clone(), seq, kind: kind.clone(), target: id(op), value: op.value.clone() })?
+    record(mut db, Op { origin: me.clone(), seq, seen_peer: cursor(mut db, "B")?, kind: kind.clone(), target: id(op), value: op.value.clone() })?
     kind
 }
 
@@ -118,6 +121,24 @@ priv fn display_key(ops: Vec<Op>, task: Op) -> str {
     task.target.clone()
 }
 
+// One synthetic title field plus a tombstone. Retain every concurrent head.
+// A later explicit edit after seeing a tombstone acts as restore in this fixture.
+priv fn heads(ops: Vec<Op>) -> Vec<str> {
+    let result: Vec<str> = []
+    for op in ops {
+        if op.kind != "edit" && op.kind != "delete" { continue }
+        let replaced = for other in ops {
+            if other.target != op.target || (other.kind != "edit" && other.kind != "delete") { continue }
+            if (other.origin == op.origin && other.seq > op.seq) ||
+                (other.origin != op.origin && other.seen_peer >= op.seq) {
+                break true
+            }
+        } else { false }
+        if !replaced { result.push(id(op)) }
+    }
+    result
+}
+
 priv fn dump(mut db: bsqlite.Database) -> str
     needs { std.sys.Fs } fails { bsqlite.Error, std.json.Bad } {
     let ops = read_ops(mut db, "*", 0)?
@@ -129,13 +150,15 @@ priv fn dump(mut db: bsqlite.Database) -> str
     let check = db.query("PRAGMA integrity_check")?
     let .Some(v) = rows.cell(0, 0) else { return "missing gate" }
     let .Some(ic) = check.cell(0, 0) else { return "missing integrity" }
-    std.json.encode(Snapshot { ops, keys, winner: v.as_str() ?? "", integrity: ic.as_str() ?? "" })
+    let active = heads(ops)
+    std.json.encode(Snapshot { ops, keys, active, winner: v.as_str() ?? "", integrity: ic.as_str() ?? "" })
 }
 
 @derive(std.Json)
 priv struct Snapshot {
     ops: Vec<Op>,
     keys: Vec<str>,
+    active: Vec<str>,
     winner: str,
     integrity: str,
 }
@@ -151,11 +174,13 @@ priv fn handle(mut db: bsqlite.Database, me: str, client: std.os.Fd) -> str
     if cmd == "pull" || cmd == "cut" {
         return pull(mut db, me, std.num.parse_u64(arg) ?? 0, cmd == "cut", client)?
     }
-    if cmd != "task" && cmd != "comment" && cmd != "answer" { return "bad command" }
+    if cmd != "task" && cmd != "comment" && cmd != "answer" && cmd != "edit" && cmd != "delete" { return "bad command" }
     if cmd == "answer" && value != "hold" && value != "merge" { return "bad choice" }
     let _ = db.exec("BEGIN IMMEDIATE")?
     let seq = cursor(mut db, me)? + 1
-    let op = Op { origin: me.clone(), seq, kind: cmd, target: arg, value }
+    let day = std.num.parse_i64(parts.get_view(3) ?? "0") ?? 0
+    let seen_peer = cursor(mut db, if me == "A" { "B" } else { "A" })?
+    let op = Op { origin: me.clone(), seq, kind: cmd, target: arg, value, day, seen_peer }
     let result = apply(mut db, me, op)?
     let _ = db.exec("COMMIT")?
     "$result ${id(op)}"

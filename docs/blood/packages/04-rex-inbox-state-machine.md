@@ -19,7 +19,7 @@ Implement the explicit rex decision-inbox engine in `cohors/libs/rex_inbox/`: du
 ## Safety Rules (Strict)
 
 - An inbox resolution **NEVER** executes `git merge` or `git push`. It records the rex's decision in SQLite, writes a `user` comment on the linked task, and signals the waiting workflow/agent.
-- Never touch live services, port 4680, or `~/Work/tracker/data`.
+- Never touch live services, port 4680, or `~/Work/scratch/cohors-public/tracker/data`.
 - Touch **only** `cohors/libs/rex_inbox/`.
 
 ## Files You May Create / Change
@@ -36,10 +36,11 @@ Namespace `cohors_rex_inbox`. Depends on `cohors_core`, `cohors_sqlite`, `cohors
 ### 1. Signaler Service (Dependency-Injected for Testing)
 ```blood
 pub service WorkflowSignaler {
-    fn signal_ask(run_id: str, ask_name: str, choice: str, note: Option<str>) fails { cohors_core.CohorsError }
+    fn signal_ask(item_id: str, run_id: str, ask_name: str, choice: str, note: Option<str>) fails { cohors_core.CohorsError }
+    fn send_thread(item_id: str, thread_id: str, choice: str, note: Option<str>) fails { cohors_core.CohorsError }
 }
 pub layer WorkflowSignaler.Live: WorkflowSignaler needs { std.sys.Process }
-// Live invokes: `t3 workflow signal <run_id> <ask_name> --json <payload>` (bounded timeout 15s, no shell)
+// Live invokes: `t3 workflow signal --run <run_id> --wait <ask_name> --id <inbox_item_id> '{"choice":"<c>"}'` (bounded timeout 15s, no shell)
 ```
 
 ### 2. Operations
@@ -47,6 +48,7 @@ pub layer WorkflowSignaler.Live: WorkflowSignaler needs { std.sys.Process }
   - `kind: cohors_core.InboxItemKind`
   - `task_id: Option<str>`, `task_key: Option<str>`
   - `run_id: Option<str>`, `ask_name: Option<str>`
+  - `reply_thread_id: Option<str>` (a chat thread to wake with the answer; `inbox_items` has the same column. Live delivery: `t3 thread send`; check `t3 thread send --help` for its arguments. Never set together with `run_id`)
   - `expected_head_sha: Option<str>` (required for `MergeApproval`!)
   - `title: str`, `summary: str`, `payload_json: str`, `choices: Vec<str>`, `expires_at: Option<str>`
 - `pub struct ResolveInput`:
@@ -71,7 +73,7 @@ pub layer WorkflowSignaler.Live: WorkflowSignaler needs { std.sys.Process }
       3. Rejects unknown `choice` (`InvalidInput`) or mismatched `expected_head_sha` (`Conflict`).
       4. Updates `inbox_items` with `WHERE id = ? AND state = 'open'` (`changes == 1`, else `Conflict`).
       5. If `task_id` is present, inserts a canonical `user` comment recording `[rex inbox] <kind> resolved: <choice>` + head SHA + note (with monotonic `seq`) so `tracker` remains the single record!
-    - After commit, if `run_id` and `ask_name` are present, calls `WorkflowSignaler.signal_ask(...)` and records `signal_delivered_at` or `signal_error` on the row (never rolling back the durable decision on transient T3 failure, so `retry_pending_signals` can deliver it).
+    - After commit, if `run_id` and `ask_name` are present, calls `WorkflowSignaler.signal_ask(...)` (or, if `reply_thread_id` is present, `send_thread(...)`) and records `signal_delivered_at` or `signal_error` on the row (never rolling back the durable decision on transient T3 failure, so `retry_pending_signals` can deliver it).
   - `retry_pending_signals(mut db: cohors_sqlite.Db, now_iso: str) -> u64 needs { WorkflowSignaler }`
 
 ## Tests to Write (`cohors/libs/rex_inbox/rex_inbox_tests.blood`)
@@ -82,6 +84,7 @@ pub layer WorkflowSignaler.Live: WorkflowSignaler needs { std.sys.Process }
 - Duplicate resolve (second answer after first succeeds) -> refused (`Conflict`), signal NOT called twice.
 - Late resolve (`now_iso >= expires_at`) -> marks `expired` and refuses (`Conflict`).
 - Superseding an open `(run_id, ask_name)` item -> old item becomes `superseded`, resolving old item fails `Conflict`.
+- Item with `reply_thread_id` -> `send_thread` called once with choice, note and item id; a failed send is retried like a signal.
 - Transient signaler failure -> decision stays durably resolved, `signal_error` set, `retry_pending_signals` delivers cleanly on next run.
 
 ## Proof Command

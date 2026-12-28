@@ -19,7 +19,7 @@ Build `cohors/libs/sqlite/` (a thin, hardened FFI wrapper over system `libsqlite
 ## Safety Rules (Strict)
 
 - Do **not** use `pkg/bsqlite` — use system `libsqlite3` (`-lsqlite3`), matching Crypt.
-- Never write to `~/Work/tracker/data`. For optional manual parity verification against real data, copy to `/tmp` and delete afterwards; never commit real task text in tests or fixtures.
+- Never write to `~/Work/scratch/cohors-public/tracker/data`. For optional manual parity verification against real data, copy to `/tmp` and delete afterwards; never commit real task text in tests or fixtures.
 - Never modify `cohors/libs/core/` or `cohors/libs/notify/`.
 
 ## Files You May Create / Change
@@ -71,6 +71,7 @@ Namespace `cohors_store`. Depends on `cohors_core` and `cohors_sqlite`.
       task_key TEXT,
       run_id TEXT,
       ask_name TEXT,
+      reply_thread_id TEXT,
       expected_head_sha TEXT,
       title TEXT NOT NULL,
       summary TEXT NOT NULL DEFAULT '',

@@ -23,7 +23,7 @@ Assemble the single compiled binary `cohors/cmd/cohors/` providing:
 ## Safety Rules (Strict)
 
 - Never modify `~/.local/bin/home-tasks` or live systemd units (Package 09 handles install/cutover).
-- Never touch live port `4680`, `~/Work/tracker/data`, or `inbox.env`.
+- Never touch live port `4680`, `~/Work/scratch/cohors-public/tracker/data`, or `inbox.env`.
 - `cohors mcp` MUST be stdio-only (no network MCP port) and never write non-protocol bytes to stdout.
 - Keep `dux.ts` changes strictly additive and non-breaking (best-effort inbox registration so workflow never crashes if daemon is temporarily stopped!).
 
@@ -43,7 +43,7 @@ Assemble the single compiled binary `cohors/cmd/cohors/` providing:
 - Single release binary `cohors`. When invoked via symlink named `home-tasks` or directly as `cohors`, all 32 `home-tasks` commands work identically (`list`, `overview`, `show`, `board`, `counts`, `create`, `update`, `comment`, `coordinator status|login|catch-up|catchup|flush|logout`, `inbox status|show|pull|triage|answer`, `attach`, `project|projects list|create|delete`, `label|labels list|create`, `onboarding pending|clear`, `resolve-models`, `group-workflows`, `export`, `serve`, `open`, `init`, `help`).
 - Additional `cohors` subcommands:
   - `cohors import-jsonl <FILE> [--verify]` (imports JSONL into SQLite; `--verify` re-exports and asserts 100% row-count & canonical match)
-  - `cohors decision ask --kind decision|merge_approval|fyi --title "..." [--task KEY] [--run-id ID] [--ask-name NAME] [--head SHA] [--choices a,b] [--expires-in-hours 48] [--summary "..."] [--json]`
+  - `cohors decision ask --kind decision|merge_approval|fyi --title "..." [--task KEY] [--run-id ID] [--ask-name NAME] [--reply-thread THREAD_ID] [--head SHA] [--choices a,b] [--expires-in-hours 48] [--summary "..."] [--json]`
   - `cohors decision list [--state open|all] [--kind ...] [--json]`
   - `cohors decision show <ID> [--json]`
   - `cohors decision resolve <ID> --choice <C> [--note "..."] [--head SHA] [--json]` (refuses agent shells!)

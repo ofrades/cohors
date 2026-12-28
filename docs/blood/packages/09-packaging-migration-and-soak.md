@@ -6,7 +6,7 @@
 
 ## Goal
 
-Create the user-owned Omarchy/Arch install, update, and uninstall lifecycle (`scripts/install.sh`, `scripts/uninstall.sh`, `cohors/systemd/cohors.service`, `cohors/desktop/cohors.desktop`) and an automated **side-by-side verification & rollback drill** (`scripts/verify-migration.sh`) that proves lossless import, CLI byte-for-byte parity, port `4681` live daemon health, SSE delivery, and clean rollback without touching live port `4680` or `~/Work/tracker/data`.
+Create the user-owned Omarchy/Arch install, update, and uninstall lifecycle (`scripts/install.sh`, `scripts/uninstall.sh`, `cohors/systemd/cohors.service`, `cohors/desktop/cohors.desktop`) and an automated **side-by-side verification & rollback drill** (`scripts/verify-migration.sh`) that proves lossless import, CLI byte-for-byte parity, port `4681` live daemon health, SSE delivery, and clean rollback without touching live port `4680` or `~/Work/scratch/cohors-public/tracker/data`.
 
 ## Mandatory Pre-Reading (Read First!)
 
@@ -19,7 +19,7 @@ Create the user-owned Omarchy/Arch install, update, and uninstall lifecycle (`sc
 ## Safety Rules (Strict)
 
 - **NO `sudo`, NO system package installs.** Everything installs strictly under `$HOME/.local/` and `$HOME/.config/`.
-- **NEVER touch live `home-tasks.service`, `home-tasks-inbox.timer`, `cohors-watch.timer`, port `4680`, `~/.local/bin/home-tasks`, `~/Work/tracker/data`, or `~/.config/home-tasks` during testing!** Run `install.sh` / `uninstall.sh` tests against a sandboxed `PREFIX` + `XDG_CONFIG_HOME` / `XDG_DATA_HOME` temp directory, and run side-by-side daemon verification on an ephemeral/free port (e.g. `4681`) against a temporary copy of `tracker.jsonl` in `/tmp` (deleted on exit!).
+- **NEVER touch live `home-tasks.service`, `home-tasks-inbox.timer`, `cohors-watch.timer`, port `4680`, `~/.local/bin/home-tasks`, `~/Work/scratch/cohors-public/tracker/data`, or `~/.config/home-tasks` during testing!** Run `install.sh` / `uninstall.sh` tests against a sandboxed `PREFIX` + `XDG_CONFIG_HOME` / `XDG_DATA_HOME` temp directory, and run side-by-side daemon verification on an ephemeral/free port (e.g. `4681`) against a temporary copy of `tracker.jsonl` in `/tmp` (deleted on exit!).
 - Never commit real task text or `inbox.env`.
 
 ## Files You May Create / Change

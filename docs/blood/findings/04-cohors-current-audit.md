@@ -1,6 +1,6 @@
 # 04 — Cohors Current-State Audit (HOM-39)
 
-Scope: read-only audit of `/home/ofrades/.t3/worktrees/cohors-public/hom-39-blood-1194ffa0db00fd1a` and the five live systemd user units (`systemctl --user cat`). No repo source files were modified, no live services/ports were touched, and no secrets (`inbox.env`, `~/.config/home-tasks`) or real task text (`~/Work/tracker/data`) were read.
+Scope: read-only audit of `/home/ofrades/.t3/worktrees/cohors-public/hom-39-blood-1194ffa0db00fd1a` and the five live systemd user units (`systemctl --user cat`). No repo source files were modified, no live services/ports were touched, and no secrets (`inbox.env`, `~/.config/home-tasks`) or real task text (`~/Work/scratch/cohors-public/tracker/data`) were read.
 
 ---
 

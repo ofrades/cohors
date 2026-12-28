@@ -21,7 +21,7 @@ You have seen nothing else about Blood or Cohors. Read these exact files before 
 ## Safety Rules (Strict)
 
 - Never modify `~/.blood/bin` (host has `0.0.19`). Install `0.0.25` strictly inside repo `.toolchain/blood-0.0.25/`.
-- Never touch live services, port 4680, `~/Work/tracker/data`, `~/.config/home-tasks`, or `inbox.env`.
+- Never touch live services, port 4680, `~/Work/scratch/cohors-public/tracker/data`, `~/.config/home-tasks`, or `inbox.env`.
 - Never commit real task text or binary build artifacts.
 
 ## Files You May Create / Change

@@ -21,7 +21,7 @@ Port the core tracker domain logic from `tracker/src/{data,format,identity,task-
 
 ## Safety Rules (Strict)
 
-- Never touch live services, port 4680, `~/Work/tracker/data`, or `~/.config/home-tasks`.
+- Never touch live services, port 4680, `~/Work/scratch/cohors-public/tracker/data`, or `~/.config/home-tasks`.
 - Never commit real task data. Use synthetic fixtures in all tests.
 - Touch **only** `cohors/libs/domain/`.
 

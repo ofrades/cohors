@@ -1,0 +1,5 @@
+/// Shared domain types of Cohors. Pure: no host access, so any package may depend on it.
+Package {
+    name: "cohors_core"
+    caps: []
+}

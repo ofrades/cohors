@@ -1,0 +1,59 @@
+namespace cohors_core
+
+/// The one failure type of Cohors. Every layer maps its own failures onto it.
+@derive(Eq, Show)
+pub enum CohorsError {
+    NotFound { entity: str, key: str }
+    InvalidInput { message: str }
+    GuardDenied { reason: str }
+    Conflict { message: str }
+    Storage { message: str }
+    External { message: str }
+}
+
+/// No `entity` row carries `key`.
+pub fn CohorsError.not_found(move entity: str, move key: str) -> CohorsError {
+    .NotFound { entity, key }
+}
+
+/// Caller input broke a format or range rule.
+pub fn CohorsError.invalid_input(move message: str) -> CohorsError {
+    .InvalidInput { message }
+}
+
+/// A domain guard refused the transition; `reason` is shown to the rex.
+pub fn CohorsError.guard_denied(move reason: str) -> CohorsError {
+    .GuardDenied { reason }
+}
+
+/// The request races another change and lost; a retry needs fresh input.
+pub fn CohorsError.conflict(move message: str) -> CohorsError {
+    .Conflict { message }
+}
+
+/// The local store failed or would lose data.
+pub fn CohorsError.storage(move message: str) -> CohorsError {
+    .Storage { message }
+}
+
+/// Another machine, process or service answered with a failure.
+pub fn CohorsError.external(move message: str) -> CohorsError {
+    .External { message }
+}
+
+/// One line for logs and CLI output. Variants differ only in their label and field.
+pub fn CohorsError.text(e: CohorsError) -> str {
+    match e {
+        .NotFound { entity, key } => "$entity not found: $key"
+        .InvalidInput { message } => message.clone()
+        .GuardDenied { reason } => reason.clone()
+        .Conflict { message } => message.clone()
+        .Storage { message } => message.clone()
+        .External { message } => message.clone()
+    }
+}
+
+/// True when the error says a caller asked for something that does not exist.
+pub fn CohorsError.is_not_found(e: CohorsError) -> bool {
+    e is .NotFound { .. }
+}

@@ -1,0 +1,576 @@
+namespace cohors_core
+
+// Enum-like columns of the schema. `as_str` is the exact text stored in SQLite,
+// `parse` accepts only that text, so a round trip never invents a value.
+
+/// `tasks.status`: the lifecycle of a task.
+@derive(Copy, Eq, Show)
+pub enum TaskStatus {
+    Backlog
+    Todo
+    InProgress
+    InReview
+    Done
+    Canceled
+}
+
+/// Every status, in board order.
+pub const TASK_STATUSES: [TaskStatus; 6] = [
+    .Backlog, .Todo, .InProgress, .InReview, .Done, .Canceled,
+]
+
+pub fn TaskStatus.as_str(s: TaskStatus) -> str {
+    match s {
+        .Backlog => "backlog"
+        .Todo => "todo"
+        .InProgress => "in_progress"
+        .InReview => "in_review"
+        .Done => "done"
+        .Canceled => "canceled"
+    }
+}
+
+pub fn TaskStatus.parse(text: str) -> TaskStatus fails { CohorsError } {
+    if text == "backlog" { return .Backlog }
+    if text == "todo" { return .Todo }
+    if text == "in_progress" { return .InProgress }
+    if text == "in_review" { return .InReview }
+    if text == "done" { return .Done }
+    if text == "canceled" { return .Canceled }
+    fail .InvalidInput { message: "unknown task status: $text" }
+}
+
+/// `tasks.priority`.
+@derive(Copy, Eq, Show)
+pub enum TaskPriority {
+    Urgent
+    High
+    Medium
+    Low
+    None
+}
+
+pub const TASK_PRIORITIES: [TaskPriority; 5] = [.Urgent, .High, .Medium, .Low, .None]
+
+pub fn TaskPriority.as_str(p: TaskPriority) -> str {
+    match p {
+        .Urgent => "urgent"
+        .High => "high"
+        .Medium => "medium"
+        .Low => "low"
+        .None => "none"
+    }
+}
+
+pub fn TaskPriority.parse(text: str) -> TaskPriority fails { CohorsError } {
+    if text == "urgent" { return .Urgent }
+    if text == "high" { return .High }
+    if text == "medium" { return .Medium }
+    if text == "low" { return .Low }
+    if text == "none" { return .None }
+    fail .InvalidInput { message: "unknown task priority: $text" }
+}
+
+/// `comments.kind`.
+@derive(Copy, Eq, Show)
+pub enum CommentKind {
+    User
+    Agent
+    System
+}
+
+pub fn CommentKind.as_str(k: CommentKind) -> str {
+    match k {
+        .User => "user"
+        .Agent => "agent"
+        .System => "system"
+    }
+}
+
+pub fn CommentKind.parse(text: str) -> CommentKind fails { CohorsError } {
+    if text == "user" { return .User }
+    if text == "agent" { return .Agent }
+    if text == "system" { return .System }
+    fail .InvalidInput { message: "unknown comment kind: $text" }
+}
+
+/// Rigor demanded by the newest `Spec:` or `Contract:` comment of a task.
+/// Absent rigor is `Option.None`; there is no "none" variant.
+@derive(Copy, Eq, Show)
+pub enum Rigor {
+    Low
+    Medium
+    High
+}
+
+pub fn Rigor.as_str(r: Rigor) -> str {
+    match r {
+        .Low => "low"
+        .Medium => "medium"
+        .High => "high"
+    }
+}
+
+pub fn Rigor.parse(text: str) -> Rigor fails { CohorsError } {
+    if text == "low" { return .Low }
+    if text == "medium" { return .Medium }
+    if text == "high" { return .High }
+    fail .InvalidInput { message: "unknown rigor: $text" }
+}
+
+/// `inbox_items.kind`. `MergeApproval` is stored as `merge_approval`.
+@derive(Copy, Eq, Show)
+pub enum InboxItemKind {
+    Decision
+    MergeApproval
+    AppMessage
+    Fyi
+}
+
+pub fn InboxItemKind.as_str(k: InboxItemKind) -> str {
+    match k {
+        .Decision => "decision"
+        .MergeApproval => "merge_approval"
+        .AppMessage => "app_message"
+        .Fyi => "fyi"
+    }
+}
+
+pub fn InboxItemKind.parse(text: str) -> InboxItemKind fails { CohorsError } {
+    if text == "decision" { return .Decision }
+    if text == "merge_approval" { return .MergeApproval }
+    if text == "app_message" { return .AppMessage }
+    if text == "fyi" { return .Fyi }
+    fail .InvalidInput { message: "unknown inbox item kind: $text" }
+}
+
+/// `inbox_items.state`. Only the item owner writes `Resolved`.
+@derive(Copy, Eq, Show)
+pub enum InboxItemState {
+    Open
+    Resolved
+    Expired
+    Superseded
+}
+
+pub fn InboxItemState.as_str(s: InboxItemState) -> str {
+    match s {
+        .Open => "open"
+        .Resolved => "resolved"
+        .Expired => "expired"
+        .Superseded => "superseded"
+    }
+}
+
+pub fn InboxItemState.parse(text: str) -> InboxItemState fails { CohorsError } {
+    if text == "open" { return .Open }
+    if text == "resolved" { return .Resolved }
+    if text == "expired" { return .Expired }
+    if text == "superseded" { return .Superseded }
+    fail .InvalidInput { message: "unknown inbox item state: $text" }
+}
+
+/// `workflow_runs.phase` and `workflow_steps.phase`.
+@derive(Copy, Eq, Show)
+pub enum RunPhase {
+    Queued
+    Explorator
+    Praefectus
+    Review
+    Challenge
+    Verify
+    AwaitDecision
+    AwaitMerge
+    Merging
+    Done
+    Failed
+    Canceled
+}
+
+pub fn RunPhase.as_str(p: RunPhase) -> str {
+    match p {
+        .Queued => "queued"
+        .Explorator => "explorator"
+        .Praefectus => "praefectus"
+        .Review => "review"
+        .Challenge => "challenge"
+        .Verify => "verify"
+        .AwaitDecision => "await_decision"
+        .AwaitMerge => "await_merge"
+        .Merging => "merging"
+        .Done => "done"
+        .Failed => "failed"
+        .Canceled => "canceled"
+    }
+}
+
+pub fn RunPhase.parse(text: str) -> RunPhase fails { CohorsError } {
+    if text == "queued" { return .Queued }
+    if text == "explorator" { return .Explorator }
+    if text == "praefectus" { return .Praefectus }
+    if text == "review" { return .Review }
+    if text == "challenge" { return .Challenge }
+    if text == "verify" { return .Verify }
+    if text == "await_decision" { return .AwaitDecision }
+    if text == "await_merge" { return .AwaitMerge }
+    if text == "merging" { return .Merging }
+    if text == "done" { return .Done }
+    if text == "failed" { return .Failed }
+    if text == "canceled" { return .Canceled }
+    fail .InvalidInput { message: "unknown run phase: $text" }
+}
+
+// Row shapes, one per table, field for column. Identifiers stay distinct on
+// purpose: an entity `id` is permanent, a `*_key` is what people type, an
+// `origin` is an installation ID, a `node_id` is a Tailscale node and a
+// `*_user_id` is a person. Counter columns are signed 64-bit and positive.
+
+/// `folders`.
+@derive(std.Json, Eq, Show)
+pub struct FolderRow {
+    pub id: str
+    pub name: str
+    pub parent_folder_id: Option<str>
+    pub created_at: str
+}
+
+/// `projects`. `prefix` is unique only per origin, never globally.
+@derive(std.Json, Eq, Show)
+pub struct ProjectRow {
+    pub id: str
+    pub name: str
+    pub prefix: str
+    pub next_task_number: i64
+    pub color: str
+    pub folder_id: Option<str>
+    pub created_at: str
+}
+
+/// `tasks`. `home_id` is the host a task runs on; `workspace_id` is kept even
+/// when the task is unbound (its workspace row then has no `path`).
+@derive(std.Json, Eq, Show)
+pub struct TaskRow {
+    pub id: str
+    pub project_id: str
+    pub home_id: str
+    pub workspace_id: str
+    pub number: i64
+    pub title: str
+    pub description: str
+    pub status: str
+    pub priority: str
+    pub due_date: Option<str>
+    pub parent_task_id: Option<str>
+    pub position: f64
+    pub created_at: str
+    pub updated_at: str
+}
+
+/// `labels`.
+@derive(std.Json, Eq, Show)
+pub struct LabelRow {
+    pub id: str
+    pub project_id: str
+    pub name: str
+    pub color: str
+}
+
+/// `task_labels`.
+@derive(std.Json, Eq, Show)
+pub struct TaskLabelRow {
+    pub task_id: str
+    pub label_id: str
+}
+
+/// `comments`. `seq` is per task; two origins may hand out the same `seq`.
+@derive(std.Json, Eq, Show)
+pub struct CommentRow {
+    pub id: str
+    pub task_id: str
+    pub kind: str
+    pub author_name: str
+    pub role_name: Option<str>
+    pub thread_host: Option<str>
+    pub thread_id: Option<str>
+    pub body: str
+    pub notified_count: i64
+    pub created_at: str
+    pub delivered_at: Option<str>
+    pub delivered_to: Option<str>
+    pub delivery_note: Option<str>
+    pub seq: Option<i64>
+}
+
+/// One `#seq` reference inside a comment body, as stored in `comment_refs`.
+/// `start` and `end` are UTF-16 offsets into `body`, for safe projection into a view.
+@derive(std.Json, Eq, Show)
+pub struct CommentCitation {
+    pub comment_id: str
+    pub start: i64
+    pub end: i64
+    pub cited_id: str
+    pub seq: i64
+}
+
+/// A comment with a resolved sequence and its derived citations.
+@derive(std.Json, Eq, Show)
+pub struct TaskComment {
+    pub comment: CommentRow
+    pub seq: i64
+    pub citations: Vec<CommentCitation>
+}
+
+/// `attachments`. Exactly one of `task_id` and `comment_id` is set.
+@derive(std.Json, Eq, Show)
+pub struct AttachmentRow {
+    pub id: str
+    pub task_id: Option<str>
+    pub comment_id: Option<str>
+    pub file_name: str
+    pub mime: str
+    pub size_bytes: i64
+    pub digest: str
+    pub blob_path: str
+    pub is_image: i64
+    pub created_at: str
+}
+
+/// `task_threads`: a T3 thread attached to a task on one host.
+@derive(std.Json, Eq, Show)
+pub struct TaskThreadRow {
+    pub id: str
+    pub task_id: str
+    pub host_id: str
+    pub workspace_id: str
+    pub thread_id: str
+    pub role_name: str
+    pub title: str
+    pub live_status: str
+    pub attached_at: str
+    pub updated_at: str
+}
+
+/// `handoff_notices`.
+@derive(std.Json, Eq, Show)
+pub struct HandoffNoticeRow {
+    pub id: str
+    pub task_id: str
+    pub event: str
+    pub author_name: str
+    pub message: str
+    pub created_at: str
+    pub delivered_at: Option<str>
+    pub delivered_to: Option<str>
+    pub delivery_note: Option<str>
+}
+
+/// A task as lists show it. `key` carries `@origin:counter` when the bare
+/// `PREFIX-number` is ambiguous.
+@derive(std.Json, Eq, Show)
+pub struct TaskSummary {
+    pub key: str
+    pub id: str
+    pub project: str
+    pub project_name: str
+    pub number: i64
+    pub title: str
+    pub description: str
+    pub status: str
+    pub priority: str
+    pub due_date: Option<str>
+    pub parent_task_id: Option<str>
+    pub labels: Vec<str>
+    pub comment_count: i64
+    pub attachment_count: i64
+    pub rigor: Option<str>
+    pub created_at: str
+    pub updated_at: str
+}
+
+/// A task with everything `show` prints.
+@derive(std.Json, Eq, Show)
+pub struct ShowTask {
+    pub summary: TaskSummary
+    pub comments: Vec<TaskComment>
+    pub attachments: Vec<AttachmentRow>
+    pub subtasks: Vec<TaskSummary>
+}
+
+/// Filters of a task list. Empty strings and `None` mean "any".
+@derive(std.Json, Eq, Show)
+pub struct ListFilters {
+    pub project: Option<str>
+    pub statuses: Vec<str>
+    pub priority: Option<str>
+    pub label: Option<str>
+    pub search: Option<str>
+    pub limit: Option<i64>
+    pub all: bool
+}
+
+/// `inbox_items`: one request waiting for its owner.
+@derive(std.Json, Eq, Show)
+pub struct InboxItemRow {
+    pub id: str
+    pub kind: str
+    pub state: str
+    pub owner_id: str
+    pub task_id: Option<str>
+    pub task_key: Option<str>
+    pub run_id: Option<str>
+    pub ask_name: Option<str>
+    pub generation: i64
+    pub reply_host: Option<str>
+    pub reply_thread_id: Option<str>
+    pub expected_head_sha: Option<str>
+    pub title: str
+    pub summary: str
+    pub payload_json: Option<str>
+    pub choices_json: Option<str>
+    pub resolution_choice: Option<str>
+    pub resolution_note: Option<str>
+    pub resolved_by: Option<str>
+    pub resolved_at: Option<str>
+    pub signal_delivered_at: Option<str>
+    pub signal_error: Option<str>
+    pub expires_at: Option<str>
+    pub created_at: str
+}
+
+/// `workflow_runs`: one gate run, pinned to a host, repository and branch.
+@derive(std.Json, Eq, Show)
+pub struct WorkflowRunRow {
+    pub run_id: str
+    pub request_id: str
+    pub host_id: str
+    pub epoch: i64
+    pub repo_id: str
+    pub workspace_id: str
+    pub project_path: str
+    pub task_id: str
+    pub task_key: Option<str>
+    pub base_ref: str
+    pub branch: str
+    pub head_sha: Option<str>
+    pub phase: str
+    pub generation: i64
+    pub active_thread_id: Option<str>
+    pub deadline_at: Option<str>
+    pub payload_json: Option<str>
+    pub result_json: Option<str>
+    pub error: Option<str>
+    pub created_at: str
+    pub updated_at: str
+}
+
+/// `workflow_steps`: one phase attempt of a run, with the thread that did it.
+@derive(std.Json, Eq, Show)
+pub struct WorkflowStepRow {
+    pub run_id: str
+    pub ordinal: i64
+    pub host_id: str
+    pub workspace_id: str
+    pub phase: str
+    pub thread_id: Option<str>
+    pub head_sha: Option<str>
+    pub deadline_at: Option<str>
+    pub payload_json: Option<str>
+    pub result_json: Option<str>
+    pub error: Option<str>
+    pub created_at: str
+    pub updated_at: str
+}
+
+/// `workspaces`: where a task's repository lives on one host.
+@derive(std.Json, Eq, Show)
+pub struct WorkspaceRow {
+    pub id: str
+    pub host_id: str
+    pub repo_id: Option<str>
+    pub path: Option<str>
+    pub t3_project_id: Option<str>
+    pub environment_id: Option<str>
+}
+
+/// `members`: one enrolled installation. `origin` is its replication ID.
+@derive(std.Json, Eq, Show)
+pub struct Member {
+    pub node_id: str
+    pub user_id: str
+    pub role: str
+    pub origin: Option<str>
+    pub public_key: Option<Vec<u8>>
+    pub joined: i64
+    pub revoked: Option<i64>
+}
+
+/// `change_log`: one signed, immutable change. `payload` is the exact signed bytes.
+@derive(std.Json, Eq, Show)
+pub struct Change {
+    pub origin: str
+    pub seq: i64
+    pub version: i64
+    pub revision: i64
+    pub deps_json: str
+    pub depth: i64
+    pub kind: str
+    pub entity_id: str
+    pub payload: Vec<u8>
+    pub signature: Vec<u8>
+}
+
+/// `frontier`: the contiguous applied counter per origin (local only).
+@derive(std.Json, Eq, Show)
+pub struct Frontier {
+    pub origin: str
+    pub applied: i64
+}
+
+/// `field_heads`: one surviving version of one field of one entity.
+@derive(std.Json, Eq, Show)
+pub struct FieldHead {
+    pub entity_id: str
+    pub field: str
+    pub origin: str
+    pub seq: i64
+    pub value_json: str
+}
+
+/// A request to answer an inbox item, submitted on any machine. It becomes an
+/// `answers` row; only the owner's machine turns it into a receipt.
+@derive(std.Json, Eq, Show)
+pub struct AnswerRequest {
+    pub request_id: str
+    pub item_id: str
+    pub submitter_id: str
+    pub actor_node: str
+    pub generation: i64
+    pub task_id: Option<str>
+    pub run_id: Option<str>
+    pub expected_head_sha: Option<str>
+    pub choice: str
+    pub note: Option<str>
+}
+
+/// The owner's terminal verdict on an answer: one accepted per item, ever.
+@derive(std.Json, Eq, Show)
+pub struct Receipt {
+    pub receipt_id: str
+    pub request_id: str
+    pub state: str
+    pub reason: Option<str>
+}
+
+/// `effects`: one owner-only outward action and how far it got.
+@derive(std.Json, Eq, Show)
+pub struct Effect {
+    pub effect_id: str
+    pub owner_id: str
+    pub epoch: i64
+    pub kind: str
+    pub target_id: str
+    pub state: str
+    pub payload_json: Option<str>
+    pub external_id: Option<str>
+    pub error: Option<str>
+}

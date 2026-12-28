@@ -1,0 +1,10 @@
+/// The local store: one `pkg/bsqlite` WAL database per data directory.
+/// All host access arrives through `needs`, so tests can supply their own layers.
+Package {
+    name: "cohors_store"
+    caps: [.Clock, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "cohors_core", caps: [] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

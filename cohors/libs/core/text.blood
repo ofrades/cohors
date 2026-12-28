@@ -1,0 +1,270 @@
+namespace cohors_core
+
+// Text helpers shared by every layer: display keys, citations, lengths and
+// counters. All pure. Nothing here looks at a database or a clock.
+
+/// Longest number text accepted in a key or counter. Eighteen digits always
+/// fit a positive `i64`, so parsing cannot overflow past this check.
+const MAX_DIGITS: u64 = 18
+
+/// Value of the first allocated counter. Counters never go back to zero.
+pub const FIRST_COUNTER: i64 = 1
+
+/// A display key: `PREFIX-number`, or `PREFIX-number@origin:counter` once two
+/// tasks share one number and the bare key became ambiguous.
+@derive(Eq, Show)
+pub struct TaskKey {
+    pub prefix: str
+    pub number: i64
+    pub origin: Option<str>
+    pub counter: i64
+}
+
+/// True once the key names one of several tasks that share a number.
+pub fn TaskKey.is_qualified(k: TaskKey) -> bool {
+    k.origin is .Some(_)
+}
+
+/// The key as people type it.
+pub fn TaskKey.display(k: TaskKey) -> str {
+    let out = "${k.prefix}-${k.number}"
+    if k.origin is .Some(origin) {
+        out.push("@$origin:${k.counter}")
+    }
+    out
+}
+
+/// A `#seq` reference to a comment: `#12`, or `#12@origin:counter` when two
+/// comments of one task share a sequence number.
+@derive(Eq, Show)
+pub struct Citation {
+    pub seq: i64
+    pub origin: Option<str>
+    pub counter: i64
+}
+
+/// True once the citation names one of several comments that share a `seq`.
+pub fn Citation.is_qualified(c: Citation) -> bool {
+    c.origin is .Some(_)
+}
+
+/// The citation as people type it.
+pub fn Citation.display(c: Citation) -> str {
+    let out = "#${c.seq}"
+    if c.origin is .Some(origin) {
+        out.push("@$origin:${c.counter}")
+    }
+    out
+}
+
+/// Parses `HOM-40` or `HOM-40@A:2`. The prefix keeps its case; compare
+/// prefixes with `ascii_eq_ignore_case`. `counter` is `0` without a qualifier.
+pub fn parse_task_key(text: str) -> TaskKey fails { CohorsError } {
+    let raw = text.trim()
+    if raw.len() == 0 {
+        fail .InvalidInput { message: "empty task key" }
+    }
+    let (base, origin, counter) = split_qualified(raw, "task key")?
+    let dash = base.rfind("-") ?? std.u64.MAX
+    if dash == std.u64.MAX || dash == 0 || dash + 1 == base.len() {
+        fail .InvalidInput { message: "task key must be PREFIX-number: $text" }
+    }
+    let number = parse_positive(base[dash + 1..], "task number")?
+    let prefix: view str = base[..dash]
+    for i in 0..prefix.len() {
+        let b = prefix.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok {
+            fail .InvalidInput { message: "task key prefix has a stray character: $text" }
+        }
+    }
+    TaskKey { prefix: prefix.to_owned(), number, origin, counter }
+}
+
+/// Parses `#12` or `#12@A:2`.
+pub fn parse_citation(text: str) -> Citation fails { CohorsError } {
+    let raw = text.trim()
+    if !raw.starts_with("#") {
+        fail .InvalidInput { message: "citation must start with #: $text" }
+    }
+    let body: view str = raw[1..]
+    let (base, origin, counter) = split_qualified(body.to_owned(), "citation")?
+    let seq = parse_positive(base, "comment seq")?
+    Citation { seq, origin, counter }
+}
+
+/// Splits `base` or `base@origin:counter`. A present `@` needs a complete
+/// `origin:counter`; `counter` is `0` and `origin` absent without one.
+priv fn split_qualified(text: str, what: str) -> (str, Option<str>, i64) fails { CohorsError } {
+    let at = text.find("@") ?? std.u64.MAX
+    if at == std.u64.MAX {
+        return (text.clone(), .None, 0)
+    }
+    let base: view str = text[..at]
+    let rest: view str = text[at + 1..]
+    if base.len() == 0 {
+        fail .InvalidInput { message: "$what has nothing before @: $text" }
+    }
+    if rest.contains("@") {
+        fail .InvalidInput { message: "$what has more than one @: $text" }
+    }
+    let colon = rest.rfind(":") ?? std.u64.MAX
+    if colon == std.u64.MAX || colon == 0 || colon + 1 == rest.len() {
+        fail .InvalidInput { message: "$what qualifier must be origin:counter: $text" }
+    }
+    let origin: view str = rest[..colon]
+    let counter = parse_positive(rest[colon + 1..], "$what counter")?
+    (base.to_owned(), .Some(origin.to_owned()), counter)
+}
+
+/// Parses an unsigned decimal with no sign and at most `MAX_DIGITS` digits.
+priv fn parse_positive(text: str, what: str) -> i64 fails { CohorsError } {
+    if text.len() == 0 {
+        fail .InvalidInput { message: "$what is empty" }
+    }
+    if text.len() > MAX_DIGITS {
+        fail .InvalidInput { message: "$what is too large: $text" }
+    }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            fail .InvalidInput { message: "$what is not a number: $text" }
+        }
+    }
+    let n = try { std.num.parse_i64(text)? } catch {
+        std.Overflow { .. } => fail .InvalidInput { message: "$what is too large: $text" }
+        _ => fail .InvalidInput { message: "$what is not a number: $text" }
+    }
+    if n < 1 {
+        fail .InvalidInput { message: "$what must be positive: $text" }
+    }
+    n
+}
+
+/// The next value of a positive signed 64-bit counter. A counter below one is
+/// corrupt data; the last value cannot be advanced and reports a conflict.
+pub fn increment_counter(current: i64) -> i64 fails { CohorsError } {
+    if current < FIRST_COUNTER {
+        fail .InvalidInput { message: "counter is below one: $current" }
+    }
+    if current == std.i64.MAX {
+        fail .Conflict { message: "counter is exhausted" }
+    }
+    current + 1
+}
+
+/// Length of `s` in UTF-16 code units, the unit of `comment_refs.offset_utf16`
+/// and of every JavaScript string index that mirrors these rows.
+pub fn utf16_len(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() {
+        let code: u32 = c
+        if code >= 0x10000 {
+            n += 2
+        } else {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Number of Unicode scalar values in `s`.
+pub fn char_len(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() {
+        n += 1
+    }
+    n
+}
+
+/// `s` with leading and trailing whitespace dropped and every inner run of
+/// whitespace folded to one space. Tabs, newlines and non-breaking spaces count.
+pub fn collapse_whitespace(s: str) -> str {
+    let out = ""
+    let pending = false
+    for c in s.chars() {
+        if std.text.is_whitespace(c) {
+            if out.len() > 0 {
+                pending = true
+            }
+            continue
+        }
+        if pending {
+            out.push(" ")
+            pending = false
+        }
+        std.text.push_char(mut out, c)
+    }
+    out
+}
+
+/// `s` prepared for display and cut to at most `max_chars` scalar values.
+/// Whitespace folds first, the cut lands between scalar values (never inside
+/// an emoji) and a cut title ends in an ellipsis that counts toward the limit.
+/// `max_chars` of zero gives an empty title.
+pub fn truncate_title(s: str, max_chars: u64) -> str {
+    let flat = collapse_whitespace(s)
+    if max_chars == 0 {
+        return ""
+    }
+    if char_len(flat) <= max_chars {
+        return flat
+    }
+    let out = ""
+    let n: u64 = 0
+    for c in flat.chars() {
+        if n + 1 >= max_chars {
+            break
+        }
+        std.text.push_char(mut out, c)
+        n += 1
+    }
+    out.push("…")
+    out
+}
+
+/// `a == b` with ASCII letters compared without case, like SQLite `NOCASE`.
+/// Other bytes, including every non-ASCII character, compare exactly.
+pub fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    std.text.eq_ignore_ascii_case(a, b)
+}
+
+/// Orders two strings as SQLite `NOCASE` does: ASCII letters without case,
+/// then by length. Non-ASCII bytes compare exactly.
+pub fn cmp_ascii_nocase(a: str, b: str) -> Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let x = std.text.ascii_lower(a.byte(i))
+        let y = std.text.ascii_lower(b.byte(i))
+        if x < y {
+            return .Less
+        }
+        if x > y {
+            return .Greater
+        }
+    }
+    if a.len() < b.len() {
+        return .Less
+    }
+    if a.len() > b.len() {
+        return .Greater
+    }
+    .Equal
+}
+
+/// Board order of a status: open work first, closed work last.
+pub fn status_rank(s: TaskStatus) -> u64 {
+    match s {
+        .Backlog => 0
+        .Todo => 1
+        .InProgress => 2
+        .InReview => 3
+        .Done => 4
+        .Canceled => 5
+    }
+}
+
+/// True for the statuses that still wait for someone.
+pub fn TaskStatus.is_open(s: TaskStatus) -> bool {
+    status_rank(s) < status_rank(.Done)
+}

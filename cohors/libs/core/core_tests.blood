@@ -1,0 +1,275 @@
+namespace cohors_core
+
+priv fn check_enum_round_trips() fails { cohors_core.CohorsError } {
+    for s in TASK_STATUSES {
+        assert TaskStatus.parse(s.as_str())? == s
+    }
+    for p in TASK_PRIORITIES {
+        assert TaskPriority.parse(p.as_str())? == p
+    }
+    for k in [CommentKind.User, .Agent, .System] {
+        assert CommentKind.parse(k.as_str())? == k
+    }
+    for r in [Rigor.Low, .Medium, .High] {
+        assert Rigor.parse(r.as_str())? == r
+    }
+    for k in [InboxItemKind.Decision, .MergeApproval, .AppMessage, .Fyi] {
+        assert InboxItemKind.parse(k.as_str())? == k
+    }
+    for s in [InboxItemState.Open, .Resolved, .Expired, .Superseded] {
+        assert InboxItemState.parse(s.as_str())? == s
+    }
+    for p in [RunPhase.Queued, .Explorator, .Praefectus, .Review, .Challenge, .Verify, .AwaitDecision, .AwaitMerge, .Merging, .Done, .Failed, .Canceled] {
+        assert RunPhase.parse(p.as_str())? == p
+    }
+}
+
+test "every enum round trips through its stored text" {
+    check_enum_round_trips()?
+}
+
+test "stored text is the schema's spelling" {
+    assert TaskStatus.InProgress.as_str() == "in_progress"
+    assert TaskStatus.Canceled.as_str() == "canceled"
+    assert InboxItemKind.MergeApproval.as_str() == "merge_approval"
+    assert InboxItemKind.AppMessage.as_str() == "app_message"
+    assert InboxItemKind.Fyi.as_str() == "fyi"
+    assert RunPhase.AwaitDecision.as_str() == "await_decision"
+    assert RunPhase.AwaitMerge.as_str() == "await_merge"
+    assert std.text.show(TaskStatus.InReview) == "TaskStatus.InReview"
+}
+
+test "parse refuses text outside the column's domain" {
+    assert (try TaskStatus.parse("open")) is .Err(.InvalidInput { .. })
+    assert (try TaskStatus.parse("ToDo")) is .Err(.InvalidInput { .. })
+    assert (try TaskStatus.parse("")) is .Err(.InvalidInput { .. })
+    assert (try TaskPriority.parse("medium ")) is .Err(.InvalidInput { .. })
+    assert (try CommentKind.parse("bot")) is .Err(.InvalidInput { .. })
+    assert (try Rigor.parse("none")) is .Err(.InvalidInput { .. })
+    assert (try Rigor.parse("extreme")) is .Err(.InvalidInput { .. })
+    assert (try InboxItemKind.parse("approval")) is .Err(.InvalidInput { .. })
+    assert (try InboxItemState.parse("closed")) is .Err(.InvalidInput { .. })
+    assert (try RunPhase.parse("awaiting_merge")) is .Err(.InvalidInput { .. })
+}
+
+test "parse_task_key reads bare and qualified keys" {
+    let bare = parse_task_key("HOM-39")?
+    assert bare == TaskKey { prefix: "HOM", number: 39, origin: .None, counter: 0 }
+    assert !bare.is_qualified()
+    assert bare.display() == "HOM-39"
+
+    let both = parse_task_key("  HOM-40@A:2 ")?
+    assert both.prefix == "HOM" && both.number == 40
+    assert both.is_qualified()
+    assert both.origin == .Some("A") && both.counter == 2
+    assert both.display() == "HOM-40@A:2"
+
+    let lower = parse_task_key("moh_2-7@desktop-1:12")?
+    assert lower.prefix == "moh_2" && lower.number == 7
+    assert lower.origin == .Some("desktop-1") && lower.counter == 12
+}
+
+test "parse_task_key refuses malformed keys" {
+    for bad in ["", "  ", "HOM", "HOM-", "-39", "HOM-abc", "HOM-0", "HOM--1", "HOM-39@", "@A:2", "HOM-39@A", "HOM-39@:2", "HOM-39@A:", "HOM-39@A:x", "HOM-39@A:0", "HOM-39@A:2@B:3", "H OM-39", "HOM-12345678901234567890"] {
+        let r = try parse_task_key(bad)
+        assert r is .Err(.InvalidInput { .. })
+    }
+    let hidden = try parse_task_key("HOM-39\n")
+    assert hidden is .Ok(_)
+}
+
+test "parse_citation reads bare and qualified comment references" {
+    let bare = parse_citation("#12")?
+    assert bare == Citation { seq: 12, origin: .None, counter: 0 }
+    assert bare.display() == "#12"
+    assert !bare.is_qualified()
+
+    let both = parse_citation(" #12@B:3 ")?
+    assert both.seq == 12 && both.origin == .Some("B") && both.counter == 3
+    assert both.display() == "#12@B:3"
+    assert both.is_qualified()
+
+    assert (try parse_citation("12")) is .Err(.InvalidInput { .. })
+    assert (try parse_citation("#")) is .Err(.InvalidInput { .. })
+    assert (try parse_citation("#0")) is .Err(.InvalidInput { .. })
+    assert (try parse_citation("#1@A")) is .Err(.InvalidInput { .. })
+}
+
+test "utf16_len counts code units, not bytes or scalars" {
+    assert utf16_len("") == 0
+    assert utf16_len("abc") == 3
+    assert utf16_len("Café") == 4
+    assert utf16_len("café") == 5
+    assert utf16_len("😀") == 2
+    assert utf16_len("a😀b") == 4
+    assert utf16_len("日本語") == 3
+    assert utf16_len(" \t\n") == 3
+    assert char_len("a😀b") == 3
+    assert char_len("café") == 5
+}
+
+test "truncate_title folds whitespace and cuts between scalars" {
+    assert truncate_title("  Ship  the\tthing\n", 80) == "Ship the thing"
+    assert truncate_title("Café au lait", 12) == "Café au lait"
+    assert truncate_title("Café au lait", 11) == "Café au la…"
+    assert truncate_title("😀😀😀", 2) == "😀…"
+    assert truncate_title("😀😀😀", 3) == "😀😀😀"
+    assert truncate_title("ab\ncd", 1) == "…"
+    assert truncate_title("anything", 0) == ""
+    assert truncate_title("   ", 10) == ""
+    assert truncate_title("éclair", 2) == "e…"
+    assert char_len(truncate_title("one two three", 7)) == 7
+}
+
+test "ascii case helpers follow SQLite NOCASE" {
+    assert ascii_eq_ignore_case("HOM", "hom")
+    assert ascii_eq_ignore_case("Label One", "LABEL one")
+    assert !ascii_eq_ignore_case("HOM", "H0M")
+    assert !ascii_eq_ignore_case("É", "é")
+    assert cmp_ascii_nocase("abc", "ABD") == .Less
+    assert cmp_ascii_nocase("ABD", "abc") == .Greater
+    assert cmp_ascii_nocase("hom", "HOM") == .Equal
+    assert cmp_ascii_nocase("hom", "homework") == .Less
+    assert cmp_ascii_nocase("É", "e") == .Greater
+    assert std.text.cmp("a", "A") == .Greater
+}
+
+test "status_rank keeps open work before closed work" {
+    for i in 0..TASK_STATUSES.len() {
+        assert status_rank(TASK_STATUSES[i]) == i
+    }
+    assert status_rank(.Backlog) == 0 && status_rank(.Canceled) == 5
+    assert status_rank(.Todo) < status_rank(.InProgress) && status_rank(.InProgress) < status_rank(.InReview)
+    assert status_rank(.InReview) < status_rank(.Done) && status_rank(.Done) < status_rank(.Canceled)
+    assert TaskStatus.Backlog.is_open() && TaskStatus.InReview.is_open()
+    assert !TaskStatus.Done.is_open() && !TaskStatus.Canceled.is_open()
+}
+
+test "increment_counter is checked and stays positive" {
+    assert FIRST_COUNTER == 1
+    assert increment_counter(1)? == 2
+    assert increment_counter(std.i64.MAX - 1)? == std.i64.MAX
+    assert (try increment_counter(std.i64.MAX)) is .Err(.Conflict { .. })
+    let bad: [i64; 3] = [0, -1, std.i64.MIN]
+    for bad in bad {
+        let r = try increment_counter(bad)
+        assert r is .Err(.InvalidInput { .. })
+    }
+}
+
+priv fn sample_task() -> TaskRow {
+    TaskRow {
+        id: "A:7",
+        project_id: "P1",
+        home_id: "desktop",
+        workspace_id: "W1",
+        number: 40,
+        title: "Résumé 😀",
+        description: "",
+        status: TaskStatus.InProgress.as_str(),
+        priority: TaskPriority.High.as_str(),
+        due_date: .None,
+        parent_task_id: .Some("A:1"),
+        position: 1.5,
+        created_at: "2026-12-28T10:00:00Z",
+        updated_at: "2026-12-28T10:00:00Z",
+    }
+}
+
+test "row DTOs encode to snake_case JSON and decode back equal" {
+    let row = sample_task()
+    let text = std.json.encode(row)
+    assert text.contains("\"status\":\"in_progress\"")
+    assert text.contains("\"number\":40")
+    assert text.contains("\"position\":1.5")
+    assert text.contains("\"due_date\":null")
+    assert text.contains("\"parent_task_id\":\"A:1\"")
+    assert text.contains("\"title\":\"Résumé 😀\"")
+    let back = std.json.decode<TaskRow>(text)?
+    assert back == row
+}
+
+test "nested DTO JSON round trips keep vectors and optional bytes" {
+    let task = ShowTask {
+        summary: TaskSummary {
+            key: "HOM-40@A:2",
+            id: "A:7",
+            project: "HOM",
+            project_name: "Home",
+            number: 40,
+            title: "t",
+            description: "",
+            status: "todo",
+            priority: "none",
+            due_date: .None,
+            parent_task_id: .None,
+            labels: ["a", "b"],
+            comment_count: 1,
+            attachment_count: 0,
+            rigor: .Some("low"),
+            created_at: "0",
+            updated_at: "0",
+        },
+        comments: [
+            TaskComment {
+                comment: CommentRow {
+                    id: "A:8",
+                    task_id: "A:7",
+                    kind: "user",
+                    author_name: "rex",
+                    role_name: .None,
+                    thread_host: .None,
+                    thread_id: .None,
+                    body: "see #1",
+                    notified_count: 0,
+                    created_at: "0",
+                    delivered_at: .None,
+                    delivered_to: .None,
+                    delivery_note: .None,
+                    seq: .Some(1),
+                },
+                seq: 1,
+                citations: [],
+            },
+        ],
+        attachments: [],
+        subtasks: [],
+    }
+    let text = std.json.encode(task)
+    assert text.contains("\"labels\":[\"a\",\"b\"]")
+    assert text.contains("\"citations\":[]")
+    assert text.contains("\"rigor\":\"low\"")
+    assert std.json.decode<ShowTask>(text)? == task
+
+    let change = Change {
+        origin: "A",
+        seq: 1,
+        version: 4,
+        revision: 1,
+        deps_json: "{}",
+        depth: 0,
+        kind: "task.create",
+        entity_id: "A:7",
+        payload: [1, 2, 255],
+        signature: [0, 128, 127],
+    }
+    assert std.json.decode<Change>(std.json.encode(change))? == change
+}
+
+test "JSON decode refuses unknown bytes for a DTO" {
+    let bad = try std.json.decode<TaskRow>("{\"id\":42}")
+    assert bad is .Err(_)
+}
+
+test "errors carry their own text" {
+    let e = CohorsError.not_found("task", "HOM-40")
+    assert e == .NotFound { entity: "task", key: "HOM-40" }
+    assert e.is_not_found()
+    assert e.text() == "task not found: HOM-40"
+    assert CohorsError.invalid_input("bad").text() == "bad"
+    assert CohorsError.guard_denied("no").text() == "no"
+    assert CohorsError.conflict("c").text() == "c"
+    assert CohorsError.storage("s").text() == "s"
+    assert CohorsError.external("x").text() == "x"
+    assert !CohorsError.storage("s").is_not_found()
+}

@@ -141,7 +141,7 @@ Set up Cohors (https://github.com/ofrades/cohors) on this machine.
 
 1. **Create a task** in the tracker:
    ```bash
-   bun run tracker/src/cli.ts create --key PROJ-1 --title "Add auth" --project myrepo
+   bun run tracker/src/cli.ts create --title "Add auth" --project myrepo
    ```
 
 2. **Write a Spec** as the dux (post as a comment):

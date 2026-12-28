@@ -11,13 +11,12 @@
 
 ## Decisions Only the Rex Can Make
 
-*(Naming `cohors`, `pkg/bsqlite` WAL storage, and risk-first package order are settled with the dux.)*
+*(Settled by the dux: the name `cohors`, `pkg/bsqlite` storage opened only by the service, risk-first order, and that clicking a merge notification always opens the inbox item.)*
 
 | # | Decision | Options | Recommendation |
 |---|---|---|---|
 | **R1** | **Outbound Worker pull TLS exception** | System `curl` for this single internet call until `pkg/tls` is audited / `pkg/tls/openssl` lands vs pure Blood `pkg/http` TLS now | **System `curl` for this single call** (safety of people's private messages wins over purity; ~30 lines, zero C of ours) |
 | **R2** | **Approve full Blood Phase 2 build** | Proceed to Phase 2 (Mistral/DeepSeek) starting with Wave 1 riskiest packages (`bsqlite` store + WASM Worker + pure-Blood D-Bus) vs pause | **Proceed**, gated by the stop lines in §8 |
-| **R3** | **Merge approval on desktop toast** | Clicking a `merge_approval` toast always opens the inbox item in browser vs adding a 1-click "Merge" button on the toast | **Always open inbox item** (prevents accidental merges; `fyi` toasts allow 1-click Dismiss) |
 | **R4** | **Switchover rollback window** | Accept that rolling back to the untouched old `cohors-public` folder after a day of use loses tasks/comments/decisions made during that day vs keeping a daily manual export during week 1 | **Accept clean break** after a 24 h port-4681 soak; keep old folder untouched until rex signs off |
 
 ---

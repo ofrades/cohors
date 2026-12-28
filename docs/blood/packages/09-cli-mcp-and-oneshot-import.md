@@ -8,7 +8,7 @@
 ## Goal
 
 Assemble:
-1. The single release binary `cohors/cmd/cohors/` implementing the clean new `cohors` CLI (`PLAN.md` §2 — zero `home-tasks` alias/symlink/flags!), attach-to-daemon via `ctl.sock` with direct `bsqlite` WAL fallback when stopped, AND built-in stdio MCP server (`cohors mcp` via Blood `0.0.25`'s `pkg/mcp` + `pkg/mcp/stdio`).
+1. The single release binary `cohors/cmd/cohors/` implementing the clean new `cohors` CLI (`PLAN.md` §2 — zero `home-tasks` alias/symlink/flags!), attach-to-daemon via `ctl.sock` only (the CLI never opens the database), AND built-in stdio MCP server (`cohors mcp` via Blood `0.0.25`'s `pkg/mcp` + `pkg/mcp/stdio`).
 2. A **separate throwaway tool** `cohors/tools/import_legacy/` (never linked into `cmd/cohors`, deleted after the rex accepts the switch!) that performs a one-time lossless migration from `tracker.jsonl` + `blobs/` + `config.json` + `coordinator.json` + `inbox/*.json` into `cohors.db` with exact per-table counts and field-by-field SHA-256 content verification!
 
 ## Mandatory Pre-Reading (Read First!)
@@ -47,7 +47,7 @@ Matches `PLAN.md` §2 table 1:1 with strict unknown-flag refusal (exit `1` + all
 - `cohors feedback status|show|pull|triage|reply`
 - `cohors config onboarding pending|clear` · `cohors config models`
 - `cohors serve [--port 4680] [--open] [--tailscale]` · `cohors open [KEY]` · `cohors init` · `cohors backup <PATH>` · `cohors mcp [--read-only]`
-- **Attach-or-direct:** Probes `$XDG_RUNTIME_DIR/cohors/ctl.sock` first; falls back to direct `cohors_store.Store.open` if daemon is stopped (`inbox wait` and `run start` require a live daemon).
+- **Service only:** every command goes through `$XDG_RUNTIME_DIR/cohors/ctl.sock`. Only the service opens `cohors.db`. Two processes opening it at the same moment fail with `Error.Busy` at once: `set_busy_timeout` does not cover the open itself (dux check, 28 Dec: about half of 16 tries had at least one refused; no data was harmed). If the socket does not answer, start `cohors.service` with `systemctl --user start`, wait up to 5 s, retry once, then exit 1 with one clear line. Test: 50 commands started at the same time all succeed, also when the service was stopped before.
 
 ### 2. Stdio MCP (`cohors mcp`)
 Built on `pkg/mcp` + `pkg/mcp/stdio` (supporting `2025-06-18`, `2025-11-25`, `2026-07-28`):

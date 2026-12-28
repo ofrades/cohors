@@ -47,6 +47,10 @@ Port the entire `inbox/` Cloudflare Worker + D1 feedback receiver into pure Bloo
 - `POST /v1/collector/messages/:id/answer` -> Bearer, `{ text }` (`1..4000` chars), extends `expires_at >= answered_at + ANSWER_RETENTION_DAYS`
 - `POST /v1/collector/purge` & `scheduled()` -> deletes expired `messages` and `rate_limits`
 
+## Contract gate
+
+The existing suite `inbox/src/worker.test.ts` talks to the Worker over HTTP. Before the old Worker is removed, run a temporary copy of that suite against the new `.wasm` Worker, changing only what starts the Worker, never an expected value. Every test must pass. Also run many requests at the same time: the loader shares one WebAssembly instance, so two people's messages must never mix.
+
 ## Tests to Write
 
 - `worker_tests.blood`: strict validation (unknown keys rejected, lengths, BCP-47, device_code), CORS allowlist, CT token check, `SQL`/`REPLY` state machine steps.

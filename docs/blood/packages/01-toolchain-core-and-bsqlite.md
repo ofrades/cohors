@@ -69,6 +69,10 @@ Namespace `cohors_store`. Wraps `bsqlite.Database` (linear):
 - `Store.backup_to(mut s: Store, dest_path: str) needs { std.sys.Fs } fails { cohors_core.CohorsError }` (checkpoints WAL, copies main DB atomically with mode `0600`, reopens destination read-only and verifies `PRAGMA integrity_check = ok`).
 - `Store.query`, `Store.exec`, `Store.exec_params`, `Store.transaction_immediate`, `Store.close(move s)`.
 
+## Found in review: opening is not covered by the busy timeout
+
+Only the service opens `cohors.db`. Two processes opening it at the same moment fail with `Error.Busy` at once: `set_busy_timeout` does not cover the open itself (dux check, 28 Dec: about half of 16 tries had at least one refused; no data was harmed). `Store.open` retries `Busy` with a short random wait for up to 5 s. Tests: 16 pairs of processes opening the same database at once, all succeed; `kill -9` of two writers at 6 different moments with no acknowledged write lost, on a real disk (not `/tmp`, which is memory on this machine).
+
 ## Tests to Write
 
 - `core_tests.blood`: enum round-trips, `parse_task_key`, `utf16_len`/`truncate_title` (accents, emoji, whitespace), JSON encode/decode.

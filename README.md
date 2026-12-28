@@ -105,7 +105,7 @@ Set up Cohors (https://github.com/ofrades/cohors) on this machine.
 8. Propose a concrete per-role model routing table for `tracker/data/config.json` based on the enabled providers/models here (see `cos/routing/policy.md`): make sure `quaesitor` and `provocator` do not share `praefectus`'s exact `instanceId` + `model`. Ask before locking it in if multiple good options exist, or leave `routing: {}` for onboarding.
 9. Set up a systemd user service (`~/.config/systemd/user/home-tasks.service`) running `<repo>/tracker/bin/home-tasks serve --port 4680` with `~/.local/bin` and Bun's shims on `PATH` so `t3` is found. Enable and start it.
 10. If I asked for Tailscale access, run `tailscale serve --bg --set-path / 4680` (check existing `tailscale serve status` first so existing subpaths or other ports stay intact).
-11. Check that GET requests to `/`, `/api/board`, `/api/capabilities` and `/api/config` return 200. Verify `home-tasks list`, `t3 workflow list` and a clean `git status`. Report which providers/models are enabled, the repos configured in `thread-sources.json`, and the board URL.
+11. Verify: `curl` `/` (200), `/api/board` (200), `/api/capabilities`, `/api/config`, `home-tasks list`, `t3 workflow list`, and `git status` is clean. Report which providers/models are enabled, the repos configured in `thread-sources.json`, and the board URL.
 ```
 
 ### Prerequisites

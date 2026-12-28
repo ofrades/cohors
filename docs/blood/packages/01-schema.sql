@@ -16,10 +16,8 @@ CREATE TABLE IF NOT EXISTS projects (
   next_task_number INTEGER NOT NULL DEFAULT 1 CHECK (next_task_number >= 1),
   color TEXT NOT NULL,
   folder_id TEXT REFERENCES folders(id),
-  linked_bb_project_id TEXT,
   created_at TEXT NOT NULL,
-  CHECK (prefix = upper(prefix)),
-  CHECK (linked_bb_project_id IS NULL OR linked_bb_project_id GLOB 'proj_*')
+  CHECK (prefix = upper(prefix))
 );
 
 CREATE TABLE IF NOT EXISTS workspaces(
@@ -64,7 +62,7 @@ CREATE TABLE IF NOT EXISTS comments (
   task_id TEXT NOT NULL REFERENCES tasks(id),
   kind TEXT NOT NULL CHECK (kind IN ('user', 'agent', 'system')),
   author_name TEXT NOT NULL,
-  preset_name TEXT,
+  role_name TEXT,
   thread_host TEXT,
   thread_id TEXT,
   body TEXT NOT NULL,
@@ -74,7 +72,7 @@ CREATE TABLE IF NOT EXISTS comments (
   delivered_to TEXT,
   delivery_note TEXT,
   seq INTEGER,
-  CHECK (thread_id IS NULL OR thread_id GLOB 'thr_*')
+  CHECK (thread_id IS NULL OR thread_id <> '')
 );
 
 CREATE TABLE IF NOT EXISTS attachments (
@@ -97,13 +95,13 @@ CREATE TABLE IF NOT EXISTS task_threads (
   host_id TEXT NOT NULL,
   workspace_id TEXT NOT NULL REFERENCES workspaces(id),
   thread_id TEXT NOT NULL,
-  preset_name TEXT NOT NULL,
+  role_name TEXT NOT NULL,
   title TEXT NOT NULL,
   live_status TEXT NOT NULL CHECK (live_status IN ('starting', 'working', 'idle', 'completed', 'failed')),
   attached_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   UNIQUE (task_id, host_id, thread_id),
-  CHECK (thread_id GLOB 'thr_*')
+  CHECK (thread_id <> '')
 );
 
 CREATE TABLE IF NOT EXISTS handoff_notices (
@@ -116,23 +114,6 @@ CREATE TABLE IF NOT EXISTS handoff_notices (
   delivered_at TEXT,
   delivered_to TEXT,
   delivery_note TEXT
-);
-
-CREATE TABLE IF NOT EXISTS presets (
-  id TEXT PRIMARY KEY NOT NULL,
-  name TEXT NOT NULL COLLATE NOCASE,
-  provider_id TEXT NOT NULL,
-  model_id TEXT NOT NULL,
-  reasoning_level TEXT NOT NULL,
-  permission_mode TEXT NOT NULL,
-  instructions TEXT NOT NULL,
-  builtin INTEGER NOT NULL DEFAULT 0 CHECK (builtin IN (0, 1)),
-  created_at TEXT NOT NULL,
-  environment_kind TEXT NOT NULL DEFAULT 'project-default'
-    CHECK (environment_kind IN ('project-default', 'new-worktree')),
-  base_branch TEXT,
-  machine_id TEXT,
-  service_tier TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_projects_folder ON projects(folder_id);
@@ -152,7 +133,6 @@ CREATE INDEX IF NOT EXISTS idx_handoff_notices_pending
 CREATE INDEX IF NOT EXISTS idx_number ON tasks(project_id,number);
 CREATE INDEX IF NOT EXISTS idx_prefix ON projects(prefix);
 CREATE INDEX IF NOT EXISTS idx_label_name ON labels(project_id,name);
-CREATE INDEX IF NOT EXISTS idx_preset_name ON presets(name);
 
 CREATE TABLE IF NOT EXISTS comment_refs(
   comment_id TEXT NOT NULL REFERENCES comments(id), offset_utf16 INTEGER NOT NULL,

@@ -63,6 +63,10 @@ Built on `pkg/mcp` + `pkg/mcp/stdio` (supporting `2025-06-18`, `2025-11-25`, `20
   3. Through the private socket re-read all rows and blob digests. Compare per-table counts and canonical SHA-256 across every legacy column and all blob bytes. Only after matching, finalize signed baseline history, seal the bootstrap endpoint and print `IMPORT_VERIFIED`. Discard failed staging directories. Never import independently on another replica. Test that an empty peer reconstructs the same public projections with no historical effects or secrets.
   4. Normal IPC, backup, MCP and verification use the installed service only. `cohors open` redeems a local browser ticket. Production enrollment uses the configured authority. Do not merge unrelated initialized clusters automatically.
 
+## Fields that are not carried over
+
+The new tables hold nothing of the old bb system: `linked_bb_project_id` and the `presets` table are gone (model choices live in `config_values`), and `preset_name` becomes `role_name`. Thread ids are stored exactly as T3 Code gives them; never check their prefix. The importer writes every dropped value to a report file beside the first backup, so nothing disappears unseen.
+
 ## Tests to Write
 
 - `cli_tests.blood`: strict flag rejection for every command group; end-to-end `init -> project new -> task new -> task comment Spec: -> task move in_progress -> task list -> backup`; `inbox ask -> resolve` (agent shell refused, stale head refused); `mcp.Session` JSON-RPC tests (`initialize`, `2026-07-28` `server/discover`, `tools/list`, `tools/call`, `--read-only` check).

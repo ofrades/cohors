@@ -28,6 +28,12 @@ test "package 01 accepts concurrent display numbers but only one winner" {
             COMMIT;
             """)?
         assert (try db.exec("UPDATE answers SET state='accepted',receipt_id='A:5' WHERE request_id='B:3'")) is .Err(.Constraint)
+        let _ = db.exec("""
+            INSERT INTO comments(id,task_id,kind,author_name,body,created_at,thread_host,thread_id)
+              VALUES ('A:6','A:1','agent','agent','from T3','0','A','mcp:launch:example');
+            INSERT INTO task_threads(id,task_id,host_id,workspace_id,thread_id,role_name,title,live_status,attached_at,updated_at)
+              VALUES ('A:7','A:1','A','w','thread:delegated-task:example','miles','work','working','0','0');
+            """)?
         assert db.query("SELECT id FROM tasks WHERE number=40")?.len() == 2
         assert db.query("SELECT id FROM comments WHERE seq=1")?.len() == 2
         assert db.query("SELECT request_id FROM answers WHERE state='accepted'")?.len() == 1

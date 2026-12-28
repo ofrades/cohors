@@ -20,9 +20,10 @@ const BOARD_HTML = readFileSync(join(import.meta.dir, "board.html"), "utf8");
 
 /**
  * The board's comment form posts the owner's words (`kind=user`). A browser
- * sends `Origin` on POST. Requiring a same-host origin helps prevent an
- * agent script from accidentally posting as the owner. A determined local
- * caller can supply that header.
+ * sends `Origin` on every POST; a script calling the endpoint directly does
+ * not, so requiring a same-host `Origin` keeps an agent's `curl` from being
+ * delivered as the owner. This guards against accidents, not a determined
+ * caller on this machine.
  */
 export function fromBoardPage(request: Request): boolean {
   const origin = request.headers.get("origin");

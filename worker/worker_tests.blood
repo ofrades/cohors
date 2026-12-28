@@ -1,0 +1,842 @@
+namespace cohors_worker
+
+fn raw(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+fn fields(json: str) -> Vec<Field> {
+    match body_fields(raw(json).view_of()) {
+        .Ok(f) => f,
+        .Err(_) => [],
+    }
+}
+
+fn opt_str(o: Option<str>) -> str {
+    match o.clone() {
+        .Some(v) => v,
+        .None => "",
+    }
+}
+
+fn err_of_new_message(json: str) -> str {
+    match body_fields(raw(json).view_of()) {
+        .Err(m) => m,
+        .Ok(f) => match validate_new_message(f, ["app_a", "app_b"]) {
+            .Err(m) => m,
+            .Ok(_) => "",
+        },
+    }
+}
+
+fn err_of_answer(json: str) -> str {
+    match validate_answer_body(raw(json).view_of()) {
+        .Err(m) => m,
+        .Ok(_) => "",
+    }
+}
+
+fn err_of_ack(json: str) -> str {
+    match validate_ack_body(.Some(raw(json))) {
+        .Err(m) => m,
+        .Ok(_) => "",
+    }
+}
+
+test "strict schema: unknown keys, types and every field rule" {
+    let GOOD = "{\"app\":\"app_a\",\"text\":\"hi\",\"page\":\"/p\",\"app_version\":\"1.0\",\"language\":\"en\",\"device_code\":\"devA_0123456789abcdef0123456789abcdef\"}"
+    assert err_of_new_message(GOOD) == ""
+    assert err_of_new_message("{\"role\":\"admin\"}") == "unknown field: role"
+    assert err_of_new_message("[]") == "expected a JSON object"
+    assert err_of_new_message("null") == "expected a JSON object"
+    assert err_of_new_message("{\"app\":1}") == "app is not allowed"
+    assert err_of_new_message("{\"app\":\"APP_A\"}") == "app is not allowed"
+    assert err_of_new_message("{\"app\":\"app_b\"}") == "text must be a string"
+    assert err_of_new_message("{\"app\":\"app_a\",\"text\":5}") == "text must be a string"
+    assert err_of_new_message("{\"app\":\"app_a\",\"text\":\"a\\u001bb\"}") == "text contains disallowed control characters"
+    assert err_of_new_message("{\"app\":\"app_a\",\"text\":\" \\t \"}") == "text must be 1-4000 characters"
+    assert err_of_new_message("{\"app\":\"app_a\",\"text\":\"ok\"}") == "page must be a string"
+    assert err_of_new_message("{\"app\":\"app_a\",\"text\":\"ok\",\"page\":\"x\\u000ay\"}") == "page must be 1-200 printable characters"
+    assert err_of_new_message("{\"app\":\"app_a\",\"text\":\"ok\",\"page\":\"p\"}") == "app_version must be a string"
+    assert err_of_new_message("{\"app\":\"app_a\",\"text\":\"ok\",\"page\":\"p\",\"app_version\":\"\\u007f\"}") == "app_version must be 1-64 printable characters"
+    assert err_of_new_message("{\"app\":\"app_a\",\"text\":\"ok\",\"page\":\"p\",\"app_version\":\"1\"}") == "language must be a string"
+    assert err_of_new_message("{\"app\":\"app_a\",\"text\":\"ok\",\"page\":\"p\",\"app_version\":\"1\",\"language\":\"english\"}") == "language must be a valid BCP-47 tag"
+    assert err_of_new_message("{\"app\":\"app_a\",\"text\":\"ok\",\"page\":\"p\",\"app_version\":\"1\",\"language\":\"en-US\"}") == "device_code must be 32-128 URL-safe characters [A-Za-z0-9_-]"
+    assert err_of_new_message("{\"app\":\"app_a\",\"text\":\"ok\",\"page\":\"p\",\"app_version\":\"1\",\"language\":\"en\",\"device_code\":\"short\"}") == "device_code must be 32-128 URL-safe characters [A-Za-z0-9_-]"
+    assert err_of_new_message("{\"app\":\"app_a\",\"text\":\"ok\",\"page\":\"p\",\"app_version\":\"1\",\"language\":\"en\",\"device_code\":\"devA_0123456789abcdef0123456789abcdef\",\"reply_email\":5}") == "reply_email must be a string or null"
+    assert err_of_new_message("{\"app\":\"app_a\",\"text\":\"ok\",\"page\":\"p\",\"app_version\":\"1\",\"language\":\"en\",\"device_code\":\"devA_0123456789abcdef0123456789abcdef\",\"reply_email\":\"nope\"}") == "reply_email is invalid"
+    assert err_of_new_message("{\"app\":\"app_a\",\"text\":\"ok\",\"page\":\"p\",\"app_version\":\"1\",\"language\":\"en\",\"device_code\":\"devA_0123456789abcdef0123456789abcdef\",\"reply_email\":\"\"}") == ""
+    assert err_of_new_message("{\"app\":\"app_a\",\"text\":\"ok\",\"page\":\"p\",\"app_version\":\"1\",\"language\":\"en\",\"device_code\":\"devA_0123456789abcdef0123456789abcdef\",\"reply_email\":null}") == ""
+    assert err_of_new_message("{\"app\":\"app_a\",\"text\":\"ok\",\"page\":\"p\",\"app_version\":\"1\",\"language\":\"en\",\"device_code\":\"devA_0123456789abcdef0123456789abcdef\",\"text\":\"dup\"}") == ""
+}
+
+test "language tags, device codes, task keys, emails and message ids" {
+    for tag in ["en", "pt", "pt-BR", "zh-Hans", "de-CH-1996", "sgn-BE-FR"] {
+        assert is_language(tag)
+    }
+    for tag in ["e", "engl", "en-", "-en", "en-abcdefghi", "en_US", "1n", "en-US-"] {
+        assert !is_language(tag)
+    }
+    assert is_device_code("devA_0123456789abcdef0123456789abcdef")
+    assert is_device_code("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    for bad in ["devA_0123456789abcdef012345", "A0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "devA_0123456789abcdef0123456789abcde!", " devA_0123456789abcdef0123456789abcdef", "devA_0123456789abcdef0123456789abcdef.", ""] {
+        assert !is_device_code(bad)
+    }
+    for key in ["PRJA-12", "A-1", "ABCDEFGHIJ-123456"] {
+        assert is_task_key(key)
+    }
+    for key in ["prja-12", "PRJA-01", "PRJA-", "PRJA", "PRJA-1234567", "PRJA-1-2", "1PRJA-1", "PRJA-12a"] {
+        assert !is_task_key(key)
+    }
+    for mail in ["reader@example.com", "a@b.co", "x.y-z+tag@sub.domain.example", "a@b.c.d"] {
+        assert is_email(mail)
+    }
+    for mail in ["@example.com", "reader@", "reader@example", "reader@example.c", "reader@@example.com", "reader @example.com", "a(b)@c.co", "a\"b@c.co", "a\\b@c.co"] {
+        assert !is_email(mail)
+    }
+    assert is_message_id("msg_000000001_aaaaaaaaaaaaaaaaaaaa")
+    assert is_message_id("msg_0my7tbyt3_02c796bb6fed0de645f8")
+    for bad in ["msg_000000001_aaaaaaaaaaaaaaaaaaa", "msg_000000001_AAAAAAAAAAAAAAAAAAAA", "msg_000000001G_aaaaaaaaaaaaaaaaaaaa", "msg_000000001_aaaaaaaaaaaaaaaaaaaa ", "msg-000000001_aaaaaaaaaaaaaaaaaaaa"] {
+        assert !is_message_id(bad)
+    }
+    assert is_app_id("app_a")
+    assert !is_app_id("App_a")
+    assert !is_app_id("1app")
+    assert !is_app_id("a.b")
+}
+
+test "JavaScript trim, UTF-16 length and control characters" {
+    assert js_trim("  hi  ") == "hi"
+    assert js_trim("\t\n\r x \u{00a0}\u{3000}") == "x"
+    assert js_trim("\u{0085}x") == "\u{0085}x"
+    assert js_trim("") == ""
+    assert utf16_len("abc") == 3
+    assert utf16_len("a\u{1F600}b") == 4
+    assert has_any_control("a\u{0000}b")
+    assert has_any_control("a\u{009f}b")
+    assert has_any_control("a\tb")
+    assert !has_any_control("abcd \u{00e9}")
+    assert has_text_control("a\u{000b}b")
+    assert has_text_control("a\u{0085}b")
+    assert !has_text_control("a\tb\nc\rd")
+    assert normalize_newlines("a\r\nb\r\n") == "a\nb\n"
+}
+
+test "ack and answer bodies" {
+    assert validate_ack_body(.None) is .Ok(.None)
+    assert validate_ack_body(.Some(raw(""))) is .Ok(.None)
+    assert validate_ack_body(.Some(raw("{\"task_key\":\"PRJA-12\"}"))) == .Ok(.Some("PRJA-12"))
+    assert validate_ack_body(.Some(raw("{\"task_key\":null}"))) is .Ok(.None)
+    assert validate_ack_body(.Some(raw("{}"))) is .Ok(.None)
+    assert validate_ack_body(.Some(raw("null"))) is .Ok(.None)
+    assert err_of_ack("{\"task_key\":\"bad\"}") == "task_key must match <PROJECT>-<number>"
+    assert err_of_ack("{\"task_key\":1}") == "task_key must match <PROJECT>-<number>"
+    assert err_of_ack("{\"extra\":1}") == "unknown field: extra"
+    assert err_of_ack("[1]") == "expected a JSON object"
+    assert err_of_ack("{\"task_key\":") == "invalid JSON"
+    assert err_of_answer("{\"text\":\" ok \"}") == ""
+    assert err_of_answer("{}") == "text must be a string"
+    assert err_of_answer("{\"text\":\"x\",\"extra\":1}") == "unknown field: extra"
+    assert err_of_answer("{\"text\":\" \\u000b \"}") == "text contains disallowed control characters"
+    assert err_of_answer("{\"text\":\"   \"}") == "text must be 1-4000 characters"
+    assert err_of_answer("{\"text\":\"\\u00e9\"}") == ""
+    let text = match validate_answer_body(raw("{\"text\":\"  Fixed.\\r\\nBye  \"}").view_of()) {
+        .Ok(t) => t,
+        .Err(_) => "",
+    }
+    assert text == "Fixed.\nBye"
+    let too_long: Vec<u8> = Vec.with_capacity(4010u64)
+    too_long.push_str("{\"text\":\"")
+    for _i in 0..4001u64 {
+        too_long.push_byte('a')
+    }
+    too_long.push_str("\"}")
+    assert err_of_answer(too_long.to_str() ?? "") == "text must be 1-4000 characters"
+    let max: Vec<u8> = Vec.with_capacity(4010u64)
+    max.push_str("{\"text\":\"")
+    for _i in 0..4000u64 {
+        max.push_byte('a')
+    }
+    max.push_str("\"}")
+    assert err_of_answer(max.to_str() ?? "") == ""
+}
+
+test "limit, query and canonical encodings" {
+    assert parse_limit("") == .Ok(50u64)
+    assert parse_limit("limit=1") == .Ok(1u64)
+    assert parse_limit("limit=500") == .Ok(100u64)
+    assert parse_limit("limit=0") == .Err("limit must be a positive integer")
+    assert parse_limit("limit=abc") == .Err("limit must be a positive integer")
+    assert parse_limit("limit=1.5") == .Err("limit must be a positive integer")
+    assert parse_limit("limit=-1") == .Err("limit must be a positive integer")
+    assert parse_limit("limit=99999999999999999999") == .Err("limit must be a positive integer")
+    assert query_has("device_code=x&y=1", "device_code")
+    assert query_has("code", "code")
+    assert query_has("codex=1", "code") == false
+    assert query_has("a=1&c%6Fde=2", "code")
+    assert is_canonical_decimal("0", 12u64)
+    assert is_canonical_decimal("1766900000", 12u64)
+    assert !is_canonical_decimal("01766900000", 12u64)
+    assert !is_canonical_decimal("1234567890123", 12u64)
+    assert !is_canonical_decimal("12a", 12u64)
+    assert is_opaque_token("op-0123456789abcdef", 8u64, 64u64)
+    assert !is_opaque_token("short", 8u64, 64u64)
+    assert !is_opaque_token("has space in it", 8u64, 64u64)
+}
+
+test "configuration fails closed" {
+    let cfg = parse_config("", "", "", "", "", "", "")
+    assert cfg.collector_keys.is_empty()
+    assert cfg.response_key is .None
+    assert cfg.rate_limit_salt is .None
+    assert opt_str(cfg.apps_error) == "allowed apps are not configured"
+    assert cfg.origins.is_empty()
+    assert cfg.retention_days == 90u64
+    assert cfg.answer_retention_days == 30u64
+    let full = parse_config(
+        " k1:${K1_HEX},k2:${K2_HEX}, bad, k3:nothex ,k4:${K1_HEX}",
+        " ${RESPONSE_HEX} ",
+        " ${SALT} ",
+        " App_A, app_b ,,app_a ",
+        "https://app-a.example, *, https://app-b.example",
+        " 30 ",
+        "400",
+    )
+    assert full.collector_keys.len() == 3u64
+    assert full.collector_keys.get(0u64)?.id == "k1"
+    assert full.collector_keys.get(1u64)?.id == "k2"
+    assert full.collector_keys.get(2u64)?.id == "k4"
+    match full.response_key {
+        .Some(k) => assert std.enc.hex_str(k) == RESPONSE_HEX,
+        .None => assert false,
+    }
+    assert full.rate_limit_salt == .Some(SALT)
+    assert full.apps == ["app_a", "app_b", "app_a"]
+    assert full.apps_error is .None && opt_str(full.apps_error) == ""
+    assert full.origins == ["https://app-a.example", "https://app-b.example"]
+    assert full.retention_days == 30u64
+    assert full.answer_retention_days == 30u64
+    let bad = parse_config("", "", "", "app_a,BAD APP", "", "0", "366")
+    assert opt_str(bad.apps_error) == "allowed apps configuration is invalid"
+    assert bad.retention_days == 90u64
+    assert bad.answer_retention_days == 30u64
+}
+
+test "CORS allowlist: exact origins, no wildcards, native callers pass" {
+    let origins: Vec<str> = ["https://app-a.example", "https://app-b.example"]
+    let none = evaluate_cors(["content-type: application/json"], origins)
+    assert none.allowed
+    assert none.origin is .None
+    let ok = evaluate_cors(["origin: https://app-a.example"], origins)
+    assert ok.allowed
+    assert ok.origin == .Some("https://app-a.example")
+    let evil = evaluate_cors(["origin: https://evil.example"], origins)
+    assert !evil.allowed
+    let case_change = evaluate_cors(["origin: https://APP-A.example"], origins)
+    assert !case_change.allowed
+    let wildcard = evaluate_cors(["origin: https://app-a.example"], [])
+    assert !wildcard.allowed
+    let empty_origin = evaluate_cors(["origin: "], origins)
+    assert !empty_origin.allowed
+}
+
+test "security headers, preflight and error bodies" {
+    let r = json_reply(200u16, "{\"ok\":true}", .None, [])
+    let text = reply_action(0u64, r)
+    assert text.starts_with("{\"kind\":\"REPLY\",\"handle\":\"0\",\"status\":200,\"headers\":{\"Content-Type\":\"application/json; charset=utf-8\",\"X-Content-Type-Options\":\"nosniff\",\"Cache-Control\":\"no-store\",\"Referrer-Policy\":\"no-referrer\",\"Content-Security-Policy\":\"default-src 'none'; frame-ancestors 'none'\"},\"body\":\"{\\\"ok\\\":true}\"}")
+    let cors = json_reply(200u16, "{}", .Some("https://app-a.example".clone()), [Header { name: "Retry-After", value: "600" }])
+    let text = reply_action(7u64, cors)
+    assert text.contains("\"Retry-After\":\"600\",\"Access-Control-Allow-Origin\":\"https://app-a.example\",\"Vary\":\"Origin\"")
+    assert text.contains("\"handle\":\"7\"")
+    let pre = preflight_reply(.Some("https://app-a.example".clone()))
+    assert pre.status == 204u16
+    assert pre.body == ""
+    assert pre.extra.len() == 3u64
+    assert pre.extra.get(0u64)?.value == "GET, POST, OPTIONS"
+    assert pre.extra.get(1u64)?.value == "Content-Type, Authorization, X-Device-Code"
+    assert pre.extra.get(2u64)?.value == "600"
+    let e = error_reply(404u16, "not found", .None)
+    assert e.body == "{\"error\":\"not found\"}"
+    assert e.status == 404u16
+    let quoted = error_reply(400u16, "unknown field: \"x\"", .None)
+    assert quoted.body == "{\"error\":\"unknown field: \\\"x\\\"\"}"
+}
+
+const K1_HEX: str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+const K2_HEX: str = "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
+const RESPONSE_HEX: str = "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f"
+const SALT: str = "test-rate-limit-salt-0123456789abcdef-klmn"
+const RESPONSE_KEY: [u8; 32] = [0x40u8, 0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8, 0x46u8, 0x47u8, 0x48u8, 0x49u8, 0x4au8, 0x4bu8, 0x4cu8, 0x4du8, 0x4eu8, 0x4fu8, 0x50u8, 0x51u8, 0x52u8, 0x53u8, 0x54u8, 0x55u8, 0x56u8, 0x57u8, 0x58u8, 0x59u8, 0x5au8, 0x5bu8, 0x5cu8, 0x5du8, 0x5eu8, 0x5fu8]
+
+// The published vectors of wire-vectors.json, computed by Node's HMAC in scripts/gen-vectors.mjs.
+const V_REQUEST_MAC: str = "d8a88697f05974845fedc25ee0da8560312bb27c49d4bae2d7e951a676aecf48"
+const V_REQUEST_K2_MAC: str = "1b75b7baa4be5a8563d558e022b5bb77219b28a1f2ebccf77fc288ed46ff18de"
+const V_READ_MAC: str = "412e52f6bee11e53c1cd5802c07a48f54cb8feab18e583774bc8b1466656cdaf"
+const V_RESPONSE_MAC: str = "ccd99bf0c2effef430a526278c5b63a43f8351667880af184e7677028bb5f9d9"
+const V_DIGEST: str = "5cfed84c8efdb769feb49c298f05599dde7c36f734494d091bafc3ff01e37f48"
+const V_BODY_SHA: str = "b5c493a70739550927398186444d07d759b4efcc8b724661d34f79582b18e1a0"
+
+const V_BODY: str = "{\"task_key\":\"PRJA-12\"}"
+const V_TARGET: str = "/v1/collector/messages/msg_000000001_aaaaaaaaaaaaaaaaaaaa/ack"
+const V_RESPONSE_BODY: str = "{\"id\":\"msg_000000001_aaaaaaaaaaaaaaaaaaaa\",\"status\":\"collected\",\"collected_at\":\"2025-12-28T10:00:00.000Z\",\"task_key\":\"PRJA-12\"}"
+
+test "wire vectors: Blood reproduces Node's request, response and digest bytes" {
+    assert sha256_hex(V_BODY) == V_BODY_SHA
+    assert sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let k1 = parse_key_hex(K1_HEX) ?? RESPONSE_KEY
+    let k2 = parse_key_hex(K2_HEX) ?? RESPONSE_KEY
+    let base = request_base("k1", "https://inbox.example", "POST", V_TARGET, "1766900000", "00112233445566778899aabbccddeeff", "op-0123456789abcdef", V_BODY_SHA)
+    assert base.len() == 262u64
+    assert base.byte(0u64) == 0u8 && base.byte(2u64) == 0u8 && base.byte(3u64) == 13u8
+    let tag = std.crypto.hmac_sha256(k1, base.view_of())
+    assert std.enc.hex_str(tag) == V_REQUEST_MAC
+    let base2 = request_base("k2", "https://inbox.example", "POST", V_TARGET, "1766900000", "00112233445566778899aabbccddeeff", "op-0123456789abcdef", V_BODY_SHA)
+    let tag2 = std.crypto.hmac_sha256(k2, base2.view_of())
+    assert std.enc.hex_str(tag2) == V_REQUEST_K2_MAC
+    let read = request_base("k1", "https://inbox.example", "GET", "/v1/collector/messages?limit=50", "1766900000", "ffeeddccbbaa99887766554433221100", "op-fedcba9876543210", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    assert std.enc.hex_str(std.crypto.hmac_sha256(k1, read.view_of())) == V_READ_MAC
+    let res = response_base(V_REQUEST_MAC, "200", sha256_hex(V_RESPONSE_BODY))
+    assert std.enc.hex_str(std.crypto.hmac_sha256(RESPONSE_KEY, res.view_of())) == V_RESPONSE_MAC
+    assert operation_digest("POST", V_TARGET, V_BODY_SHA) == V_DIGEST
+    let lp = lp_concat(["a", "bc"])
+    assert lp.len() == 11u64
+    assert lp.byte(3u64) == 1u8 && lp.byte(4u64) == 'a' && lp.byte(10u64) == 'c'
+    assert hmac_hex(RESPONSE_KEY, res.view_of()) == V_RESPONSE_MAC
+}
+
+fn collector_headers(mac: str) -> Vec<str> {
+    [
+        "x-cohors-key: k1",
+        "x-cohors-time: 1766900000",
+        "x-cohors-nonce: 00112233445566778899aabbccddeeff",
+        "x-cohors-operation: op-0123456789abcdef",
+        "x-cohors-mac: $mac",
+    ]
+}
+
+fn authed(headers: Vec<str>, target: str, body_sha: str, now_s: u64) -> AuthResult {
+    let cfg = parse_config("k1:${K1_HEX},k2:${K2_HEX}", RESPONSE_HEX, SALT, "app_a", "", "90", "30")
+    check_collector(cfg, headers, "POST", target, "https://inbox.example", body_sha, now_s)
+}
+
+fn cfg_of(keys: str, response: str) -> Config {
+    parse_config(keys, response, SALT, "app_a", "", "90", "30")
+}
+
+test "collector authentication: configuration, bearer refusal, malformed headers" {
+    let mac = V_REQUEST_MAC
+    let none = check_collector(cfg_of("", ""), [], "POST", V_TARGET, "https://inbox.example", V_BODY_SHA, 1766900000u64)
+    assert none is .Unconfigured(_)
+    let no_response_key = check_collector(cfg_of("k1:${K1_HEX}", ""), collector_headers(mac), "POST", V_TARGET, "https://inbox.example", V_BODY_SHA, 1766900000u64)
+    assert no_response_key is .Unconfigured(_)
+    let bearer = check_collector(cfg_of("k1:${K1_HEX}", RESPONSE_HEX), ["authorization: Bearer test-collector-token-0123456789abcdef-ghij"], "POST", V_TARGET, "https://inbox.example", V_BODY_SHA, 1766900000u64)
+    assert bearer is .Unauthorized(_)
+    let beside: Vec<str> = ["authorization: Bearer x"]
+    beside.push("x-cohors-key: k1")
+    let bearer_beside = check_collector(cfg_of("k1:${K1_HEX}", RESPONSE_HEX), beside, "POST", V_TARGET, "https://inbox.example", V_BODY_SHA, 1766900000u64)
+    assert bearer_beside is .Unauthorized(_)
+    assert authed([], V_TARGET, V_BODY_SHA, 1766900000u64) is .Unauthorized(_)
+    let full = collector_headers(mac)
+    let joined: Vec<str> = ["x-cohors-key: k1, k2", "x-cohors-time: 1766900000", "x-cohors-nonce: 00112233445566778899aabbccddeeff", "x-cohors-operation: op-0123456789abcdef", "x-cohors-mac: $mac"]
+    let dup = check_collector(cfg_of("k1:${K1_HEX},k2:${K2_HEX}", RESPONSE_HEX), joined, "POST", V_TARGET, "https://inbox.example", V_BODY_SHA, 1766900000u64)
+    assert dup is .Unauthorized(_)
+    let repeated = full.clone()
+    repeated.push("x-cohors-key: k1")
+    let twice = check_collector(cfg_of("k1:${K1_HEX}", RESPONSE_HEX), repeated, "POST", V_TARGET, "https://inbox.example", V_BODY_SHA, 1766900000u64)
+    assert twice is .Unauthorized(_)
+    assert authed(collector_headers("00"), V_TARGET, V_BODY_SHA, 1766900000u64) is .Unauthorized(_)
+    let upper: Vec<str> = ["x-cohors-key: k1", "x-cohors-time: 1766900000", "x-cohors-nonce: 00112233445566778899AABBCCDDEEFF", "x-cohors-operation: op-0123456789abcdef", "x-cohors-mac: $mac"]
+    assert authed(upper, V_TARGET, V_BODY_SHA, 1766900000u64) is .Unauthorized(_)
+    let zero: Vec<str> = ["x-cohors-key: k1", "x-cohors-time: 01766900000", "x-cohors-nonce: 00112233445566778899aabbccddeeff", "x-cohors-operation: op-0123456789abcdef", "x-cohors-mac: $mac"]
+    assert authed(zero, V_TARGET, V_BODY_SHA, 1766900000u64) is .Unauthorized(_)
+    let short_op: Vec<str> = ["x-cohors-key: k1", "x-cohors-time: 1766900000", "x-cohors-nonce: 00112233445566778899aabbccddeeff", "x-cohors-operation: short", "x-cohors-mac: $mac"]
+    assert authed(short_op, V_TARGET, V_BODY_SHA, 1766900000u64) is .Unauthorized(_)
+    assert authed(full, V_TARGET, V_BODY_SHA, 1766900000u64) is .Ok(_)
+    let ok = authed(full, V_TARGET, V_BODY_SHA, 1766900000u64)
+    if ok is .Ok(a) {
+        assert a.key_id == "k1"
+        assert a.time == 1766900000u64
+        assert a.tag_hex == mac
+        assert a.digest == V_DIGEST
+        assert a.operation == "op-0123456789abcdef"
+    } else {
+        assert false
+    }
+}
+
+test "collector authentication: wrong key, unknown key, stale time, tampered fields" {
+    let mac = V_REQUEST_MAC
+    let full = collector_headers(mac)
+    let unknown_key: Vec<str> = ["x-cohors-key: k9", "x-cohors-time: 1766900000", "x-cohors-nonce: 00112233445566778899aabbccddeeff", "x-cohors-operation: op-0123456789abcdef", "x-cohors-mac: $mac"]
+    assert authed(unknown_key, V_TARGET, V_BODY_SHA, 1766900000u64) is .Unauthorized(_)
+    assert authed(full, V_TARGET, V_BODY_SHA, 1766900000u64 + 61u64) is .Unauthorized(_)
+    assert authed(full, V_TARGET, V_BODY_SHA, 1766900000u64 - 61u64) is .Unauthorized(_)
+    assert authed(full, V_TARGET, V_BODY_SHA, 1766900000u64 + 60u64) is .Ok(_)
+    assert authed(full, V_TARGET, V_BODY_SHA, 1766900000u64 - 60u64) is .Ok(_)
+    assert authed(full, "/v1/collector/messages/other/ack", V_BODY_SHA, 1766900000u64) is .Unauthorized(_)
+    assert authed(full, V_TARGET, sha256_hex("other body"), 1766900000u64) is .Unauthorized(_)
+    let other_nonce: Vec<str> = ["x-cohors-key: k1", "x-cohors-time: 1766900000", "x-cohors-nonce: ffeeddccbbaa99887766554433221100", "x-cohors-operation: op-0123456789abcdef", "x-cohors-mac: $mac"]
+    assert authed(other_nonce, V_TARGET, V_BODY_SHA, 1766900000u64) is .Unauthorized(_)
+    let other_op: Vec<str> = ["x-cohors-key: k1", "x-cohors-time: 1766900000", "x-cohors-nonce: 00112233445566778899aabbccddeeff", "x-cohors-operation: op-fedcba9876543210", "x-cohors-mac: $mac"]
+    assert authed(other_op, V_TARGET, V_BODY_SHA, 1766900000u64) is .Unauthorized(_)
+    let other_time: Vec<str> = ["x-cohors-key: k1", "x-cohors-time: 1766900001", "x-cohors-nonce: 00112233445566778899aabbccddeeff", "x-cohors-operation: op-0123456789abcdef", "x-cohors-mac: $mac"]
+    assert authed(other_time, V_TARGET, V_BODY_SHA, 1766900001u64) is .Unauthorized(_)
+    let get = check_collector(cfg_of("k1:${K1_HEX}", RESPONSE_HEX), full, "GET", V_TARGET, "https://inbox.example", V_BODY_SHA, 1766900000u64)
+    assert get is .Unauthorized(_)
+    let other_origin = check_collector(cfg_of("k1:${K1_HEX}", RESPONSE_HEX), full, "POST", V_TARGET, "https://evil.example", V_BODY_SHA, 1766900000u64)
+    assert other_origin is .Unauthorized(_)
+    let long_target = "/v1/collector/messages/${std.text.repeat("x", 2000u64)}/ack"
+    assert authed(full, long_target, V_BODY_SHA, 1766900000u64) is .Unauthorized(_)
+}
+
+test "constant-time MAC check refuses a one-bit change everywhere" {
+    let key = parse_key_hex(K1_HEX) ?? RESPONSE_KEY
+    let base = request_base("k1", "https://inbox.example", "POST", V_TARGET, "1766900000", "00112233445566778899aabbccddeeff", "op-0123456789abcdef", V_BODY_SHA)
+    let tag = std.crypto.hmac_sha256(key, base.view_of())
+    assert std.crypto.hmac_sha256_verify(key, base.view_of(), tag)
+    let flipped: [u8; 32] = tag
+    flipped[31] = flipped[31] ^ 0x01u8
+    assert !std.crypto.hmac_sha256_verify(key, base.view_of(), flipped)
+    let wrong_key = parse_key_hex(K2_HEX) ?? RESPONSE_KEY
+    assert !std.crypto.hmac_sha256_verify(wrong_key, base.view_of(), tag)
+    assert !parse_key_hex("00").is_some()
+    assert !parse_key_hex("${K1_HEX}00").is_some()
+    assert parse_key_hex("000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F") is .None
+}
+
+test "signed replies carry the response tag over request tag, status and body" {
+    let body = V_RESPONSE_BODY
+    let signed = sign_reply(json_reply(200u16, body.clone(), .None, []), RESPONSE_KEY, V_REQUEST_MAC)
+    assert signed.extra.len() == 1u64
+    let mac = signed.extra.get(0u64)?.value
+    assert mac == V_RESPONSE_MAC
+    assert signed.status == 200u16
+    assert signed.body == body
+    let status_bound = sign_reply(json_reply(404u16, "{\"error\":\"message not found\"}", .None, []), RESPONSE_KEY, V_REQUEST_MAC)
+    let res = response_base(V_REQUEST_MAC, "404", sha256_hex("{\"error\":\"message not found\"}"))
+    assert status_bound.extra.get(0u64)?.value == hmac_hex(RESPONSE_KEY, res.view_of())
+}
+
+test "rate-limit rules, buckets and retry hints" {
+    let rules = post_rules("devshort".repeat(3u64), "app_a", .Some("iph ash".replace(" ", "")))
+    assert rules.len() == 5u64
+    assert rules.get(0u64)?.key == "post:dev10m:devshortdevshortdevshort"
+    assert rules.get(0u64)?.max == 5u64 && rules.get(0u64)?.window_seconds == 600u64
+    assert rules.get(1u64)?.max == 20u64 && rules.get(1u64)?.window_seconds == 86400u64
+    assert rules.get(2u64)?.key == "post:app10m:app_a" && rules.get(2u64)?.max == 100u64
+    assert rules.get(3u64)?.max == 500u64
+    assert rules.get(4u64)?.key == "post:ip10m:iphash" && rules.get(4u64)?.max == 60u64
+    assert post_rules("d", "app_a", .None).len() == 4u64
+    let gets = get_rules("d", .Some("i"))
+    assert gets.len() == 2u64
+    assert gets.get(0u64)?.key == "get:dev10m:d" && gets.get(0u64)?.max == 60u64
+    assert gets.get(1u64)?.key == "get:ip10m:i" && gets.get(1u64)?.max == 300u64
+    assert collector_rules("k1").get(0u64)?.key == "collector:10m:k1"
+    let rule = rules.get(0u64) ?? Rule { key: "", window_seconds: 600u64, max: 5u64 }
+    let b = bucket(rule, 2997491u64 * 600u64 + 5u64)
+    assert b.key == "post:dev10m:devshortdevshortdevshort:2997491"
+    assert b.expires_at == 2997492u64 * 600u64
+    assert retry_after(b.expires_at, 2997491u64 * 600u64 + 5u64) == 595u64
+    assert retry_after(10u64, 10u64) == 1u64
+    assert allowed(rule, 5u64)
+    assert !allowed(rule, 6u64)
+    let ip = ip_bucket_id(SALT, "203.0.113.42", "2026-12-28")
+    assert ip.len() == 24u64
+    assert ip == sha256_hex("${SALT}:2026-12-28:203.0.113.42")[0..24u64]
+    assert ip_bucket_id(SALT, "203.0.113.42", "2026-12-29") != ip
+}
+
+test "time formatting: ISO milliseconds and base-36 message ids" {
+    assert iso8601_ms(0u64) == "1970-01-01T00:00:00.000Z"
+    assert iso8601_ms(1766900000000u64) == "2025-12-28T05:33:20.000Z"
+    assert iso8601_ms(1766900000123u64) == "2025-12-28T05:33:20.123Z"
+    assert iso8601_ms(1000u64) == "1970-01-01T00:00:01.000Z"
+    assert base36_pad9(0u64) == "000000000"
+    assert base36_pad9(35u64) == "00000000z"
+    assert base36_pad9(36u64) == "000000010"
+    assert base36_pad9(1798495200000u64) == "0my7tlts0"
+    assert generate_message_id(1798495200000u64, "02c796bb6fed0de645f8${std.text.repeat("0", 44u64)}") == .Ok("msg_0my7tlts0_02c796bb6fed0de645f8")
+    assert generate_message_id(1u64, "short") is .Err(_)
+    assert generate_message_id(1u64, "02C796BB6FED0DE645F8${std.text.repeat("0", 44u64)}") is .Err(_)
+}
+
+fn frame(json: str) -> Request {
+    parse_request(raw(json).view_of()) ?? parse_request(raw("{}").view_of()) ?? fail_parse()
+}
+
+fn fail_parse() -> Request {
+    let c = std.json.Cursor.new(raw("{}").view_of())
+    let cfg = parse_config("", "", "", "", "", "", "")
+    Request { method: "GET", path: "/", query: "", origin: "", headers: [], now_ms: 0u64, has_body: false, body_truncated: false, body_stream_error: false, random_hex: "", cfg }
+}
+
+test "request frame parsing" {
+    let r = frame("{\"method\":\"POST\",\"path\":\"/v1/messages\",\"query\":\"a=b\",\"origin\":\"https://inbox.example\",\"headers\":[\"content-type: application/json\",\"x-device-code: abc\"],\"now_ms\":1766900000000,\"has_body\":true,\"env\":{\"allowed_apps\":\"app_a\"}}")
+    assert r.method == "POST"
+    assert r.path == "/v1/messages"
+    assert r.query == "a=b"
+    assert r.origin == "https://inbox.example"
+    assert r.headers.len() == 2u64
+    assert r.now_ms == 1766900000000u64
+    assert r.has_body
+    assert !r.body_truncated
+    assert r.cfg.apps == ["app_a"]
+    assert parse_request(raw("[]").view_of()) is .None
+    assert parse_request(raw("5").view_of()) is .None
+    let d = frame("{\"method\":\"GET\"}")
+    assert d.path == "/"
+    assert d.cfg.retention_days == 90u64
+    let no_env = frame("{\"method\":\"GET\",\"allowed_apps\":\"app_b\"}")
+    assert no_env.cfg.apps == ["app_b"]
+}
+
+const ENV: str = ",\"env\":{\"rate_limit_salt\":\"${SALT}\",\"allowed_apps\":\"app_a,app_b\",\"allowed_origins\":\"https://app-a.example\",\"retention_days\":\"90\",\"answer_retention_days\":\"30\",\"collector_keys\":\"k1:${K1_HEX}\",\"collector_response_key\":\"${RESPONSE_HEX}\"}"
+
+fn start_json(frame_json: str, body: str) -> str {
+    let req = frame(frame_json)
+    match start(req, raw(body).view_of()) {
+        .Reply(r) => reply_action(0u64, r),
+        .Sql(_, stmts) => sql_action(0u64, stmts),
+    }
+}
+
+const DEV: str = "devA_0123456789abcdef0123456789abcdef"
+const MSG: str = "{\"app\":\"app_a\",\"text\":\"The button on the page does not respond.\",\"page\":\"/section/item\",\"app_version\":\"1.4.2\",\"language\":\"en\",\"reply_email\":\"reader@example.com\",\"device_code\":\"${DEV}\"}"
+
+fn post_frame(extra_headers: str) -> str {
+    "{\"method\":\"POST\",\"path\":\"/v1/messages\",\"query\":\"\",\"origin\":\"https://inbox.example\",\"headers\":[\"content-type: application/json\"$extra_headers],\"now_ms\":1766900000000,\"has_body\":true,\"random_hex\":\"02c796bb6fed0de645f802c796bb6fed0de645f8\"$ENV}"
+}
+
+fn resume_of(frame_json: str, body: str, results: str) -> str fails { std.json.Bad } {
+    let req = frame(frame_json)
+    let action = start(req, raw(body).view_of())
+    if action is .Sql(st, _) {
+        match resume(st, raw(results).view_of())? {
+            .Reply(r) => reply_action(0u64, r),
+            .Sql(_, stmts) => sql_action(0u64, stmts),
+        }
+    } else {
+        "not sql"
+    }
+}
+
+test "state machine: health, CORS and preflight never touch SQL" {
+    let health = start_json("{\"method\":\"GET\",\"path\":\"/v1/health\",\"origin\":\"https://inbox.example\",\"origin\":\"https://evil.example\",\"headers\":[\"origin: https://evil.example\"],\"now_ms\":0$ENV}", "")
+    assert health.contains("\"status\":200")
+    assert health.contains("\"body\":\"{\\\"ok\\\":true}\"")
+    assert !health.contains("Access-Control-Allow-Origin")
+    let evil = start_json("{\"method\":\"POST\",\"path\":\"/v1/messages\",\"origin\":\"https://inbox.example\",\"headers\":[\"origin: https://evil.example\",\"content-type: application/json\"],\"now_ms\":0,\"has_body\":true$ENV}", MSG)
+    assert evil.contains("\"status\":403")
+    assert evil.contains("origin not allowed")
+    assert !evil.contains("Access-Control-Allow-Origin")
+    let native = start_json(post_frame(""), MSG)
+    assert native.starts_with("{\"kind\":\"SQL\"")
+    let ok_origin = start_json("{\"method\":\"OPTIONS\",\"path\":\"/v1/messages\",\"origin\":\"https://inbox.example\",\"headers\":[\"origin: https://app-a.example\"],\"now_ms\":0$ENV}", "")
+    assert ok_origin.contains("\"status\":204")
+    assert ok_origin.contains("\"Access-Control-Allow-Origin\":\"https://app-a.example\"")
+    let native_options = start_json("{\"method\":\"OPTIONS\",\"path\":\"/v1/messages\",\"origin\":\"https://inbox.example\",\"headers\":[],\"now_ms\":0$ENV}", "")
+    assert native_options.contains("\"status\":204")
+    assert !native_options.contains("Access-Control-Allow-Origin")
+    let unknown = start_json("{\"method\":\"GET\",\"path\":\"/v1/nope\",\"origin\":\"https://inbox.example\",\"headers\":[],\"now_ms\":0$ENV}", "")
+    assert unknown.contains("\"status\":404")
+}
+
+test "state machine: POST validation and fail-closed configuration reply before SQL" {
+    let no_salt = start_json(post_frame("").replace("\"rate_limit_salt\":\"${SALT}\"", "\"rate_limit_salt\":\"\""), MSG)
+    assert no_salt.contains("\"status\":503") && no_salt.contains("rate limit salt is not configured")
+    let no_apps = start_json(post_frame("").replace("\"allowed_apps\":\"app_a,app_b\"", "\"allowed_apps\":\"\""), MSG)
+    assert no_apps.contains("\"status\":503") && no_apps.contains("allowed apps are not configured")
+    let plain = start_json(post_frame("").replace("content-type: application/json", "content-type: text/plain"), MSG)
+    assert plain.contains("\"status\":415")
+    let too_long = start_json(post_frame("").replace("\"has_body\":true", "\"has_body\":true,\"body_truncated\":true"), MSG)
+    assert too_long.contains("\"status\":413")
+    let declared = start_json(post_frame(",\"content-length: 99999999\""), MSG)
+    assert declared.contains("\"status\":413")
+    let no_body = start_json(post_frame("").replace("\"has_body\":true", "\"has_body\":false"), "")
+    assert no_body.contains("\"status\":400") && no_body.contains("request body is required")
+    let empty = start_json(post_frame(""), "")
+    assert empty.contains("request body is empty")
+    let bad_json = start_json(post_frame(""), "{nope")
+    assert bad_json.contains("invalid JSON")
+    let trailing = start_json(post_frame(""), "{} {}")
+    assert trailing.contains("invalid JSON")
+    let unknown_key = start_json(post_frame(""), MSG.replace("\"language\":\"en\"", "\"language\":\"en\",\"role\":\"admin\""))
+    assert unknown_key.contains("\"status\":400") && unknown_key.contains("unknown field: role")
+    let bad_app = start_json(post_frame(""), MSG.replace("\"app\":\"app_a\"", "\"app\":\"other\""))
+    assert bad_app.contains("app is not allowed")
+    let no_random = start_json(post_frame("").replace("\"random_hex\":\"02c796bb6fed0de645f802c796bb6fed0de645f8\"", "\"random_hex\":\"\""), MSG)
+    assert no_random.starts_with("{\"kind\":\"SQL\"")
+}
+
+test "state machine: POST buckets in order, then the insert, then 201" {
+    let first = start_json(post_frame(",\"cf-connecting-ip: 203.0.113.42\""), MSG)
+    assert first.contains("\"handle\":\"0\"")
+    assert first.contains("INSERT INTO rate_limits (bucket_key, count, expires_at) VALUES (?1, 1, ?2) ON CONFLICT (bucket_key) DO UPDATE SET count = count + 1 RETURNING count")
+    let dev_short = sha256_hex(DEV)[0..24u64].clone()
+    assert first.contains("\"post:dev10m:${dev_short}:2944833\"")
+    let second = resume_of(post_frame(",\"cf-connecting-ip: 203.0.113.42\""), MSG, "[{\"ok\":true,\"changes\":1,\"rows\":[{\"count\":1}]}]")?
+    assert second.contains("\"post:dev24h:${dev_short}:20450\"")
+    let third = resume_of(post_frame(""), MSG, "[{\"ok\":true,\"changes\":1,\"rows\":[{\"count\":5}]},{\"ok\":true,\"changes\":1,\"rows\":[{\"count\":20}]},{\"ok\":true,\"changes\":1,\"rows\":[{\"count\":100}]},{\"ok\":true,\"changes\":1,\"rows\":[{\"count\":500}]},{\"ok\":true,\"changes\":1,\"rows\":[{\"count\":60}]}]")?
+    let _ = third
+    let limited = resume_of(post_frame(""), MSG, "[{\"ok\":true,\"changes\":1,\"rows\":[{\"count\":6}]}]")?
+    assert limited.contains("\"status\":429")
+    assert limited.contains("\"Retry-After\":\"400\"")
+    assert limited.contains("rate limit exceeded")
+    let all_ok = "[{\"ok\":true,\"rows\":[{\"count\":1}]}]"
+    let action = start(frame(post_frame("")), raw(MSG).view_of())
+    let steps = 4u64
+    let texts: Vec<str> = []
+    for _i in 0..steps {
+        if action is .Sql(st, _) {
+            let next = resume(st, raw(all_ok).view_of())?
+            texts.push(match next {
+                .Reply(r) => reply_action(0u64, r),
+                .Sql(_, stmts) => sql_action(0u64, stmts),
+            })
+            action = next
+        }
+    }
+    let insert = texts.get(3u64) ?? ""
+    assert insert.contains("INSERT INTO messages (id, app, device_code_hash, text, page, app_version, language, reply_email, status, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'new', ?9, ?10)")
+    assert insert.contains("\"msg_0mjpan1fk_02c796bb6fed0de645f8\"")
+    assert insert.contains("\"2025-12-28T05:33:20.000Z\",\"2026-03-28T05:33:20.000Z\"")
+    assert insert.contains("\"reader@example.com\"")
+    assert insert.contains(sha256_hex(DEV))
+    if action is .Sql(st, _) {
+        let done = resume(st, raw("[{\"ok\":true,\"changes\":1,\"rows\":[]}]").view_of())?
+        if done is .Reply(r) {
+            let text = reply_action(0u64, r)
+            assert text.contains("\"status\":201")
+            assert text.contains("\"body\":\"{\\\"id\\\":\\\"msg_0mjpan1fk_02c796bb6fed0de645f8\\\",\\\"status\\\":\\\"new\\\",\\\"created_at\\\":\\\"2025-12-28T05:33:20.000Z\\\",\\\"expires_at\\\":\\\"2026-03-28T05:33:20.000Z\\\"}\"")
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    let fail_action = start(frame(post_frame("")), raw(MSG).view_of())
+    for _i in 0..steps {
+        if fail_action is .Sql(st, _) {
+            fail_action = resume(st, raw(all_ok).view_of())?
+        }
+    }
+    if fail_action is .Sql(st, _) {
+        let failed = resume(st, raw("[{\"ok\":false,\"error\":\"D1_ERROR: no such table\"}]").view_of())?
+        if failed is .Reply(r) {
+            let text = reply_action(0u64, r)
+            assert text.contains("\"status\":500")
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "state machine: GET device reads, query refusal and salt check before anything else" {
+    let get = "{\"method\":\"GET\",\"path\":\"/v1/messages\",\"query\":\"@@Q@@\",\"origin\":\"https://inbox.example\",\"headers\":[@@H@@],\"now_ms\":1766900000000$ENV}"
+    let no_salt = start_json(get.replace("@@Q@@", "").replace("@@H@@", "\"x-device-code: ${DEV}\"").replace("\"rate_limit_salt\":\"${SALT}\"", "\"rate_limit_salt\":\"\""), "")
+    assert no_salt.contains("\"status\":503")
+    let query = start_json(get.replace("@@Q@@", "device_code=${DEV}").replace("@@H@@", "\"x-device-code: ${DEV}\""), "")
+    assert query.contains("\"status\":400") && query.contains("not the query string")
+    let code_query = start_json(get.replace("@@Q@@", "code=x").replace("@@H@@", "\"x-device-code: ${DEV}\""), "")
+    assert code_query.contains("\"status\":400")
+    let missing = start_json(get.replace("@@Q@@", "").replace("@@H@@", ""), "")
+    assert missing.contains("\"status\":401") && missing.contains("missing device code header")
+    let bad_header = start_json(get.replace("@@Q@@", "").replace("@@H@@", "\"x-device-code: short\""), "")
+    assert bad_header.contains("\"status\":400")
+    let via_auth = start_json(get.replace("@@Q@@", "").replace("@@H@@", "\"authorization: Device ${DEV}\""), "")
+    assert via_auth.contains("\"post:dev10m:${sha256_hex(DEV)[0..24u64]}\":") || via_auth.contains("\"get:dev10m:")
+    let via_x = start_json(get.replace("@@Q@@", "").replace("@@H@@", "\"x-device-code: ${DEV}\""), "")
+    assert via_x.contains("\"get:dev10m:")
+    let with_ip = start_json(get.replace("@@Q@@", "").replace("@@H@@", "\"x-device-code: ${DEV}\",\"cf-connecting-ip: 203.0.113.7\""), "")
+    let ip_second = resume_of(get.replace("@@Q@@", "").replace("@@H@@", "\"x-device-code: ${DEV}\",\"cf-connecting-ip: 203.0.113.7\""), "", "[{\"ok\":true,\"rows\":[{\"count\":1}]}]")?
+    assert ip_second.contains("\"get:ip10m:")
+    let limited = resume_of(get.replace("@@Q@@", "").replace("@@H@@", "\"x-device-code: ${DEV}\""), "", "[{\"ok\":true,\"rows\":[{\"count\":61}]}]")?
+    assert limited.contains("\"status\":429")
+    let action = start(frame(get.replace("@@Q@@", "").replace("@@H@@", "\"x-device-code: ${DEV}\"")), raw("").view_of())
+    let list_sql = if action is .Sql(st, _) {
+        match resume(st, raw("[{\"ok\":true,\"rows\":[{\"count\":1}]}]").view_of())? {
+            .Reply(r) => reply_action(0u64, r),
+            .Sql(_, stmts) => sql_action(0u64, stmts),
+        }
+    } else {
+        "not sql"
+    }
+    assert list_sql.contains("SELECT id, app, text, page, app_version, language, status, created_at, answer_text, answered_at, expires_at FROM messages WHERE device_code_hash = ?1 AND expires_at > ?2 ORDER BY created_at DESC, id DESC LIMIT 50")
+    assert list_sql.contains("\"expires_at > ?2") == false
+    if action is .Sql(st, _) {
+        let next = resume(st, raw("[{\"ok\":true,\"rows\":[{\"count\":1}]}]").view_of())?
+        if next is .Sql(st2, _) {
+            let done = resume(st2, raw("[{\"ok\":true,\"rows\":[{\"id\":\"msg_000000001_aaaaaaaaaaaaaaaaaaaa\",\"text\":\"hi\"}]}]").view_of())?
+            if done is .Reply(r) {
+                let text = reply_action(0u64, r)
+                assert text.contains("\"body\":\"{\\\"messages\\\":[{\\\"id\\\":\\\"msg_000000001_aaaaaaaaaaaaaaaaaaaa\\\",\\\"text\\\":\\\"hi\\\"}]}\"")
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+fn valid_mac(method: str, target: str, body_sha: str) -> str {
+    let key = parse_key_hex(K1_HEX) ?? RESPONSE_KEY
+    let base = request_base("k1", "https://inbox.example", method, target, "1766900000", "00112233445566778899aabbccddeeff", "op-0123456789abcdef", body_sha)
+    std.enc.hex_str(std.crypto.hmac_sha256(key, base.view_of()))
+}
+
+/// A private request signed for `method`, `path` and `query`, with `body`.
+fn signed_frame(method: str, path: str, query: str, body: str) -> str {
+    let target = if query.is_empty() { path.clone() } else { "${path}?${query}" }
+    let mac = valid_mac(method, target, sha256_hex(body.clone()))
+    signed_frame_mac(method, path, query, body, mac)
+}
+
+/// The same frame with an explicit MAC header.
+fn signed_frame_mac(method: str, path: str, query: str, body: str, mac: str) -> str {
+    let ct = if body.is_empty() { "" } else { ",\"content-type: application/json\"" }
+    "{\"method\":\"$method\",\"path\":\"$path\",\"query\":\"$query\",\"origin\":\"https://inbox.example\",\"headers\":[\"x-cohors-key: k1\",\"x-cohors-time: 1766900000\",\"x-cohors-nonce: 00112233445566778899aabbccddeeff\",\"x-cohors-operation: op-0123456789abcdef\",\"x-cohors-mac: $mac\"$ct],\"now_ms\":1766900000000,\"has_body\":true,\"random_hex\":\"02c796bb6fed0de645f802c796bb6fed0de645f8\"$ENV}"
+}
+
+fn tampered(frame: str) -> str {
+    frame.replace("x-cohors-mac: ${V_REQUEST_MAC}", "x-cohors-mac: ${std.text.repeat("0", 64u64)}")
+}
+
+test "state machine: private routes refuse before SQL, then batch nonce, bucket and the operation" {
+    let ACK = "/v1/collector/messages/msg_000000001_aaaaaaaaaaaaaaaaaaaa/ack"
+    let LIST = "/v1/collector/messages"
+    let unconfigured = start_json(signed_frame("GET", LIST, "", "").replace("\"collector_keys\":\"k1:${K1_HEX}\",\"collector_response_key\":\"${RESPONSE_HEX}\"", ""), "")
+    assert unconfigured.contains("\"status\":503") && unconfigured.contains("collector auth is not configured")
+    let bearer = start_json("{\"method\":\"GET\",\"path\":\"$LIST\",\"origin\":\"https://inbox.example\",\"headers\":[\"authorization: Bearer test-collector-token-0123456789abcdef-ghij\"],\"now_ms\":1766900000000$ENV}", "")
+    assert bearer.contains("\"status\":401")
+    let absent = start_json("{\"method\":\"GET\",\"path\":\"$LIST\",\"origin\":\"https://inbox.example\",\"headers\":[],\"now_ms\":1766900000000$ENV}", "")
+    assert absent.contains("\"status\":401")
+    let wrong = start_json(tampered(signed_frame("POST", ACK, "", V_BODY)), V_BODY)
+    assert wrong.contains("\"status\":401") && !wrong.contains("\"kind\":\"SQL\"")
+    let list = start_json(signed_frame("GET", LIST, "limit=2", ""), "")
+    assert list.starts_with("{\"kind\":\"SQL\"")
+    assert list.contains("INSERT INTO collector_nonces (key_id, nonce, expires_at) VALUES (?1, ?2, ?3)")
+    assert list.contains("\"k1\",\"00112233445566778899aabbccddeeff\",1766900360")
+    assert list.contains("\"collector:10m:k1:2944833\"")
+    assert list.contains("WHERE status = 'new' AND expires_at > ?1 ORDER BY created_at ASC, id ASC LIMIT ?2")
+    assert list.contains("\"2025-12-28T05:33:20.000Z\",2]")
+    let bad_limit = start_json(signed_frame("GET", LIST, "limit=0", ""), "")
+    assert bad_limit.contains("\"status\":400") && bad_limit.contains("limit must be a positive integer")
+    assert bad_limit.contains("\"X-Cohors-MAC\":\"")
+    let ack = start_json(signed_frame("POST", ACK, "", V_BODY), V_BODY)
+    assert ack.contains("UPDATE messages SET status = CASE WHEN status = 'new' THEN 'collected' ELSE status END, collected_at = COALESCE(collected_at, ?2), task_key = COALESCE(?3, task_key) WHERE id = ?1 AND expires_at > ?2 AND NOT EXISTS (SELECT 1 FROM collector_receipts WHERE operation_id = ?4)")
+    assert ack.contains("\"params\":[\"msg_000000001_aaaaaaaaaaaaaaaaaaaa\",\"2025-12-28T05:33:20.000Z\",\"PRJA-12\",\"op-0123456789abcdef\"]")
+    assert ack.contains("INSERT INTO collector_receipts (operation_id, request_digest, result_json, expires_at) SELECT ?1, ?2, json_object('id', id, 'status', status, 'collected_at', collected_at, 'task_key', task_key), expires_at FROM messages WHERE id = ?3 AND expires_at > ?4 AND NOT EXISTS (SELECT 1 FROM collector_receipts WHERE operation_id = ?1)")
+    assert ack.contains("\"op-0123456789abcdef\",\"${V_DIGEST}\"")
+    assert ack.contains("SELECT request_digest, result_json FROM collector_receipts WHERE operation_id = ?1")
+    let bad_id = start_json(signed_frame("POST", "/v1/collector/messages/bad/ack", "", V_BODY), V_BODY)
+    assert bad_id.contains("\"status\":400") && bad_id.contains("invalid message id")
+    let bad_body = start_json(signed_frame("POST", ACK, "", "{\"task_key\":\"bad\"}"), "{\"task_key\":\"bad\"}")
+    assert bad_body.contains("\"status\":400")
+    let no_body = start_json(signed_frame("POST", ACK, "", "").replace("\"has_body\":true", "\"has_body\":false"), "")
+    assert no_body.contains("\"params\":[\"msg_000000001_aaaaaaaaaaaaaaaaaaaa\",\"2025-12-28T05:33:20.000Z\",null,\"op-0123456789abcdef\"]")
+    let answer_body = "{\"text\":\"Fixed.\"}"
+    let answer = start_json(signed_frame("POST", "/v1/collector/messages/msg_000000001_aaaaaaaaaaaaaaaaaaaa/answer", "", answer_body), answer_body)
+    assert answer.contains("UPDATE messages SET status = 'answered', collected_at = COALESCE(collected_at, ?3), answer_text = ?2, answered_at = ?3, expires_at = CASE WHEN expires_at < ?4 THEN ?4 ELSE expires_at END WHERE id = ?1 AND expires_at > ?3 AND NOT EXISTS (SELECT 1 FROM collector_receipts WHERE operation_id = ?5)")
+    assert answer.contains("\"Fixed.\",\"2025-12-28T05:33:20.000Z\",\"2026-01-27T05:33:20.000Z\"")
+    assert answer.contains("json_object('id', id, 'status', status, 'answered_at', answered_at, 'expires_at', expires_at)")
+    let purge = start_json(signed_frame("POST", "/v1/collector/purge", "", ""), "")
+    assert purge.contains("DELETE FROM messages WHERE expires_at <= ?1")
+    assert purge.contains("DELETE FROM rate_limits WHERE expires_at <= ?1")
+    assert purge.contains("DELETE FROM collector_nonces WHERE expires_at <= ?1")
+    assert purge.contains("DELETE FROM collector_receipts WHERE expires_at <= ?1")
+    let not_found = start_json(signed_frame("POST", "/v1/collector/nope", "", ""), "")
+    assert not_found.contains("\"status\":404") && not_found.contains("X-Cohors-MAC")
+}
+
+test "state machine: resume of private batches (replay, rate, receipt, 404, 409, purge)" {
+    let ACK = "/v1/collector/messages/msg_000000001_aaaaaaaaaaaaaaaaaaaa/ack"
+    let LIST = "/v1/collector/messages"
+    let list_frame = signed_frame("GET", LIST, "", "")
+    let replay = resume_of(list_frame, "", "[{\"ok\":false,\"error\":\"D1_ERROR: UNIQUE constraint failed: collector_nonces.key_id, collector_nonces.nonce: SQLITE_CONSTRAINT\"}]")?
+    assert replay.contains("\"status\":401") && replay.contains("replayed collector request")
+    let broken = resume_of(list_frame, "", "[{\"ok\":false,\"error\":\"D1_ERROR: no such table\"}]")?
+    assert broken.contains("\"status\":500")
+    let limited = resume_of(list_frame, "", "[{\"ok\":true,\"changes\":1,\"rows\":[]},{\"ok\":true,\"rows\":[{\"count\":601}]}]")?
+    assert limited.contains("\"status\":429")
+    let listed = resume_of(list_frame, "", "[{\"ok\":true,\"changes\":1,\"rows\":[]},{\"ok\":true,\"rows\":[{\"count\":1}]},{\"ok\":true,\"rows\":[{\"id\":\"msg_000000001_aaaaaaaaaaaaaaaaaaaa\",\"text\":\"hi\"}]}]")?
+    let listed_body = "{\"messages\":[{\"id\":\"msg_000000001_aaaaaaaaaaaaaaaaaaaa\",\"text\":\"hi\"}]}"
+    let list_req_mac = valid_mac("GET", LIST, sha256_hex(""))
+    let listed_res_mac = hmac_hex(RESPONSE_KEY, response_base(list_req_mac, "200", sha256_hex(listed_body)).view_of())
+    assert listed.contains("\"status\":200")
+    assert listed.contains("\"body\":\"{\\\"messages\\\":[{\\\"id\\\":\\\"msg_000000001_aaaaaaaaaaaaaaaaaaaa\\\",\\\"text\\\":\\\"hi\\\"}]}\"")
+    assert listed.contains("\"X-Cohors-MAC\":\"${listed_res_mac}\"")
+    let ok_prefix = "[{\"ok\":true,\"changes\":1,\"rows\":[]},{\"ok\":true,\"rows\":[{\"count\":1}]},"
+    let ack_frame = signed_frame("POST", ACK, "", V_BODY)
+    let missing = resume_of(ack_frame, V_BODY, "${ok_prefix}{\"ok\":true,\"changes\":0,\"rows\":[]},{\"ok\":true,\"changes\":0,\"rows\":[]},{\"ok\":true,\"rows\":[]}]")?
+    assert missing.contains("\"status\":404") && missing.contains("message not found")
+    let changed = resume_of(ack_frame, V_BODY, "${ok_prefix}{\"ok\":true,\"changes\":0,\"rows\":[]},{\"ok\":true,\"changes\":0,\"rows\":[]},{\"ok\":true,\"rows\":[{\"request_digest\":\"other\",\"result_json\":\"{}\"}]}]")?
+    assert changed.contains("\"status\":409")
+    let stored = resume_of(ack_frame, V_BODY, "${ok_prefix}{\"ok\":true,\"changes\":1,\"rows\":[]},{\"ok\":true,\"changes\":1,\"rows\":[]},{\"ok\":true,\"rows\":[{\"request_digest\":\"${V_DIGEST}\",\"result_json\":\"${V_RESPONSE_BODY.replace("\"", "\\\"")}\"}]}]")?
+    assert stored.contains("\"status\":200")
+    assert stored.contains("\"body\":\"${V_RESPONSE_BODY.replace("\"", "\\\"")}\"")
+    assert stored.contains("\"X-Cohors-MAC\":\"${V_RESPONSE_MAC}\"")
+    let purge_frame = signed_frame("POST", "/v1/collector/purge", "", "")
+    let purged = resume_of(purge_frame, "", "[{\"ok\":true,\"changes\":1,\"rows\":[]},{\"ok\":true,\"rows\":[{\"count\":3}]},{\"ok\":true,\"changes\":7,\"rows\":[]},{\"ok\":true,\"changes\":2,\"rows\":[]},{\"ok\":true,\"changes\":5,\"rows\":[]},{\"ok\":true,\"changes\":1,\"rows\":[]}]")?
+    assert purged.contains("\"status\":200") && purged.contains("{\\\"deleted_messages\\\":7,\\\"deleted_rate_limits\\\":2}")
+    let scheduled = start_scheduled(1766900000000u64)
+    let purge_stmts = match scheduled {
+        .Reply(r) => reply_action(0u64, r),
+        .Sql(_, stmts) => sql_action(0u64, stmts),
+    }
+    assert purge_stmts.contains("\"2025-12-28T05:33:20.000Z\"")
+    assert purge_stmts.contains("1766900000")
+    if scheduled is .Sql(st, _) {
+        let done = resume(st, raw("[{\"ok\":true,\"changes\":3},{\"ok\":true,\"changes\":4},{\"ok\":true},{\"ok\":true}]").view_of())?
+        if done is .Reply(r) {
+            assert r.status == 200u16
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "exports: cw_start, cw_resume, cw_close and the grow-when-small output protocol" {
+    let out: [u8; 64] = [0u8; 64]
+    let req = raw("{\"method\":\"GET\",\"path\":\"/v1/health\"$ENV}")
+    let needed = cw_start(req.view_of(), raw("").view_of(), mut out)
+    assert needed == HIGH_BIT | 120u32 || (needed & HIGH_BIT) != 0u32
+    let big: [u8; 4096] = [0u8; 4096]
+    let n = cw_start(req.view_of(), raw("").view_of(), mut big)
+    assert n > 0u32 && (n & HIGH_BIT) == 0u32
+    let text = std.text.from_utf8_slice(big[0..n.to_u64()]) ?? ""
+    assert text.contains("\"status\":200")
+    let bad = cw_start(raw("[]").view_of(), raw("").view_of(), mut big)
+    let bad_text = std.text.from_utf8_slice(big[0..bad.to_u64()]) ?? ""
+    assert bad_text.contains("\"status\":500")
+    let post = raw(post_frame(""))
+    let n2 = cw_start(post.view_of(), raw(MSG).view_of(), mut big)
+    let action = std.text.from_utf8_slice(big[0..n2.to_u64()]) ?? ""
+    assert action.starts_with("{\"kind\":\"SQL\",\"handle\":\"")
+    let from = (action.find("handle\":\"") ?? 0u64) + 9u64
+    let digits = action[from..(action.find_from("\"", from) ?? from)].clone()
+    assert digits.len() > 0u64
+    for i in 0..digits.len() {
+        assert digits.byte(i) >= '0' && digits.byte(i) <= '9'
+    }
+    let resumed = cw_resume(0u64, raw("[]").view_of(), mut big)
+    let resumed_text = std.text.from_utf8_slice(big[0..resumed.to_u64()]) ?? ""
+    assert resumed_text.contains("\"status\":500")
+    assert cw_close(0u64) == 0u32
+    let scheduled = cw_scheduled(raw("{\"now_ms\":1766900000000}").view_of(), mut big)
+    let scheduled_text = std.text.from_utf8_slice(big[0..scheduled.to_u64()]) ?? ""
+    assert scheduled_text.contains("DELETE FROM messages WHERE expires_at <= ?1")
+    assert cw_root(0x434f_4852u32) == 0x434f_4852u32
+}
+
+test "sql action encoding binds null, text and integers exactly" {
+    let stmts: Vec<Stmt> = [
+        Stmt { sql: "SELECT ?1, ?2, ?3, ?4", params: [.Null, .Text("a\"b\\c\n"), .Int(42u64), .Text("é")] },
+    ]
+    assert sql_action(123u64, stmts) == "{\"kind\":\"SQL\",\"handle\":\"123\",\"statements\":[{\"sql\":\"SELECT ?1, ?2, ?3, ?4\",\"params\":[null,\"a\\\"b\\\\c\\n\",42,\"é\"]}]}"
+}

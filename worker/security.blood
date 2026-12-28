@@ -1,0 +1,417 @@
+namespace cohors_worker
+
+// Security of the Worker: SHA-256 and HMAC helpers, the dated HMAC collector
+// protocol of PLAN §6, fail-closed configuration checks, the exact CORS
+// allowlist and the security headers of every response. Pure Blood, no caps.
+
+pub const MAX_BODY_BYTES: u64 = 16u64 * 1024u64
+pub const MIN_COLLECTOR_TOKEN_LENGTH: u64 = 32
+pub const MIN_RATE_LIMIT_SALT_LENGTH: u64 = 32
+pub const CLOCK_WINDOW_SECONDS: u64 = 60
+pub const NONCE_RETENTION_SECONDS: u64 = 300
+pub const NONCE_HEX_LEN: u64 = 32
+pub const MAC_HEX_LEN: u64 = 64
+pub const KEY_ID_MAX_LEN: u64 = 32
+pub const OPERATION_MIN_LEN: u64 = 8
+pub const OPERATION_MAX_LEN: u64 = 64
+pub const MAX_TARGET_LEN: u64 = 1024
+
+/// Lowercase hex of SHA-256 over the UTF-8 bytes of `s`, like the old `sha256Hex`.
+pub fn sha256_hex(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    std.enc.hex_str(std.crypto.sha256(b.view_of()))
+}
+
+pub fn sha256_bytes_hex(raw: [u8]) -> str {
+    std.enc.hex_str(std.crypto.sha256(raw))
+}
+
+pub fn hmac_hex(key: [u8; 32], data: [u8]) -> str {
+    std.enc.hex_str(std.crypto.hmac_sha256(key, data))
+}
+
+/// Decodes exactly 64 lowercase hex characters into a 32-byte key.
+pub fn parse_key_hex(s: str) -> Option<[u8; 32]> {
+    if s.len() != 64u64 || !std.enc.is_lower_hex(s) { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    let n = std.enc.hex_decode(s, mut out) ?? 0u64
+    if n != 32u64 { return .None }
+    .Some(out)
+}
+
+/// One request key of the collector: a key ID and its 32-byte HMAC-SHA-256 secret.
+pub struct CollectorKey {
+    pub id: str,
+    pub key: [u8; 32],
+}
+
+/// The Worker configuration as the loader read it from the environment.
+pub struct Config {
+    pub collector_keys: Vec<CollectorKey>,
+    pub response_key: Option<[u8; 32]>,
+    pub rate_limit_salt: Option<str>,
+    pub apps: Vec<str>,
+    pub apps_error: Option<str>,
+    pub origins: Vec<str>,
+    pub retention_days: u64,
+    pub answer_retention_days: u64,
+}
+
+/// Parses the environment strings. Everything fails closed: an absent or
+/// malformed secret leaves its `Option` empty and its route answers 503.
+pub fn parse_config(
+    collector_keys_raw: str,
+    response_key_raw: str,
+    salt_raw: str,
+    apps_raw: str,
+    origins_raw: str,
+    retention_raw: str,
+    answer_retention_raw: str,
+) -> Config {
+    let collector_keys: Vec<CollectorKey> = []
+    for entry in collector_keys_raw.split(",") {
+        let item = js_trim(entry)
+        if item.is_empty() || !item.contains(":") { continue }
+        let colon = item.find(":") ?? 0u64
+        let id = item[0..colon].clone()
+        let hex = item[(colon + 1u64)..item.len()].clone()
+        if !is_opaque_token(id, 1u64, KEY_ID_MAX_LEN) { continue }
+        if parse_key_hex(hex) is .Some(key) {
+            collector_keys.push(CollectorKey { id, key })
+        }
+    }
+    let salt = js_trim(salt_raw)
+    let cfg = Config {
+        collector_keys,
+        response_key: parse_key_hex(js_trim(response_key_raw)),
+        rate_limit_salt: if utf16_len(salt) >= MIN_RATE_LIMIT_SALT_LENGTH { .Some(salt) } else { .None },
+        apps: [],
+        apps_error: .None,
+        origins: [],
+        retention_days: retention_days(retention_raw, 90u64),
+        answer_retention_days: retention_days(answer_retention_raw, 30u64),
+    }
+    add_allowed_apps(mut cfg, apps_raw)
+    add_allowed_origins(mut cfg, origins_raw)
+    cfg
+}
+
+/// `Number(raw)` of the old worker: an integer from 1 to 365, else the default.
+fn retention_days(raw: str, default: u64) -> u64 {
+    let s = js_trim(raw)
+    if s.is_empty() { return default }
+    if !is_canonical_decimal(s, 9u64) { return default }
+    let n = std.num.parse_u64(s) ?? 0u64
+    if n < 1u64 || n > 365u64 { return default }
+    n
+}
+
+/// `checkAllowedApps`: 503 when unset, empty or malformed; ids are lowercased.
+fn add_allowed_apps(mut cfg: Config, raw: str) {
+    let trimmed = js_trim(raw)
+    if trimmed.is_empty() {
+        cfg.apps_error = .Some("allowed apps are not configured")
+        return
+    }
+    for part in trimmed.split(",") {
+        let id = ascii_lower(js_trim(part))
+        if id.is_empty() { continue }
+        if !is_app_id(id) {
+            cfg.apps_error = .Some("allowed apps configuration is invalid")
+            return
+        }
+        cfg.apps.push(id)
+    }
+    if cfg.apps.is_empty() {
+        cfg.apps_error = .Some("allowed apps are not configured")
+    }
+}
+
+/// `toLowerCase()` for the ASCII app ids the pattern accepts.
+fn ascii_lower(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let v = std.bytes.of_str(s)
+    for i in 0..v.len() {
+        if v[i] >= 'A' && v[i] <= 'Z' { v[i] = v[i] + 32u8 }
+    }
+    std.text.from_utf8(v) ?? ""
+}
+
+/// `allowedOrigins`: exact entries, wildcards ignored, nothing when unset.
+fn add_allowed_origins(mut cfg: Config, raw: str) {
+    let trimmed = js_trim(raw)
+    if trimmed.is_empty() { return }
+    for part in trimmed.split(",") {
+        let entry = js_trim(part)
+        if entry.is_empty() || entry == "*" { continue }
+        cfg.origins.push(entry)
+    }
+}
+
+/// The CORS decision: no `Origin` passes without headers, an exact allowlisted
+/// origin is echoed back, anything else is refused with 403.
+pub struct Cors {
+    pub allowed: bool,
+    pub origin: Option<str>,
+}
+
+pub fn evaluate_cors(headers: Vec<str>, origins: Vec<str>) -> Cors {
+    let origin = match header(headers, "origin") {
+        .Some(o) => o,
+        .None => return Cors { allowed: true, origin: .None },
+    }
+    if origins.contains(origin) {
+        return Cors { allowed: true, origin: .Some(origin) }
+    }
+    Cors { allowed: false, origin: .None }
+}
+
+/// Value of the first header named `name` (lowercase, as the loader passes them).
+pub fn header(headers: Vec<str>, name: str) -> Option<str> {
+    let prefix = "$name:"
+    for h in headers {
+        if h.starts_with(prefix) {
+            return .Some(js_trim(h[prefix.len()..h.len()].clone()))
+        }
+    }
+    .None
+}
+
+/// True when the header is present at all, even with an empty value.
+pub fn has_header(headers: Vec<str>, name: str) -> bool {
+    header_count(headers, name) > 0u64
+}
+
+/// How many frame lines carry `name`. `workerd` joins duplicate request headers
+/// with a comma into one line; a loader that forwards them separately is caught here.
+pub fn header_count(headers: Vec<str>, name: str) -> u64 {
+    let prefix = "$name:"
+    let n: u64 = 0
+    for h in headers {
+        if h.starts_with(prefix) { n += 1u64 }
+    }
+    n
+}
+
+/// The media type before `;`, trimmed and lowercased, as the old worker read it.
+pub fn content_type(headers: Vec<str>) -> str {
+    let raw = header(headers, "content-type") ?? ""
+    let semicolon = if raw.contains(";") { raw.find(";") ?? raw.len() } else { raw.len() }
+    ascii_lower(js_trim(raw[0..semicolon].clone()))
+}
+
+/// A response header of the REPLY action.
+pub struct Header {
+    pub name: str,
+    pub value: str,
+}
+
+/// A finished HTTP response of the Worker.
+pub struct Reply {
+    pub status: u16,
+    pub body: str,
+    pub cors: Option<str>,
+    pub extra: Vec<Header>,
+}
+
+/// `jsonResponse`: JSON content type plus the four security headers, the CORS
+/// echo with `Vary` and any extra header such as `Retry-After`.
+pub fn json_reply(status: u16, move body: str, move cors: Option<str>, move extra: Vec<Header>) -> Reply {
+    Reply { status, body, cors, extra }
+}
+
+pub fn error_reply(status: u16, message: str, cors: Option<str>) -> Reply {
+    json_reply(status, "{\"error\":${std.json.encode(message)}}", cors.clone(), [])
+}
+
+/// `preflightResponse`: 204 with the methods and headers the inbox accepts.
+pub fn preflight_reply(cors: Option<str>) -> Reply {
+    json_reply(204u16, "", cors.clone(), [
+        Header { name: "Access-Control-Allow-Methods", value: "GET, POST, OPTIONS" },
+        Header { name: "Access-Control-Allow-Headers", value: "Content-Type, Authorization, X-Device-Code" },
+        Header { name: "Access-Control-Max-Age", value: "600" },
+    ])
+}
+
+/// Adds the response tag of the collector protocol: HMAC over the request tag,
+/// the status and the exact body bytes, so the collector can prove the reply.
+pub fn sign_reply(move r: Reply, response_key: [u8; 32], request_tag_hex: str) -> Reply {
+    let body_sha = sha256_hex(r.body.clone())
+    let status = r.status
+    let body = r.body
+    let cors = r.cors
+    let extra = r.extra
+    let data = response_base(request_tag_hex, "$status", body_sha)
+    extra.push(Header { name: "X-Cohors-MAC", value: hmac_hex(response_key, data.view_of()) })
+    Reply { status, body, cors, extra }
+}
+
+/// The REPLY action frame for the loader: headers as a JSON object, body as a JSON string.
+pub fn reply_action(handle: u64, r: Reply) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64 + r.body.len())
+    out.push_str("{\"kind\":\"REPLY\",\"handle\":\"${handle}\",\"status\":${r.status},\"headers\":{\"Content-Type\":\"application/json; charset=utf-8\",\"X-Content-Type-Options\":\"nosniff\",\"Cache-Control\":\"no-store\",\"Referrer-Policy\":\"no-referrer\",\"Content-Security-Policy\":\"default-src 'none'; frame-ancestors 'none'\"")
+    for h in r.extra {
+        out.push_str(",${std.json.encode(h.name)}:${std.json.encode(h.value)}")
+    }
+    if r.cors is .Some(origin) {
+        out.push_str(",\"Access-Control-Allow-Origin\":${std.json.encode(origin)},\"Vary\":\"Origin\"")
+    }
+    out.push_str("},\"body\":")
+    out.push_str(std.json.encode(r.body))
+    out.push_str("}")
+    out.to_str() ?? ""
+}
+
+/// Length-prefixed UTF-8 fields (four-byte big-endian byte lengths) joined into
+/// the signing base of the collector protocol.
+pub fn lp_concat(parts: Vec<str>) -> Vec<u8> {
+    let total: u64 = 0
+    for p in parts {
+        total += 4u64 + p.len()
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    for p in parts {
+        out.push_u32_be(p.len().to_u32())
+        out.push_str(p)
+    }
+    out.into_vec()
+}
+
+/// The request tag: `cohors-req-v1`, key ID, origin, uppercase method, path with
+/// its exact query, decimal seconds, nonce, operation ID and body digest.
+pub fn request_tag(
+    key: [u8; 32],
+    key_id: str,
+    origin: str,
+    method: str,
+    target: str,
+    time: str,
+    nonce: str,
+    operation: str,
+    body_sha_hex: str,
+) -> [u8; 32] {
+    std.crypto.hmac_sha256(key, request_base(key_id, origin, method, target, time, nonce, operation, body_sha_hex).view_of())
+}
+
+/// The exact signing base of a request, for tests and the published vectors.
+pub fn request_base(
+    key_id: str,
+    origin: str,
+    method: str,
+    target: str,
+    time: str,
+    nonce: str,
+    operation: str,
+    body_sha_hex: str,
+) -> Vec<u8> {
+    lp_concat(["cohors-req-v1", key_id.clone(), origin.clone(), method.clone(), target.clone(), time.clone(), nonce.clone(), operation.clone(), body_sha_hex.clone()])
+}
+
+/// The exact signing base of a response.
+pub fn response_base(request_tag_hex: str, status: str, body_sha_hex: str) -> Vec<u8> {
+    lp_concat(["cohors-res-v1", request_tag_hex.clone(), status.clone(), body_sha_hex.clone()])
+}
+
+/// Digest binding a logical operation to its method, target and body, kept
+/// with the mutation so a retry with the same operation ID must match it.
+pub fn operation_digest(method: str, target: str, body_sha_hex: str) -> str {
+    let data = lp_concat(["cohors-op-v1", method.clone(), target.clone(), body_sha_hex.clone()])
+    sha256_bytes_hex(data.view_of())
+}
+
+/// A collector request that passed every check before SQL: key, nonce, time,
+/// operation, request tag and digest of the logical operation.
+pub struct CollectorAuth {
+    pub key_id: str,
+    pub nonce: str,
+    pub time: u64,
+    pub operation: str,
+    pub tag_hex: str,
+    pub digest: str,
+}
+
+/// Result of the collector authentication.
+pub enum AuthResult {
+    Ok(CollectorAuth),
+    /// Configuration missing: 503.
+    Unconfigured(str),
+    /// Absent, malformed, wrong, stale or rejected credentials: 401.
+    Unauthorized(str),
+}
+
+/// Verifies a private `/v1/collector/*` request per PLAN §6 before any SQL.
+/// Bearer credentials of the old scheme are refused; duplicate headers arrive
+/// comma-joined from `workerd` and fail the strict character checks.
+pub fn check_collector(
+    cfg: Config,
+    headers: Vec<str>,
+    method: str,
+    target: str,
+    origin: str,
+    body_sha_hex: str,
+    now_s: u64,
+) -> AuthResult {
+    if cfg.collector_keys.is_empty() || cfg.response_key is .None {
+        return .Unconfigured("collector auth is not configured")
+    }
+    if has_header(headers, "authorization") {
+        return .Unauthorized("bearer token refused")
+    }
+    for name in ["x-cohors-key", "x-cohors-time", "x-cohors-nonce", "x-cohors-operation", "x-cohors-mac"] {
+        if header_count(headers, name) != 1u64 { return .Unauthorized("ambiguous collector authorization") }
+    }
+    let key_id = match header(headers, "x-cohors-key") {
+        .Some(v) => v,
+        .None => return .Unauthorized("missing collector authorization"),
+    }
+    let time_raw = match header(headers, "x-cohors-time") {
+        .Some(v) => v,
+        .None => return .Unauthorized("missing collector authorization"),
+    }
+    let nonce = match header(headers, "x-cohors-nonce") {
+        .Some(v) => v,
+        .None => return .Unauthorized("missing collector authorization"),
+    }
+    let operation = match header(headers, "x-cohors-operation") {
+        .Some(v) => v,
+        .None => return .Unauthorized("missing collector authorization"),
+    }
+    let mac = match header(headers, "x-cohors-mac") {
+        .Some(v) => v,
+        .None => return .Unauthorized("missing collector authorization"),
+    }
+    if !is_opaque_token(key_id, 1u64, KEY_ID_MAX_LEN) { return .Unauthorized("invalid collector authorization") }
+    if !is_canonical_decimal(time_raw, 12u64) { return .Unauthorized("invalid collector authorization") }
+    if nonce.len() != NONCE_HEX_LEN || !std.enc.is_lower_hex(nonce) { return .Unauthorized("invalid collector authorization") }
+    if !is_opaque_token(operation, OPERATION_MIN_LEN, OPERATION_MAX_LEN) { return .Unauthorized("invalid collector authorization") }
+    if mac.len() != MAC_HEX_LEN || !std.enc.is_lower_hex(mac) { return .Unauthorized("invalid collector authorization") }
+    if target.len() > MAX_TARGET_LEN { return .Unauthorized("invalid collector authorization") }
+
+    let key: Option<[u8; 32]> = .None
+    for k in cfg.collector_keys {
+        if k.id == key_id { key = .Some(k.key) }
+    }
+    let key = match key {
+        .Some(k) => k,
+        .None => return .Unauthorized("invalid collector authorization"),
+    }
+    let time = std.num.parse_u64(time_raw) ?? 0u64
+    let drift = if now_s > time { now_s - time } else { time - now_s }
+    if drift > CLOCK_WINDOW_SECONDS { return .Unauthorized("stale collector authorization") }
+
+    let tag = std.enc.hex_decode_vec(mac) ?? []
+    if tag.len() != 32u64 { return .Unauthorized("invalid collector authorization") }
+    let base = request_base(key_id, origin, method, target, time_raw, nonce, operation, body_sha_hex)
+    if !std.crypto.hmac_sha256_verify(key, base.view_of(), tag.view_of()) {
+        return .Unauthorized("invalid collector authorization")
+    }
+
+    .Ok(CollectorAuth {
+        key_id,
+        nonce,
+        time,
+        operation,
+        tag_hex: mac,
+        digest: operation_digest(method, target, body_sha_hex),
+    })
+}

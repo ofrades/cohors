@@ -1,0 +1,863 @@
+namespace cohors_worker
+
+// The Worker as a step machine. The loader (`js/worker-entry.mjs`) starts every
+// request with `cw_start`, then alternates `cw_resume` with D1 until a REPLY
+// comes back. The state of one request lives in a `std.hot` box inside the
+// request's own WASM instance, so concurrent requests never share a step.
+
+pub const HIGH_BIT: u32 = 0x8000_0000u32
+
+/// A bound parameter: JSON `null`, a text or an integer, as D1 binds them.
+pub enum Param {
+    Null,
+    Text(str),
+    Int(u64),
+}
+
+/// One bound D1 statement of a SQL action.
+pub struct Stmt {
+    pub sql: str,
+    pub params: Vec<Param>,
+}
+
+/// What the next step asks of the loader.
+pub enum Action {
+    /// Run the statements as one D1 batch, keep `State` for the resume.
+    Sql(State, Vec<Stmt>),
+    /// Finish the HTTP exchange.
+    Reply(Reply),
+}
+
+/// State of one request between D1 steps.
+pub struct State {
+    pub phase: Phase,
+}
+
+/// What a private reply is signed with: the response key and the request tag.
+pub struct SignCtx {
+    pub response_key: [u8; 32],
+    pub tag_hex: str,
+}
+
+/// Phases of a request. Each variant resumes exactly once from its D1 results.
+pub enum Phase {
+    /// `POST /v1/messages`: consuming rate buckets in order.
+    PostRate {
+        rules: Vec<Rule>,
+        rule_index: u64,
+        msg: NewMessage,
+        dev_hash: str,
+        now_ms: u64,
+        random_hex: str,
+        retention_days: u64,
+        cors: Option<str>,
+    },
+    /// `POST /v1/messages`: every bucket allowed, inserting.
+    PostInsert {
+        msg: NewMessage,
+        dev_hash: str,
+        id: str,
+        created_at: str,
+        expires_at: str,
+        cors: Option<str>,
+    },
+    /// `GET /v1/messages`: consuming rate buckets in order.
+    GetRate {
+        rules: Vec<Rule>,
+        rule_index: u64,
+        dev_hash: str,
+        now_ms: u64,
+        now_iso: str,
+        cors: Option<str>,
+    },
+    /// `GET /v1/messages`: listing.
+    GetList {
+        dev_hash: str,
+        now_iso: str,
+        cors: Option<str>,
+    },
+    /// `GET /v1/collector/messages`: nonce, private bucket and select in one batch.
+    CollectorList {
+        rule: Rule,
+        now_s: u64,
+        cors: Option<str>,
+        sign: SignCtx,
+    },
+    /// Acknowledging a message, idempotently per operation.
+    CollectorAck {
+        rule: Rule,
+        now_s: u64,
+        digest: str,
+        cors: Option<str>,
+        sign: SignCtx,
+    },
+    /// Answering a message, idempotently per operation.
+    CollectorAnswer {
+        rule: Rule,
+        now_s: u64,
+        digest: str,
+        cors: Option<str>,
+        sign: SignCtx,
+    },
+    /// Purging expired rows through the private route.
+    CollectorPurge {
+        rule: Rule,
+        now_s: u64,
+        cors: Option<str>,
+        sign: SignCtx,
+    },
+    /// The daily cron purge, the only path that bypasses HTTP authentication.
+    Scheduled,
+}
+
+pub const NONCE_SQL: str = "INSERT INTO collector_nonces (key_id, nonce, expires_at) VALUES (?1, ?2, ?3)"
+pub const INSERT_MESSAGE_SQL: str = "INSERT INTO messages (id, app, device_code_hash, text, page, app_version, language, reply_email, status, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'new', ?9, ?10)"
+pub const LIST_DEVICE_SQL: str = "SELECT id, app, text, page, app_version, language, status, created_at, answer_text, answered_at, expires_at FROM messages WHERE device_code_hash = ?1 AND expires_at > ?2 ORDER BY created_at DESC, id DESC LIMIT 50"
+pub const LIST_NEW_SQL: str = "SELECT id, app, text, page, app_version, language, reply_email, created_at, expires_at FROM messages WHERE status = 'new' AND expires_at > ?1 ORDER BY created_at ASC, id ASC LIMIT ?2"
+pub const ACK_SQL: str = "UPDATE messages SET status = CASE WHEN status = 'new' THEN 'collected' ELSE status END, collected_at = COALESCE(collected_at, ?2), task_key = COALESCE(?3, task_key) WHERE id = ?1 AND expires_at > ?2 AND NOT EXISTS (SELECT 1 FROM collector_receipts WHERE operation_id = ?4)"
+pub const ANSWER_SQL: str = "UPDATE messages SET status = 'answered', collected_at = COALESCE(collected_at, ?3), answer_text = ?2, answered_at = ?3, expires_at = CASE WHEN expires_at < ?4 THEN ?4 ELSE expires_at END WHERE id = ?1 AND expires_at > ?3 AND NOT EXISTS (SELECT 1 FROM collector_receipts WHERE operation_id = ?5)"
+pub const ACK_RECEIPT_SQL: str = "INSERT INTO collector_receipts (operation_id, request_digest, result_json, expires_at) SELECT ?1, ?2, json_object('id', id, 'status', status, 'collected_at', collected_at, 'task_key', task_key), expires_at FROM messages WHERE id = ?3 AND expires_at > ?4 AND NOT EXISTS (SELECT 1 FROM collector_receipts WHERE operation_id = ?1)"
+pub const ANSWER_RECEIPT_SQL: str = "INSERT INTO collector_receipts (operation_id, request_digest, result_json, expires_at) SELECT ?1, ?2, json_object('id', id, 'status', status, 'answered_at', answered_at, 'expires_at', expires_at), expires_at FROM messages WHERE id = ?3 AND expires_at > ?4 AND NOT EXISTS (SELECT 1 FROM collector_receipts WHERE operation_id = ?1)"
+pub const READ_RECEIPT_SQL: str = "SELECT request_digest, result_json FROM collector_receipts WHERE operation_id = ?1"
+pub const PURGE_MESSAGES_SQL: str = "DELETE FROM messages WHERE expires_at <= ?1"
+pub const PURGE_RATE_LIMITS_SQL: str = "DELETE FROM rate_limits WHERE expires_at <= ?1"
+pub const PURGE_NONCES_SQL: str = "DELETE FROM collector_nonces WHERE expires_at <= ?1"
+pub const PURGE_RECEIPTS_SQL: str = "DELETE FROM collector_receipts WHERE expires_at <= ?1"
+
+// ---- time ----------------------------------------------------------------------------------
+
+/// JavaScript's `toISOString()`: always `YYYY-MM-DDTHH:MM:SS.sssZ`.
+pub fn iso8601_ms(ms: u64) -> str {
+    let ts = std.time.Timestamp { ns: ms.to_i64() * 1000000i64 }
+    let s = std.time.format_rfc3339(ts)
+    if s.contains(".") {
+        s
+    } else {
+        "${s[0..(s.len() - 1u64)]}.000Z"
+    }
+}
+
+/// `nowMs.toString(36).padStart(9, "0")`: lowercase base 36, nine characters.
+pub fn base36_pad9(ms: u64) -> str {
+    let digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let out: [u8; 9] = ['0'; 9]
+    let n: u64 = ms
+    let i: u64 = 9u64
+    while n > 0u64 && i > 0u64 {
+        i -= 1u64
+        out[i] = digits.byte(n % 36u64)
+        n = n / 36u64
+    }
+    std.text.from_utf8_slice(out) ?? "000000000"
+}
+
+// ---- request frame -------------------------------------------------------------------------
+
+/// The frame the loader builds for every request. The body travels beside it.
+pub struct Request {
+    pub method: str,
+    pub path: str,
+    pub query: str,
+    pub origin: str,
+    pub headers: Vec<str>,
+    pub now_ms: u64,
+    pub has_body: bool,
+    pub body_truncated: bool,
+    pub body_stream_error: bool,
+    pub random_hex: str,
+    pub cfg: Config,
+}
+
+/// Parses the loader's frame.
+pub fn parse_request(raw: [u8]) -> Option<Request> {
+    let c = std.json.Cursor.new(raw)
+    if (c.kind() ?? .Null) != .Object { return .None }
+    let headers: Vec<str> = []
+    if (c.get_field("headers") ?? .None) is .Some(hc) {
+        let mc = hc
+        loop {
+            match mc.next_elem() ?? .None {
+                .Some(el) => {
+                    headers.push(el.as_str() ?? "")
+                    continue
+                },
+                .None => break,
+            }
+        }
+    }
+    let env: std.json.Cursor = (try { c.get_field("env")? } catch { std.json.Bad { .. } => .None }) ?? c
+    let cfg = parse_config(
+        env.str_or("collector_keys", "") ?? "",
+        env.str_or("collector_response_key", "") ?? "",
+        env.str_or("rate_limit_salt", "") ?? "",
+        env.str_or("allowed_apps", "") ?? "",
+        env.str_or("allowed_origins", "") ?? "",
+        env.str_or("retention_days", "") ?? "",
+        env.str_or("answer_retention_days", "") ?? "",
+    )
+    .Some(Request {
+        method: c.str_or("method", "GET") ?? "GET",
+        path: c.str_or("path", "/") ?? "/",
+        query: c.str_or("query", "") ?? "",
+        origin: c.str_or("origin", "") ?? "",
+        headers,
+        now_ms: c.u64_or("now_ms", 0u64) ?? 0u64,
+        has_body: c.bool_or("has_body", true) ?? true,
+        body_truncated: c.bool_or("body_truncated", false) ?? false,
+        body_stream_error: c.bool_or("body_stream_error", false) ?? false,
+        random_hex: c.str_or("random_hex", "") ?? "",
+        cfg,
+    })
+}
+
+/// An error the old worker raised with `HttpError`: a status and its message.
+pub struct HttpError {
+    pub status: u16,
+    pub message: str,
+}
+
+/// `readBoundedJson` of the old worker, with its exact statuses and messages,
+/// on the body the loader already capped at 16 KiB plus one byte.
+pub fn read_bounded_json(req: Request, body: [u8]) -> Result<Vec<u8>, HttpError> {
+    if content_type(req.headers) != "application/json" {
+        return .Err(HttpError { status: 415u16, message: "content-type must be application/json" })
+    }
+    if header(req.headers, "content-length") is .Some(raw) {
+        let trimmed = js_trim(raw)
+        if all_digits(trimmed) && (std.num.parse_u64(trimmed) ?? 0u64) > MAX_BODY_BYTES {
+            return .Err(HttpError { status: 413u16, message: "request body exceeds ${MAX_BODY_BYTES} bytes" })
+        }
+    }
+    if req.body_stream_error {
+        return .Err(HttpError { status: 500u16, message: "internal error" })
+    }
+    if !req.has_body {
+        return .Err(HttpError { status: 400u16, message: "request body is required" })
+    }
+    if req.body_truncated {
+        return .Err(HttpError { status: 413u16, message: "request body exceeds ${MAX_BODY_BYTES} bytes" })
+    }
+    if body.is_empty() {
+        return .Err(HttpError { status: 400u16, message: "request body is empty" })
+    }
+    let valid_utf8 = true
+    try { std.bytes.validate_utf8(body)? } catch { std.Malformed { .. } => { valid_utf8 = false } }
+    if !valid_utf8 {
+        return .Err(HttpError { status: 400u16, message: "invalid UTF-8" })
+    }
+    let copy: Vec<u8> = Vec.with_capacity(body.len())
+    for i in 0..body.len() {
+        copy.push(body[i])
+    }
+    .Ok(copy)
+}
+
+/// `readOptionalBoundedJson`: no body at all means `null`.
+pub fn read_optional_bounded_json(req: Request, body: [u8]) -> Result<Option<Vec<u8>>, HttpError> {
+    let length = header(req.headers, "content-length")
+    let ctype = header(req.headers, "content-type")
+    if length is .Some("0") || (ctype is .None && length is .None) {
+        return .Ok(.None)
+    }
+    let raw = read_bounded_json(req, body)?
+    .Ok(.Some(raw))
+}
+
+/// `extractDeviceCode`: headers only, query strings are refused.
+pub fn extract_device_code(headers: Vec<str>, query: str) -> Result<str, HttpError> {
+    if query_has(query, "device_code") || query_has(query, "code") {
+        return .Err(HttpError {
+            status: 400u16,
+            message: "send device_code in the X-Device-Code or Authorization: Device header, not the query string",
+        })
+    }
+    if header(headers, "x-device-code") is .Some(raw) {
+        let code = js_trim(raw)
+        if !is_device_code(code) {
+            return .Err(HttpError { status: 400u16, message: "device_code must be 32-128 URL-safe characters [A-Za-z0-9_-]" })
+        }
+        return .Ok(code)
+    }
+    let auth = js_trim(header(headers, "authorization") ?? "")
+    if ascii_starts_with_ci(auth, "device ") {
+        let code = js_trim(auth[7..auth.len()].clone())
+        if is_device_code(code) { return .Ok(code) }
+    }
+    .Err(HttpError { status: 401u16, message: "missing device code header" })
+}
+
+fn ascii_starts_with_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        let a = s.byte(i)
+        let b = prefix.byte(i)
+        let lower = if a >= 'A' && a <= 'Z' { a + 32u8 } else { a }
+        if lower != b { return false }
+    }
+    true
+}
+
+/// The daily salted IP bucket, or nothing without a client address.
+fn ip_hash_for(headers: Vec<str>, salt: str, now_iso: str) -> Option<str> {
+    let ip = match header(headers, "cf-connecting-ip") {
+        .Some(v) => js_trim(v),
+        .None => return .None,
+    }
+    if ip.is_empty() { return .None }
+    .Some(ip_bucket_id(salt, ip, now_iso[0..10u64].clone()))
+}
+
+/// `generateMessageId`: base-36 time plus ten random bytes from the loader.
+pub fn generate_message_id(now_ms: u64, random_hex: str) -> Result<str, str> {
+    if random_hex.len() < 20u64 || !std.enc.is_lower_hex(random_hex[0..20u64].clone()) {
+        return .Err("no randomness")
+    }
+    .Ok("msg_${base36_pad9(now_ms)}_${random_hex[0..20u64]}")
+}
+
+// ---- statements -----------------------------------------------------------------------------
+
+fn consume_stmt(rule: Rule, now_s: u64) -> Stmt {
+    let b = bucket(rule, now_s)
+    Stmt { sql: CONSUME_SQL, params: [.Text(b.key), .Int(b.expires_at)] }
+}
+
+fn nonce_stmt(key_id: str, nonce: str, time: u64) -> Stmt {
+    Stmt {
+        sql: NONCE_SQL,
+        params: [Param.Text(key_id.clone()), Param.Text(nonce.clone()), Param.Int(time + CLOCK_WINDOW_SECONDS + NONCE_RETENTION_SECONDS)],
+    }
+}
+
+/// The cron and private purge: expired messages, buckets, nonces and receipts.
+fn purge_stmts(now_ms: u64) -> Vec<Stmt> {
+    let now_iso = iso8601_ms(now_ms)
+    let now_s = now_ms / 1000u64
+    [
+        Stmt { sql: PURGE_MESSAGES_SQL, params: [.Text(now_iso.clone())] },
+        Stmt { sql: PURGE_RATE_LIMITS_SQL, params: [.Int(now_s)] },
+        Stmt { sql: PURGE_NONCES_SQL, params: [.Int(now_s)] },
+        Stmt { sql: PURGE_RECEIPTS_SQL, params: [.Text(now_iso.clone())] },
+    ]
+}
+
+/// A signed error reply for a request that already passed authentication.
+fn signed_error(sign: SignCtx, status: u16, message: str, cors: Option<str>) -> Reply {
+    sign_reply(error_reply(status, message, cors), sign.response_key, sign.tag_hex.clone())
+}
+
+fn signed_json(sign: SignCtx, status: u16, body: str, cors: Option<str>) -> Reply {
+    sign_reply(json_reply(status, body.clone(), cors.clone(), []), sign.response_key, sign.tag_hex.clone())
+}
+
+/// Starts the cron purge: no frame needed beyond the time.
+pub fn start_scheduled(now_ms: u64) -> Action {
+    .Sql(State { phase: .Scheduled }, purge_stmts(now_ms))
+}
+
+/// The first step of a request: an immediate reply or the first SQL batch.
+pub fn start(req: Request, body: [u8]) -> Action {
+    if req.method == "GET" && req.path == "/v1/health" {
+        return .Reply(json_reply(200u16, "{\"ok\":true}", .None, []))
+    }
+    let cors = evaluate_cors(req.headers, req.cfg.origins)
+    if !cors.allowed {
+        return .Reply(error_reply(403u16, "origin not allowed", .None))
+    }
+    let origin_header = cors.origin
+    if req.method == "OPTIONS" {
+        return .Reply(preflight_reply(origin_header))
+    }
+    let now_ms = req.now_ms
+    let now_iso = iso8601_ms(now_ms)
+
+    if req.path == "/v1/messages" && req.method == "POST" {
+        let salt = match req.cfg.rate_limit_salt {
+            .Some(s) => s,
+            .None => return .Reply(error_reply(503u16, "rate limit salt is not configured", origin_header)),
+        }
+        if req.cfg.apps_error is .Some(message) {
+            return .Reply(error_reply(503u16, message, origin_header))
+        }
+        let raw = match read_bounded_json(req, body) {
+            .Ok(b) => b,
+            .Err(e) => return .Reply(error_reply(e.status, e.message, origin_header)),
+        }
+        let fields = match body_fields(raw.view_of()) {
+            .Ok(f) => f,
+            .Err(message) => return .Reply(error_reply(400u16, message, origin_header)),
+        }
+        let msg = match validate_new_message(fields, req.cfg.apps) {
+            .Ok(m) => m,
+            .Err(message) => return .Reply(error_reply(400u16, message, origin_header)),
+        }
+        let dev_hash = sha256_hex(msg.device_code.clone())
+        let ip_hash = ip_hash_for(req.headers, salt, now_iso)
+        let rules = post_rules(dev_hash[0..24u64].clone(), msg.app.clone(), ip_hash)
+        return post_rate(rules, 0u64, msg, dev_hash, now_ms, req.random_hex.clone(), req.cfg.retention_days, origin_header)
+    }
+
+    if req.path == "/v1/messages" && req.method == "GET" {
+        let salt = match req.cfg.rate_limit_salt {
+            .Some(s) => s,
+            .None => return .Reply(error_reply(503u16, "rate limit salt is not configured", origin_header)),
+        }
+        let device_code = match extract_device_code(req.headers, req.query) {
+            .Ok(d) => d,
+            .Err(e) => return .Reply(error_reply(e.status, e.message, origin_header)),
+        }
+        let dev_hash = sha256_hex(device_code)
+        let ip_hash = ip_hash_for(req.headers, salt, now_iso)
+        let rules = get_rules(dev_hash[0..24u64].clone(), ip_hash)
+        return get_rate(rules, 0u64, dev_hash, now_ms, now_iso, origin_header)
+    }
+
+    if req.path.starts_with("/v1/collector/") {
+        return start_collector(req, body, origin_header, now_iso)
+    }
+
+    .Reply(error_reply(404u16, "not found", origin_header))
+}
+
+/// Next `POST /v1/messages` bucket, or the insert once every bucket allowed.
+fn post_rate(
+    rules: Vec<Rule>,
+    rule_index: u64,
+    msg: NewMessage,
+    dev_hash: str,
+    now_ms: u64,
+    random_hex: str,
+    retention_days: u64,
+    cors: Option<str>,
+) -> Action {
+    if rule_index < rules.len() {
+        let rule = rules.get(rule_index) ?? Rule { key: "", window_seconds: 1u64, max: 0u64 }
+        return .Sql(
+            State { phase: .PostRate { rules: rules.clone(), rule_index, msg: msg.clone(), dev_hash: dev_hash.clone(), now_ms, random_hex: random_hex.clone(), retention_days, cors: cors.clone() } },
+            [consume_stmt(rule, now_ms / 1000u64)],
+        )
+    }
+    let id = match generate_message_id(now_ms, random_hex) {
+        .Ok(i) => i,
+        .Err(_) => return .Reply(error_reply(500u16, "internal error", cors)),
+    }
+    let created_at = iso8601_ms(now_ms)
+    let expires_at = iso8601_ms(now_ms + retention_days * 86400000u64)
+    let reply_email = msg.reply_email.clone()
+    let email_param: Param = match reply_email {
+        .Some(e) => Param.Text(e),
+        .None => Param.Null,
+    }
+    let stmts: Vec<Stmt> = [
+        Stmt {
+            sql: INSERT_MESSAGE_SQL,
+            params: [
+                .Text(id.clone()),
+                .Text(msg.app.clone()),
+                .Text(dev_hash.clone()),
+                .Text(msg.text.clone()),
+                .Text(msg.page.clone()),
+                .Text(msg.app_version.clone()),
+                .Text(msg.language.clone()),
+                email_param,
+                .Text(created_at.clone()),
+                .Text(expires_at.clone()),
+            ],
+        },
+    ]
+    .Sql(
+        State { phase: .PostInsert { msg: msg.clone(), dev_hash: dev_hash.clone(), id, created_at, expires_at, cors: cors.clone() } },
+        stmts,
+    )
+}
+
+/// Next `GET /v1/messages` bucket, or the list once every bucket allowed.
+fn get_rate(rules: Vec<Rule>, rule_index: u64, dev_hash: str, now_ms: u64, now_iso: str, cors: Option<str>) -> Action {
+    if rule_index < rules.len() {
+        let rule = rules.get(rule_index) ?? Rule { key: "", window_seconds: 1u64, max: 0u64 }
+        return .Sql(
+            State { phase: .GetRate { rules: rules.clone(), rule_index, dev_hash: dev_hash.clone(), now_ms, now_iso: now_iso.clone(), cors: cors.clone() } },
+            [consume_stmt(rule, now_ms / 1000u64)],
+        )
+    }
+    .Sql(State { phase: .GetList { dev_hash: dev_hash.clone(), now_iso: now_iso.clone(), cors: cors.clone() } }, [
+        Stmt { sql: LIST_DEVICE_SQL, params: [Param.Text(dev_hash.clone()), Param.Text(now_iso.clone())] },
+    ])
+}
+
+/// Private routes after authentication, before any SQL.
+fn start_collector(req: Request, body: [u8], origin_header: Option<str>, now_iso: str) -> Action {
+    let target = if req.query.is_empty() { req.path.clone() } else { "${req.path}?${req.query}" }
+    let now_s = req.now_ms / 1000u64
+    let auth = match check_collector(
+        req.cfg,
+        req.headers,
+        req.method,
+        target.clone(),
+        req.origin,
+        sha256_bytes_hex(body),
+        now_s,
+    ) {
+        .Ok(a) => a,
+        .Unconfigured(message) => return .Reply(error_reply(503u16, message, origin_header)),
+        .Unauthorized(message) => return .Reply(error_reply(401u16, message, origin_header)),
+    }
+    let sign = SignCtx { response_key: req.cfg.response_key ?? ZERO_KEY, tag_hex: auth.tag_hex.clone() }
+    let rule = collector_rules(auth.key_id.clone()).get(0u64) ?? Rule { key: "", window_seconds: 600u64, max: 0u64 }
+
+    if req.method == "GET" && req.path == "/v1/collector/messages" {
+        let limit = match parse_limit(req.query) {
+            .Ok(l) => l,
+            .Err(message) => return .Reply(signed_error(sign, 400u16, message, origin_header)),
+        }
+        return .Sql(
+            State { phase: .CollectorList { rule: rule.clone(), now_s, cors: origin_header.clone(), sign: sign.clone() } },
+            [
+                nonce_stmt(auth.key_id.clone(), auth.nonce.clone(), auth.time),
+                consume_stmt(rule, now_s),
+                Stmt { sql: LIST_NEW_SQL, params: [Param.Text(now_iso.clone()), Param.Int(limit)] },
+            ],
+        )
+    }
+
+    if req.method == "POST" && req.path == "/v1/collector/purge" {
+        let purge = purge_stmts(req.now_ms)
+        let stmts: Vec<Stmt> = [
+            nonce_stmt(auth.key_id.clone(), auth.nonce.clone(), auth.time),
+            consume_stmt(rule, now_s),
+            purge.get(0u64) ?? Stmt { sql: PURGE_MESSAGES_SQL, params: [] },
+            purge.get(1u64) ?? Stmt { sql: PURGE_RATE_LIMITS_SQL, params: [] },
+            purge.get(2u64) ?? Stmt { sql: PURGE_NONCES_SQL, params: [] },
+            purge.get(3u64) ?? Stmt { sql: PURGE_RECEIPTS_SQL, params: [] },
+        ]
+        return .Sql(State { phase: .CollectorPurge { rule: rule.clone(), now_s, cors: origin_header.clone(), sign: sign.clone() } }, stmts)
+    }
+
+    let prefix = "/v1/collector/messages/"
+    if req.method == "POST" && req.path.starts_with(prefix) && req.path.ends_with("/ack") {
+        let id = req.path[prefix.len()..(req.path.len() - 4u64)].clone()
+        if !is_message_id(id) {
+            return .Reply(signed_error(sign, 400u16, "invalid message id", origin_header))
+        }
+        let raw = match read_optional_bounded_json(req, body) {
+            .Ok(r) => r,
+            .Err(e) => return .Reply(signed_error(sign, e.status, e.message, origin_header)),
+        }
+        let task_key = match validate_ack_body(raw) {
+            .Ok(t) => t,
+            .Err(message) => return .Reply(signed_error(sign, 400u16, message, origin_header)),
+        }
+        let task_param = match task_key {
+            .Some(k) => Param.Text(k),
+            .None => Param.Null,
+        }
+        return .Sql(
+            State { phase: .CollectorAck { rule: rule.clone(), now_s, digest: auth.digest.clone(), cors: origin_header.clone(), sign: sign.clone() } },
+            [
+                nonce_stmt(auth.key_id.clone(), auth.nonce.clone(), auth.time),
+                consume_stmt(rule, now_s),
+                Stmt { sql: ACK_SQL, params: [.Text(id.clone()), .Text(now_iso.clone()), task_param, .Text(auth.operation.clone())] },
+                Stmt { sql: ACK_RECEIPT_SQL, params: [.Text(auth.operation.clone()), .Text(auth.digest.clone()), .Text(id.clone()), .Text(now_iso.clone())] },
+                Stmt { sql: READ_RECEIPT_SQL, params: [.Text(auth.operation.clone())] },
+            ],
+        )
+    }
+
+    if req.method == "POST" && req.path.starts_with(prefix) && req.path.ends_with("/answer") {
+        let id = req.path[prefix.len()..(req.path.len() - 7u64)].clone()
+        if !is_message_id(id) {
+            return .Reply(signed_error(sign, 400u16, "invalid message id", origin_header))
+        }
+        let raw = match read_bounded_json(req, body) {
+            .Ok(r) => r,
+            .Err(e) => return .Reply(signed_error(sign, e.status, e.message, origin_header)),
+        }
+        let text = match validate_answer_body(raw.view_of()) {
+            .Ok(t) => t,
+            .Err(message) => return .Reply(signed_error(sign, 400u16, message, origin_header)),
+        }
+        let min_expires = iso8601_ms(req.now_ms + req.cfg.answer_retention_days * 86400000u64)
+        return .Sql(
+            State { phase: .CollectorAnswer { rule: rule.clone(), now_s, digest: auth.digest.clone(), cors: origin_header.clone(), sign: sign.clone() } },
+            [
+                nonce_stmt(auth.key_id.clone(), auth.nonce.clone(), auth.time),
+                consume_stmt(rule, now_s),
+                Stmt { sql: ANSWER_SQL, params: [.Text(id.clone()), .Text(text), .Text(now_iso.clone()), .Text(min_expires.clone()), .Text(auth.operation.clone())] },
+                Stmt { sql: ANSWER_RECEIPT_SQL, params: [.Text(auth.operation.clone()), .Text(auth.digest.clone()), .Text(id.clone()), .Text(now_iso.clone())] },
+                Stmt { sql: READ_RECEIPT_SQL, params: [.Text(auth.operation.clone())] },
+            ],
+        )
+    }
+
+    .Reply(signed_error(sign, 404u16, "not found", origin_header))
+}
+
+pub const ZERO_KEY: [u8; 32] = [0u8; 32]
+
+// ---- resume ---------------------------------------------------------------------------------
+
+/// A failed batch as the loader reports it.
+fn batch_error(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    c.index(0u64)?.str_or("error", "") ?? ""
+}
+
+/// The 429 of a bucket: `Retry-After` is the time left in the window.
+fn limited_reply(rule: Rule, now_s: u64, cors: Option<str>) -> Reply {
+    let b = bucket(rule, now_s)
+    json_reply(429u16, "{\"error\":\"rate limit exceeded\"}", cors.clone(), [
+        Header { name: "Retry-After", value: "${retry_after(b.expires_at, now_s)}" },
+    ])
+}
+
+/// The next step from the D1 results of the previous one.
+pub fn resume(st: State, res_raw: [u8]) -> Action fails { std.json.Bad } {
+    let c = std.json.Cursor.new(res_raw)
+    if (c.kind() ?? .Null) != .Array {
+        return .Reply(error_reply(500u16, "internal error", .None))
+    }
+    let first_ok = c.index(0u64)?.bool_or("ok", true) ?? true
+    if !first_ok {
+        let message = batch_error(c)?
+        if message.contains("UNIQUE") {
+            return .Reply(error_reply(401u16, "replayed collector request", .None))
+        }
+        return .Reply(error_reply(500u16, "internal error", .None))
+    }
+    match st.phase {
+        .PostRate { rules, rule_index, msg, dev_hash, now_ms, random_hex, retention_days, cors } => {
+            let rule = rules.get(rule_index) ?? Rule { key: "", window_seconds: 1u64, max: 0u64 }
+            let count = result_count(c, 0u64)?
+            if !allowed(rule, count) { return .Reply(limited_reply(rule.clone(), now_ms / 1000u64, cors.clone())) }
+            post_rate(rules, rule_index + 1u64, msg, dev_hash, now_ms, random_hex, retention_days, cors)
+        },
+        .PostInsert { msg, dev_hash, id, created_at, expires_at, cors } => {
+            .Reply(json_reply(201u16, "{\"id\":${std.json.encode(id)},\"status\":\"new\",\"created_at\":${std.json.encode(created_at)},\"expires_at\":${std.json.encode(expires_at)}}", cors.clone(), []))
+        },
+        .GetRate { rules, rule_index, dev_hash, now_ms, now_iso, cors } => {
+            let rule = rules.get(rule_index) ?? Rule { key: "", window_seconds: 1u64, max: 0u64 }
+            let count = result_count(c, 0u64)?
+            if !allowed(rule, count) { return .Reply(limited_reply(rule.clone(), now_ms / 1000u64, cors.clone())) }
+            get_rate(rules, rule_index + 1u64, dev_hash, now_ms, now_iso, cors)
+        },
+        .GetList { dev_hash, now_iso, cors } => {
+            let rows = result_rows(c, 0u64)?
+            .Reply(json_reply(200u16, "{\"messages\":$rows}", cors.clone(), []))
+        },
+        .CollectorList { rule, now_s, cors, sign } => {
+            let count = result_count(c, 1u64)?
+            if !allowed(rule, count) { return .Reply(sign_reply(limited_reply(rule.clone(), now_s, cors.clone()), sign.response_key, sign.tag_hex.clone())) }
+            let rows = result_rows(c, 2u64)?
+            .Reply(signed_json(sign.clone(), 200u16, "{\"messages\":$rows}", cors.clone()))
+        },
+        .CollectorAck { rule, now_s, digest, cors, sign } => {
+            let count = result_count(c, 1u64)?
+            if !allowed(rule, count) { return .Reply(sign_reply(limited_reply(rule.clone(), now_s, cors.clone()), sign.response_key, sign.tag_hex.clone())) }
+            receipt_reply(c, 4u64, digest.clone(), sign.clone(), cors.clone())?
+        },
+        .CollectorAnswer { rule, now_s, digest, cors, sign } => {
+            let count = result_count(c, 1u64)?
+            if !allowed(rule, count) { return .Reply(sign_reply(limited_reply(rule.clone(), now_s, cors.clone()), sign.response_key, sign.tag_hex.clone())) }
+            receipt_reply(c, 4u64, digest.clone(), sign.clone(), cors.clone())?
+        },
+        .CollectorPurge { rule, now_s, cors, sign } => {
+            let count = result_count(c, 1u64)?
+            if !allowed(rule, count) { return .Reply(sign_reply(limited_reply(rule.clone(), now_s, cors.clone()), sign.response_key, sign.tag_hex.clone())) }
+            let deleted_messages = result_changes(c, 2u64)?
+            let deleted_rate_limits = result_changes(c, 3u64)?
+            .Reply(signed_json(sign.clone(), 200u16, "{\"deleted_messages\":$deleted_messages,\"deleted_rate_limits\":$deleted_rate_limits}", cors.clone()))
+        },
+        .Scheduled => {
+            .Reply(json_reply(200u16, "{\"ok\":true}", .None, []))
+        },
+    }
+}
+
+/// Reads the receipt of a logical operation: missing target 404, changed input 409,
+/// otherwise the stored result, byte-exact on every retry.
+fn receipt_reply(c: std.json.Cursor, index: u64, expected: str, sign: SignCtx, cors: Option<str>) -> Action fails { std.json.Bad } {
+    let rows = c.index(index)?
+    let rc = (rows.get_field("rows")?) ?? rows
+    let first = rc.next_elem()?
+    if first is .None {
+        return .Reply(signed_error(sign, 404u16, "message not found", cors))
+    }
+    let row = first ?? rc
+    let digest = row.str_or("request_digest", "") ?? ""
+    let result = row.str_or("result_json", "null") ?? "null"
+    if digest != expected {
+        return .Reply(signed_error(sign, 409u16, "operation ID reused with a different request", cors))
+    }
+    .Reply(signed_json(sign, 200u16, result, cors))
+}
+
+/// `rows[0].count` of a `RETURNING count` statement at `index`.
+fn result_count(c: std.json.Cursor, index: u64) -> u64 fails { std.json.Bad } {
+    let rows_field = c.index(index)?.get_field("rows")?
+    if rows_field is .Some(rows) {
+        if (rows.kind() ?? .Null) != .Array { return 0u64 }
+        let first = rows.index(0u64)?
+        return first.u64_or("count", 0u64) ?? 0u64
+    }
+    0u64
+}
+
+/// `meta.changes` of the statement at `index`.
+fn result_changes(c: std.json.Cursor, index: u64) -> u64 fails { std.json.Bad } {
+    c.index(index)?.u64_or("changes", 0u64) ?? 0u64
+}
+
+/// The raw JSON text of the rows of the statement at `index`, `[]` when none.
+fn result_rows(c: std.json.Cursor, index: u64) -> str fails { std.json.Bad } {
+    let r = c.index(index)?
+    let rows_field = r.get_field("rows")?
+    if rows_field is .Some(rows) {
+        return std.text.from_utf8_slice(rows.raw() ?? []) ?? "[]"
+    }
+    "[]"
+}
+
+// ---- actions and exports --------------------------------------------------------------------
+
+/// Pushes one bound parameter as JSON.
+fn push_param(mut out: std.bytes.Bytes, p: Param) {
+    match p {
+        .Null => out.push_str("null"),
+        .Text(s) => out.push_str(std.json.encode(s)),
+        .Int(n) => out.push_u64(n),
+    }
+}
+
+/// Renders a SQL action for the loader: the statements as one D1 batch.
+pub fn sql_action(handle: u64, stmts: Vec<Stmt>) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\"kind\":\"SQL\",\"handle\":\"${handle}\",\"statements\":[")
+    for i in 0..stmts.len() {
+        if i > 0u64 { out.push_str(",") }
+        let s = stmts.get(i) ?? Stmt { sql: "", params: [] }
+        out.push_str("{\"sql\":${std.json.encode(s.sql)},\"params\":[")
+        for j in 0..s.params.len() {
+            if j > 0u64 { out.push_str(",") }
+            push_param(mut out, s.params.get(j) ?? .Null)
+        }
+        out.push_str("]}")
+    }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+/// Renders either action for the loader.
+pub fn render(action: Action, handle: u64) -> str {
+    match action {
+        .Sql(_, stmts) => sql_action(handle, stmts),
+        .Reply(r) => reply_action(handle, r),
+    }
+}
+
+fn write_out(text: str, mut out: [u8]) -> u32 {
+    let bytes = std.bytes.of_str(text)
+    if bytes.len() > out.len() {
+        return HIGH_BIT | bytes.len().to_u32()
+    }
+    for i in 0..bytes.len() {
+        out[i] = bytes[i]
+    }
+    bytes.len().to_u32()
+}
+
+/// Starts one request. `req` is the loader's frame, `body` the raw body bytes
+/// (at most 16 KiB + 1). Returns the reply length, or the needed size with the
+/// high bit set when `out` is too small; nothing is kept in that case.
+@export("cw_start")
+pub fn cw_start(req: [u8], body: [u8], mut out: [u8]) -> u32 {
+    let .Some(req) = parse_request(req) else {
+        return write_out(reply_action(0u64, error_reply(500u16, "internal error", .None)), mut out)
+    }
+    let action = start(req, body)
+    let probe = render(action, 0u64)
+    if probe.len() + 24u64 > out.len() {
+        return HIGH_BIT | (probe.len() + 24u64).to_u32()
+    }
+    let handle: u64 = 0
+    let text = match action {
+        .Sql(next, stmts) => {
+            let boxed = std.hot.try_box_new(move next)
+            if boxed is .Ok(h) { handle = h }
+            if handle == 0u64 {
+                reply_action(0u64, error_reply(500u16, "internal error", .None))
+            } else {
+                sql_action(handle, stmts)
+            }
+        },
+        .Reply(r) => reply_action(0u64, r),
+    }
+    if handle == 0u64 && text.contains("\"kind\":\"SQL\"") {
+        return write_out(reply_action(0u64, error_reply(500u16, "internal error", .None)), mut out)
+    }
+    write_out(text, mut out)
+}
+
+/// Resumes one request with the D1 results of its last batch: a JSON array with
+/// one `{ok, error?, changes?, rows?}` per statement.
+@export("cw_resume")
+pub fn cw_resume(handle: u64, res: [u8], mut out: [u8]) -> u32 {
+    let st = std.hot.try_box_take<State>(handle) ?? {
+        return write_out(reply_action(handle, error_reply(500u16, "internal error", .None)), mut out)
+    }
+    let action = try { resume(st, res)? } catch { std.json.Bad { .. } => .Reply(error_reply(500u16, "internal error", .None)) }
+    let probe = render(action, handle)
+    if probe.len() > out.len() {
+        let _ = std.hot.try_box_put(handle, move st)
+        return HIGH_BIT | probe.len().to_u32()
+    }
+    let text = match action {
+        .Sql(next, stmts) => {
+            let _ = std.hot.try_box_put(handle, move next)
+            sql_action(handle, stmts)
+        },
+        .Reply(r) => {
+            let _ = std.hot.try_box_drop<State>(handle)
+            reply_action(handle, r)
+        },
+    }
+    write_out(text, mut out)
+}
+
+/// Releases the state of a finished request; the loader calls it in `finally`.
+@export("cw_close")
+pub fn cw_close(handle: u64) -> u32 {
+    if std.hot.try_box_drop<State>(handle) { 1u32 } else { 0u32 }
+}
+
+/// Start of the cron purge, for the loader's `scheduled()` handler.
+@export("cw_scheduled")
+pub fn cw_scheduled(frame: [u8], mut out: [u8]) -> u32 {
+    let c = std.json.Cursor.new(frame)
+    let now_ms = c.u64_or("now_ms", 0u64) ?? 0u64
+    let action = start_scheduled(now_ms)
+    let probe = render(action, 0u64)
+    if probe.len() + 24u64 > out.len() {
+        return HIGH_BIT | (probe.len() + 24u64).to_u32()
+    }
+    let text = match action {
+        .Sql(next, stmts) => {
+            let boxed = std.hot.try_box_new(move next)
+            if boxed is .Ok(handle) { sql_action(handle, stmts) } else { reply_action(0u64, error_reply(500u16, "internal error", .None)) }
+        },
+        .Reply(r) => reply_action(0u64, r),
+    }
+    write_out(text, mut out)
+}
+
+/// Build entry: keeps every export reachable for `--emit cdylib`.
+@export("cw_root")
+pub fn cw_root(flag: u32) -> u32 {
+    if flag == 0x434f_4852u32 {
+        let empty: [u8; 2] = ['{', '}']
+        let buf: [u8; 64] = [0u8; 64]
+        let _ = cw_start(empty, empty, mut buf)
+        let _ = cw_scheduled(empty, mut buf)
+        let _ = cw_resume(0u64, empty, mut buf)
+        let _ = cw_close(0u64)
+    }
+    0x434f_4852u32
+}

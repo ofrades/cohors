@@ -1,0 +1,56 @@
+{
+  "note": "Synthetic keys and messages only. Signing base: 4-byte big-endian length + UTF-8 per field, in the listed order. Request key HMAC-SHA-256 signs cohors-req-v1; the response key signs cohors-res-v1.",
+  "keys": {
+    "k1": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "k2": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+    "response": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f"
+  },
+  "request": {
+    "key_id": "k1",
+    "origin": "https://inbox.example",
+    "method": "POST",
+    "target": "/v1/collector/messages/msg_000000001_aaaaaaaaaaaaaaaaaaaa/ack",
+    "time": "1766900000",
+    "nonce": "00112233445566778899aabbccddeeff",
+    "operation": "op-0123456789abcdef",
+    "body": "{\"task_key\":\"PRJA-12\"}",
+    "body_sha256": "b5c493a70739550927398186444d07d759b4efcc8b724661d34f79582b18e1a0",
+    "mac": "d8a88697f05974845fedc25ee0da8560312bb27c49d4bae2d7e951a676aecf48"
+  },
+  "request_k2": {
+    "key_id": "k2",
+    "origin": "https://inbox.example",
+    "method": "POST",
+    "target": "/v1/collector/messages/msg_000000001_aaaaaaaaaaaaaaaaaaaa/ack",
+    "time": "1766900000",
+    "nonce": "00112233445566778899aabbccddeeff",
+    "operation": "op-0123456789abcdef",
+    "body": "{\"task_key\":\"PRJA-12\"}",
+    "mac": "1b75b7baa4be5a8563d558e022b5bb77219b28a1f2ebccf77fc288ed46ff18de"
+  },
+  "read_request": {
+    "key_id": "k1",
+    "origin": "https://inbox.example",
+    "method": "GET",
+    "target": "/v1/collector/messages?limit=50",
+    "time": "1766900000",
+    "nonce": "ffeeddccbbaa99887766554433221100",
+    "operation": "op-fedcba9876543210",
+    "body": "",
+    "body_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "mac": "412e52f6bee11e53c1cd5802c07a48f54cb8feab18e583774bc8b1466656cdaf"
+  },
+  "response": {
+    "request_mac": "d8a88697f05974845fedc25ee0da8560312bb27c49d4bae2d7e951a676aecf48",
+    "status": 200,
+    "body": "{\"id\":\"msg_000000001_aaaaaaaaaaaaaaaaaaaa\",\"status\":\"collected\",\"collected_at\":\"2025-12-28T10:00:00.000Z\",\"task_key\":\"PRJA-12\"}",
+    "body_sha256": "6bf38d609f4b35b86609ee75cf0716c8e9b46c6cebd163e4a3c815ee8a1eb5f6",
+    "mac": "ccd99bf0c2effef430a526278c5b63a43f8351667880af184e7677028bb5f9d9"
+  },
+  "operation_digest": {
+    "method": "POST",
+    "target": "/v1/collector/messages/msg_000000001_aaaaaaaaaaaaaaaaaaaa/ack",
+    "body_sha256": "b5c493a70739550927398186444d07d759b4efcc8b724661d34f79582b18e1a0",
+    "digest": "5cfed84c8efdb769feb49c298f05599dde7c36f734494d091bafc3ff01e37f48"
+  }
+}

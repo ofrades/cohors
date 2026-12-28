@@ -1,0 +1,76 @@
+namespace cohors_worker
+
+// The D1 fixed-window rate limits of the inbox, ported 1:1 from the previous
+// worker: every bucket is one `INSERT ... ON CONFLICT DO UPDATE ... RETURNING
+// count` on the `rate_limits` table, consumed in order until one refuses.
+
+/// One fixed-window bucket rule.
+pub struct Rule {
+    pub key: str,
+    pub window_seconds: u64,
+    pub max: u64,
+}
+
+/// Bucket key and expiry (seconds) of `rule` for the window holding `now_s`.
+pub struct Bucket {
+    pub key: str,
+    pub expires_at: u64,
+}
+
+/// The daily salted, truncated SHA-256 of a client IP, or nothing without an IP.
+/// The raw address never reaches the database.
+pub fn ip_bucket_id(salt: str, ip: str, day: str) -> str {
+    let digest = sha256_hex("${salt}:${day}:${ip}")
+    digest[0..24u64].clone()
+}
+
+/// Shared carrier NAT tuning: 5 per 10 minutes and 20 per day per device, 100
+/// per 10 minutes and 500 per day per app, 60 per 10 minutes per hashed IP.
+pub fn post_rules(dev_short: str, app: str, ip_hash: Option<str>) -> Vec<Rule> {
+    let rules: Vec<Rule> = [
+        Rule { key: "post:dev10m:${dev_short}", window_seconds: 600u64, max: 5u64 },
+        Rule { key: "post:dev24h:${dev_short}", window_seconds: 86400u64, max: 20u64 },
+        Rule { key: "post:app10m:${app}", window_seconds: 600u64, max: 100u64 },
+        Rule { key: "post:app24h:${app}", window_seconds: 86400u64, max: 500u64 },
+    ]
+    if ip_hash is .Some(ip) {
+        rules.push(Rule { key: "post:ip10m:${ip}", window_seconds: 600u64, max: 60u64 })
+    }
+    rules
+}
+
+/// Reads: 60 per 10 minutes per device and 300 per 10 minutes per hashed IP.
+pub fn get_rules(dev_short: str, ip_hash: Option<str>) -> Vec<Rule> {
+    let rules: Vec<Rule> = [
+        Rule { key: "get:dev10m:${dev_short}", window_seconds: 600u64, max: 60u64 },
+    ]
+    if ip_hash is .Some(ip) {
+        rules.push(Rule { key: "get:ip10m:${ip}", window_seconds: 600u64, max: 300u64 })
+    }
+    rules
+}
+
+/// Private routes are limited separately, per key ID.
+pub fn collector_rules(key_id: str) -> Vec<Rule> {
+    [Rule { key: "collector:10m:${key_id}", window_seconds: 600u64, max: 600u64 }]
+}
+
+pub fn bucket(rule: Rule, now_s: u64) -> Bucket {
+    let window_index = now_s / rule.window_seconds
+    Bucket {
+        key: "${rule.key}:${window_index}",
+        expires_at: (window_index + 1u64) * rule.window_seconds,
+    }
+}
+
+/// The one statement that consumes a bucket and reports its count.
+pub const CONSUME_SQL: str = "INSERT INTO rate_limits (bucket_key, count, expires_at) VALUES (?1, 1, ?2) ON CONFLICT (bucket_key) DO UPDATE SET count = count + 1 RETURNING count"
+
+/// `count > max` refuses; the retry hint is the time left in the window, at least one second.
+pub fn allowed(rule: Rule, count: u64) -> bool {
+    count <= rule.max
+}
+
+pub fn retry_after(expires_at: u64, now_s: u64) -> u64 {
+    if expires_at > now_s { expires_at - now_s } else { 1u64 }
+}

@@ -1,0 +1,15 @@
+{
+  "name": "cohors-worker-tests",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local workerd + D1 test harness for the Blood WASM Worker. No application code.",
+  "scripts": {
+    "test": "node scripts/test-local.mjs",
+    "test:contract": "bun scripts/test-inbox-contract.mjs"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261113.1",
+    "miniflare": "5.20261113.0-beta"
+  }
+}

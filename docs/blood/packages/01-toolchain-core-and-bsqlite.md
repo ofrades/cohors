@@ -29,7 +29,7 @@ Pin Blood `0.0.25` locally (`.toolchain/blood-0.0.25/`, SHA-256 verified, never 
 - `scripts/blood.sh`
 - `cohors/workspace.blood`
 - `cohors/libs/core/package.blood`, `types.blood`, `errors.blood`, `text.blood`, `core_tests.blood`
-- `cohors/libs/store/package.blood`, `store.blood`, `schema.blood`, `backup.blood`, `store_tests.blood`
+- `cohors/libs/store/package.blood`, `store.blood`, `schema.blood`, `backup.blood`, `fixture.blood` (stand-in service for the process tests, never installed), `store_tests.blood`
 
 Do **not** create files in `worker/` or `cohors/libs/{notify,domain,rex_inbox,dux,feedback,board_web,server}` or `cohors/cmd/`.
 
@@ -75,7 +75,7 @@ Namespace `cohors_store`. Wraps `bsqlite.Database` (linear):
 | v4 | The immutable log is authoritative. A change contains a schema version, membership revision, origin, seq, causal vector, depth, kind, entity ID, exact payload bytes and signature. `field_heads` holds all concurrent versions including lifecycle values. Rebuild projections from the log with effects disabled. Signed membership history is separate so admission can precede data exchange. |
 | Local only | `frontier` is the contiguous applied vector, including the next local allocation base. `peer_progress` is informational. `held_changes` stores gaps, blocked parents and quarantined bytes. `blobs` tracks verified local availability. `effects` is the durable owner outbox. `kv_meta` keeps installation identity, local dux handle, onboarding, quota, clock health and import state. Shared config goes in `config_values`. Read state is the union of `read_comments`. Signing keys, secrets and originals stay outside the log and DB. |
 
-Expose transaction-scoped log insert, field-head replacement, cursor advance, unique outbox insert and bounded range queries for 01a. A remote batch must never advance a cursor past an uncommitted projection. After an uncertain commit reopen under the service lock and check operation IDs before retry. Checkpoint by WAL size as well as time, with headroom below the frame limit.
+Expose transaction-scoped log insert, field-head replacement, cursor advance, unique outbox insert and bounded range queries for 01a (not built yet: these helpers are written with 01a, by the same worker). A remote batch must never advance a cursor past an uncommitted projection. After an uncertain commit reopen under the service lock and check operation IDs before retry. Checkpoint by WAL size as well as time, with headroom below the frame limit.
 
 ## One opener per database
 

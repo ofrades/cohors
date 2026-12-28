@@ -15,4 +15,6 @@ if [ ! -x "$BLOOD" ]; then
 fi
 
 export BLOOD_TOOLCHAIN=local
+# Tests that start a stand-in service find the compiler that runs them here.
+export COHORS_BLOOD="$BLOOD"
 exec "$BLOOD" "$@"

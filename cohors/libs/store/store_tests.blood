@@ -1,0 +1,760 @@
+namespace cohors_store
+
+// Every test runs on a real disk inside this checkout's `build/` folder (never
+// `/tmp`, which is memory here), with synthetic rows only. The process tests
+// build and drive `cohors_store.fixture.main`, a stand-in service.
+
+/// Scratch directories live under the checkout, relative to the workspace root.
+const TEST_ROOT: str = "build/store-tests"
+
+/// The built stand-in service, and the compiler store used to build it.
+const FIXTURE: str = "$TEST_ROOT/fixture"
+const NESTED_STORE: str = "$TEST_ROOT/compiler"
+
+/// SIGKILL, as the process tests send it.
+const SIGKILL: i32 = 9
+
+/// Refuses to run from another folder or a memory filesystem: the tests would
+/// pass without proving anything about durability.
+priv fn check_test_root() needs { std.sys.Fs } fails { std.sys.IoError } {
+    assert std.sys.Fs.exists("workspace.blood")?
+    let _ = std.sys.Fs.make_dir_all(TEST_ROOT)?
+}
+
+priv fn scratch(name: str) -> std.r#test.TempDir needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = check_test_root()?
+    // The engine wants an absolute base; resolve the folder of the workspace root.
+    let base = std.sys.Fs.resolve(TEST_ROOT)?
+    std.r#test.TempDir.new_in(base, "$name-")?
+}
+
+priv fn db_path(dir: std.r#test.TempDir) -> str {
+    "${std.r#test.TempDir.path(dir)}/cohors.db"
+}
+
+priv fn sorted_names(names: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in names {
+        out.push(name.clone())
+    }
+    out.sort()
+    out
+}
+
+priv fn text_list(rows: bsqlite.RowSet, column: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..rows.len() {
+        if rows.cell(i, column) is .Some(v) {
+            out.push(v.as_str() ?? "")
+        }
+    }
+    out
+}
+
+priv fn probe_table(mut s: Store) needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    let _ = s.exec("CREATE TABLE IF NOT EXISTS probe(id TEXT PRIMARY KEY, n INTEGER NOT NULL)")?
+}
+
+priv fn probe_count(mut s: Store) -> i64 needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    s.scalar_i64("SELECT count(*) FROM probe")? ?? -1
+}
+
+priv fn insert_probe(mut s: Store, id: str, n: i64) needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    let _ = s.exec_params("INSERT INTO probe(id, n) VALUES (?, ?)", [bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.Int(n)])?
+}
+
+priv fn probe_ids(mut s: Store) -> Vec<str> needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    let rows = s.query("SELECT id FROM probe ORDER BY id")?
+    text_list(rows, 0)
+}
+
+// ---- Schema and open ----
+
+/// Joins lines with a newline and no trailing one.
+priv fn join_lines(lines: Vec<str>) -> str {
+    std.text.join(lines, "\n")
+}
+
+/// Splits the schema file at its four `-- vN.` comments and drops empty edges.
+priv fn schema_sections(lines: Vec<str>) -> Vec<str> {
+    let sections: Vec<str> = []
+    let current: Vec<str> = []
+    let started = false
+    for line in lines {
+        if line.starts_with("-- v") && line.contains(".") && line.len() > 5 && line.byte(4) >= '1' && line.byte(4) <= '4' {
+            if started && join_lines(current).trim().len() > 0 {
+                sections.push(join_lines(current).trim())
+            }
+            current.clear()
+            started = true
+        }
+        if line.len() > 0 || started {
+            current.push(line.clone())
+        }
+    }
+    if started && join_lines(current).trim().len() > 0 {
+        sections.push(join_lines(current).trim())
+    }
+    sections
+}
+
+
+priv fn expect_connection(mut s: Store, db: str) needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    assert s.path == db
+    assert s.scalar_text("PRAGMA journal_mode")? == .Some("wal")
+    assert s.scalar_i64("PRAGMA foreign_keys")? == .Some(1)
+    assert s.scalar_text("PRAGMA integrity_check")? == .Some("ok")
+    assert s.versions()? == [1, 2, 3, 4]
+    assert sorted_names(s.table_names()?) == sorted_names(ALL_TABLES)
+    assert !s.is_in_transaction()
+}
+
+/// Opens, checks the connection invariants, closes, and answers the hash of
+/// the connection's random SipKey.
+priv fn opened_key(db: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { cohors_core.CohorsError } {
+    let s = Store.open(db)?
+    defer Store.close(move s)
+    expect_connection(mut s, db)?
+    s.sip_key().hash13(b"cohors")
+}
+
+test "the schema constants are the schema file, verbatim" {
+    provide { std.sys.Host } {
+        let file = std.sys.Fs.read_text("../docs/blood/packages/01-schema.sql")?
+        let sections = schema_sections(file.lines())
+        assert sections.len() == 4
+        for v in ALL_VERSIONS {
+            assert section(v).trim() == sections[(v - 1).to_u64()]
+        }
+        assert SCHEMA_V1.starts_with("-- v1.")
+        assert SCHEMA_V4.ends_with("CREATE INDEX IF NOT EXISTS idx_retry ON effects(owner_id,state);")
+        assert SCHEMA_V1.contains("\n  CHECK (parent_task_id IS NULL OR parent_task_id <> id),\n")
+        assert section(1).lines()[0] == "-- v1. Legacy projections adapted from tracker/src/schema.ts (get-bb/bb plugins/tasks, MIT)."
+    }
+}
+
+test "Store.open applies versions 1 to 4 once, in WAL mode, with foreign keys on" {
+    provide { std.sys.Host } {
+        let dir = scratch("open")?
+        defer std.r#test.TempDir.close(move dir) ?? ()
+        let db = db_path(dir)
+        let lock = lock_path_of(db)
+        assert lock == "${std.r#test.TempDir.path(dir)}/cohors.service"
+
+        let first_key = opened_key(db)?
+        assert std.sys.Fs.stat(lock)?.mode & 511 == PRIVATE_MODE
+        // Opening again changes nothing: every statement is IF NOT EXISTS and
+        // every version is already recorded. The key is new on every open.
+        let second_key = opened_key(db)?
+        assert second_key != first_key
+        // A clean close leaves one complete file and no log to replay.
+        assert !(std.sys.Fs.exists("$db-wal")?)
+        assert !(std.sys.Fs.exists("$db-shm")?)
+    }
+}
+
+priv fn mark_newer(db: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { cohors_core.CohorsError } {
+    let s = Store.open(db)?
+    defer Store.close(move s)
+    let _ = s.exec("INSERT INTO schema_migrations(version) VALUES (99)")?
+}
+
+/// Answers true when opening `db` is refused with a storage error; an open
+/// that succeeds is closed again and reported as the failure it is.
+priv fn open_is_refused(db: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let opened = try Store.open(db)
+    match move opened {
+        .Err(e) => e is .Storage { .. }
+        .Ok(other) => {
+            Store.close(move other)
+            false
+        }
+    }
+}
+
+test "a newer schema is refused and an unversioned database is never adopted" {
+    provide { std.sys.Host } {
+        let dir = scratch("newer")?
+        defer std.r#test.TempDir.close(move dir) ?? ()
+        let db = db_path(dir)
+        mark_newer(db)?
+        assert open_is_refused(db)
+
+        let stray = "$db.unversioned"
+        let raw = bsqlite.Database.open_rw_with_key(stray, std.crypto.SipKey.random()?)?
+        defer bsqlite.Database.close(move raw)
+        let _ = raw.exec("CREATE TABLE stray(id TEXT)")?
+        assert open_is_refused(stray)
+    }
+}
+
+test "Store.open retries an engine Busy and gives up after five seconds" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        // Each clock read advances one second, so five retries exhaust the budget.
+        std.sys.Clock.TestControl.set_step(std.time.millis(1000))
+        let attempts: u64 = 0
+        let deadline = open_deadline(std.sys.Clock.wall().ns)
+        let recovered = retry_while_busy<u64>({ =>
+            attempts += 1
+            if attempts < 3 { .Err(bsqlite.Error.Busy) } else { .Ok(7u64) }
+        }, deadline)?
+        assert recovered == 7
+        assert attempts == 3
+
+        // Always Busy, and a different error is final at once.
+        attempts = 0
+        let outcome = try retry_while_busy<u64>({ =>
+            attempts += 1
+            .Err(bsqlite.Error.Busy)
+        }, open_deadline(std.sys.Clock.wall().ns))
+        assert outcome is .Err(.Storage { .. })
+        assert attempts >= 2 && attempts <= 6
+        attempts = 0
+        let final = try retry_while_busy<u64>({ =>
+            attempts += 1
+            .Err(bsqlite.Error.Corrupt)
+        }, open_deadline(std.sys.Clock.wall().ns))
+        assert final is .Err(.Storage { .. })
+        assert attempts == 1
+    }
+}
+
+// ---- Transactions ----
+
+test "transaction_immediate commits, rolls back on error and never nests" {
+    provide { std.sys.Host } {
+        let dir = scratch("tx")?
+        defer std.r#test.TempDir.close(move dir) ?? ()
+        let s = Store.open(db_path(dir))?
+        defer Store.close(move s)
+        probe_table(mut s)?
+
+        let n = s.transaction_immediate<i64, cohors_core.CohorsError> { tx =>
+            insert_probe(mut tx, "keep", 1)?
+            assert tx.is_in_transaction()
+            41i64
+        }?
+        assert n == 41
+        assert !s.is_in_transaction()
+        assert probe_count(mut s)? == 1
+
+        let failed = try s.transaction_immediate<i64, cohors_core.CohorsError> { tx =>
+            insert_probe(mut tx, "lost", 2)?
+            fail cohors_core.CohorsError.conflict("synthetic failure")
+        }
+        assert failed is .Err(.Conflict { .. })
+        assert !s.is_in_transaction()
+        assert probe_ids(mut s)? == ["keep"]
+
+        // A failing statement inside rolls the whole transaction back.
+        let dup = try s.transaction_immediate<i64, cohors_core.CohorsError> { tx =>
+            insert_probe(mut tx, "first", 3)?
+            insert_probe(mut tx, "keep", 4)?
+            0i64
+        }
+        assert dup is .Err(.Storage { .. })
+        assert probe_ids(mut s)? == ["keep"]
+
+        // Transactions do not nest: the inner BEGIN fails and the outer one survives.
+        let outcome = s.transaction_immediate<i64, cohors_core.CohorsError> { tx =>
+            let inner = try tx.exec("BEGIN IMMEDIATE")
+            assert inner is .Err(.Storage { .. })
+            insert_probe(mut tx, "outer", 5)?
+            probe_count(mut tx)?
+        }?
+        assert outcome == 2
+        assert probe_ids(mut s)? == ["keep", "outer"]
+    }
+}
+
+priv fn two_times(dir: std.r#test.TempDir) -> (str, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { cohors_core.CohorsError } {
+    let s = Store.open(db_path(dir))?
+    defer Store.close(move s)
+    let _ = s.exec("CREATE TABLE probe(at TEXT NOT NULL)")?
+    let _ = s.exec("INSERT INTO probe VALUES (datetime('now'))")?
+    std.time.sleep(std.time.millis(1100))
+    s.sync_clock()
+    let _ = s.exec("INSERT INTO probe VALUES (datetime('now'))")?
+    let times = text_list(s.query("SELECT at FROM probe ORDER BY rowid")?, 0)
+    assert times.len() == 2
+    (times[0].clone(), times[1].clone())
+}
+
+test "sync_clock moves SQL time forward between transactions" {
+    provide { std.sys.Host } {
+        let dir = scratch("clock")?
+        defer std.r#test.TempDir.close(move dir) ?? ()
+        let (first, second) = two_times(dir)?
+        assert first != second
+    }
+}
+
+// ---- Checkpoint and backup ----
+
+priv fn wal_bytes(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat(path)?.len
+}
+
+test "checkpoint empties the WAL and keeps the data" {
+    provide { std.sys.Host } {
+        let dir = scratch("checkpoint")?
+        defer std.r#test.TempDir.close(move dir) ?? ()
+        let db = db_path(dir)
+        let s = Store.open(db)?
+        defer Store.close(move s)
+        probe_table(mut s)?
+        for i in 1..=200 {
+            insert_probe(mut s, "row-$i", i.to_i64())?
+        }
+        assert probe_count(mut s)? == 200
+        assert wal_bytes("$db-wal")? > 0
+        s.checkpoint()?
+        assert wal_bytes("$db-wal")? == 0
+        s.checkpoint()?
+        assert wal_bytes("$db-wal")? == 0
+        assert probe_count(mut s)? == 200
+        assert s.scalar_text("PRAGMA integrity_check")? == .Some("ok")
+    }
+}
+
+/// Two snapshots of a growing database; answers the destination path.
+priv fn take_snapshots(dir: std.r#test.TempDir) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { cohors_core.CohorsError, std.sys.IoError } {
+    let dest = "${std.r#test.TempDir.path(dir)}/snapshots/cohors-snapshot.db"
+    let s = Store.open(db_path(dir))?
+    defer Store.close(move s)
+    probe_table(mut s)?
+    insert_probe(mut s, "one", 1)?
+    s.backup_to(dest)?
+    assert std.sys.Fs.stat(dest)?.mode & 511 == 384
+    assert !(std.sys.Fs.exists("$dest-wal")?)
+    assert std.sys.Fs.stat(dest)?.len == std.sys.Fs.stat(db_path(dir))?.len
+    insert_probe(mut s, "two", 2)?
+    s.backup_to(dest)?
+    assert std.sys.Fs.stat(dest)?.len == std.sys.Fs.stat(db_path(dir))?.len
+    // A file that is not a database fails verification, whatever its length.
+    let third = "${std.r#test.TempDir.path(dir)}/broken.db"
+    let _ = std.sys.Fs.write(third, [1, 2, 3])?
+    assert (try verify_snapshot(third, s.sip_key(), 3)) is .Err(_)
+    // A destination that cannot be replaced fails and leaves no staged copy.
+    let blocked = "${std.r#test.TempDir.path(dir)}/blocked"
+    let _ = std.sys.Fs.make_dir_all("$blocked/child")?
+    assert (try s.backup_to(blocked)) is .Err(_)
+    assert !std.sys.Fs.exists("$blocked.new")?
+    dest
+}
+
+test "backup_to leaves a verified private snapshot that replaces an older one" {
+    provide { std.sys.Host } {
+        let dir = scratch("backup")?
+        defer std.r#test.TempDir.close(move dir) ?? ()
+        // One call does everything; its path comes back through the text, with the
+        // error text instead when it fails, so a failure names its cause.
+        let shown = try {
+            let d = take_snapshots(dir)?
+            "ok $d"
+        } catch {
+            cohors_core.CohorsError.Storage { message } => "ERR storage: $message"
+            cohors_core.CohorsError.Conflict { message } => "ERR conflict: $message"
+            e => fail e
+        }
+        assert shown[0..3] == "ok "
+        let dest = shown[3..].clone()
+        // The snapshot opens on its own, without the source, and holds both rows.
+        let copy = Store.open(dest)?
+        defer Store.close(move copy)
+        assert copy.scalar_text("PRAGMA integrity_check")? == .Some("ok")
+        assert probe_ids(mut copy)? == ["one", "two"]
+        assert copy.versions()? == [1, 2, 3, 4]
+    }
+}
+
+// ---- Schema contract: collisions, one winner, gaps, atomic cursors ----
+
+/// Fills a store with two origins that each created the same keys.
+priv fn seed_two_origins(mut s: Store) needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    let _ = s.exec("""
+        INSERT INTO workspaces(id,host_id) VALUES('w','desktop');
+        INSERT INTO projects(id,name,prefix,color,created_at) VALUES('A:1','Home','HOM','red','0');
+        INSERT INTO projects(id,name,prefix,color,created_at) VALUES('B:1','Also Home','hom','red','0');
+        INSERT INTO tasks(id,project_id,home_id,workspace_id,number,title,status,priority,position,created_at,updated_at)
+          VALUES ('A:2','A:1','desktop','w',40,'one','todo','high',1,'0','0'),
+                 ('B:2','B:1','desktop','w',40,'two','todo','high',1,'0','0');
+        INSERT INTO labels(id,project_id,name,color) VALUES('A:3','A:1','Urgent','red'),('B:3','B:1','urgent','red');
+        INSERT INTO comments(id,task_id,kind,author_name,body,created_at,seq)
+          VALUES ('A:4','A:2','user','rex','one','0',1),('B:4','B:2','user','rex','two','0',1);
+        INSERT INTO inbox_items(id,kind,state,owner_id,task_id,run_id,ask_name,generation,expected_head_sha,title,summary,created_at)
+          VALUES('i','merge_approval','open','desktop','A:2','r','approve',1,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','request','test','0');
+        """)?
+}
+
+test "colliding keys survive and only one answer per item can win" {
+    provide { std.sys.Host } {
+        let dir = scratch("collide")?
+        defer std.r#test.TempDir.close(move dir) ?? ()
+        let s = Store.open(db_path(dir))?
+        defer Store.close(move s)
+        // The DDL is idempotent: applying every version again changes nothing.
+        for v in ALL_VERSIONS {
+            let _ = s.exec(section(v))?
+        }
+        assert s.versions()? == [1, 2, 3, 4]
+        seed_two_origins(mut s)?
+        assert text_list(s.query("SELECT id FROM tasks WHERE number=40")?, 0) == ["A:2", "B:2"]
+        assert s.query("SELECT id FROM projects WHERE prefix='HOM'")?.len() == 2
+        assert s.query("SELECT id FROM labels WHERE name='URGENT'")?.len() == 2
+        assert s.query("SELECT id FROM comments WHERE seq=1")?.len() == 2
+        assert s.scalar_i64("SELECT count(*) FROM tasks WHERE number=40")? == .Some(2)
+
+        // Two pending answers; the first acceptance wins, the second is refused.
+        let _ = s.exec("""
+            INSERT INTO answers(request_id,item_id,submitter_id,actor_node,generation,choice,state,task_id,run_id,expected_head_sha)
+              SELECT 'A:5',id,'desktop','a',generation,'merge','pending',task_id,run_id,expected_head_sha FROM inbox_items;
+            INSERT INTO answers(request_id,item_id,submitter_id,actor_node,generation,choice,state,task_id,run_id,expected_head_sha)
+              SELECT 'B:5',id,'laptop','b',generation,'hold','pending',task_id,run_id,expected_head_sha FROM inbox_items;
+            """)?
+        let _ = s.exec("UPDATE answers SET state='accepted',receipt_id='A:6' WHERE request_id='A:5'")?
+        let second = try s.exec("UPDATE answers SET state='accepted',receipt_id='A:7' WHERE request_id='B:5'")
+        assert second is .Err(.Storage { .. })
+        assert s.scalar_i64("SELECT count(*) FROM answers WHERE state='accepted'")? == .Some(1)
+        // The refusal rolled nothing back that was not its own statement.
+        assert s.scalar_i64("SELECT count(*) FROM answers")? == .Some(2)
+    }
+}
+
+test "a change for a missing parent is held outside the projections" {
+    provide { std.sys.Host } {
+        let dir = scratch("gap")?
+        defer std.r#test.TempDir.close(move dir) ?? ()
+        let s = Store.open(db_path(dir))?
+        defer Store.close(move s)
+        // No project or workspace exists yet: the projection refuses the child.
+        let refused = try s.exec("""
+            INSERT INTO tasks(id,project_id,home_id,workspace_id,number,title,status,priority,position,created_at,updated_at)
+            VALUES ('A:2','A:1','desktop','w',1,'early','todo','none',1,'0','0')
+            """)
+        assert refused is .Err(.Storage { .. })
+        assert s.scalar_i64("SELECT count(*) FROM tasks")? == .Some(0)
+        // The raw envelope waits in held_changes, which has no foreign keys.
+        let _ = s.exec_params(
+            "INSERT INTO held_changes(origin,seq,digest,envelope,reason) VALUES (?,?,?,?,?)",
+            [
+                bsqlite.OwnedVal.text("A"),
+                bsqlite.OwnedVal.Int(2),
+                bsqlite.OwnedVal.text("sha256:synthetic"),
+                bsqlite.OwnedVal.blob([1, 2, 3, 4]),
+                bsqlite.OwnedVal.text("parent missing"),
+            ],
+        )?
+        assert s.scalar_i64("SELECT count(*) FROM held_changes")? == .Some(1)
+    }
+}
+
+priv const BATCH: str = """
+    INSERT INTO change_log(origin,seq,version,revision,deps_json,depth,kind,entity_id,payload,signature)
+    VALUES('A',2,4,1,'{}',1,'task.edit','A:2',x'0102',x'0304');
+    INSERT INTO field_heads(entity_id,field,origin,seq,value_json) VALUES('A:2','title','A',2,'"two"');
+    UPDATE frontier SET applied=2 WHERE origin='A';
+    INSERT INTO effects(effect_id,owner_id,epoch,kind,target_id,state) VALUES('e1','desktop',1,'notify','A:2','queued');
+    UPDATE kv_meta SET value='2' WHERE key='schema_test';
+    """
+
+test "a failed batch rolls back log, heads, cursor and effects together" {
+    provide { std.sys.Host } {
+        let dir = scratch("batch")?
+        defer std.r#test.TempDir.close(move dir) ?? ()
+        let s = Store.open(db_path(dir))?
+        defer Store.close(move s)
+        let _ = s.exec("INSERT INTO frontier(origin,applied) VALUES('A',1)")?
+        let _ = s.exec("INSERT INTO kv_meta(key,value,updated_at) VALUES('schema_test','1','0')")?
+
+        let outcome = try s.transaction_immediate<i64, cohors_core.CohorsError> { tx =>
+            let _ = tx.exec(BATCH)?
+            fail cohors_core.CohorsError.external("peer disconnected mid-batch")
+        }
+        assert outcome is .Err(.External { .. })
+        // Nothing of the batch survived: not the log, the heads, the cursor, the effect or the local row.
+        assert s.scalar_i64("SELECT count(*) FROM change_log")? == .Some(0)
+        assert s.scalar_i64("SELECT count(*) FROM field_heads")? == .Some(0)
+        assert s.scalar_i64("SELECT applied FROM frontier WHERE origin='A'")? == .Some(1)
+        assert s.scalar_i64("SELECT count(*) FROM effects")? == .Some(0)
+        assert s.scalar_i64("SELECT count(*) FROM kv_meta WHERE value='2'")? == .Some(0)
+        assert s.scalar_text("PRAGMA integrity_check")? == .Some("ok")
+
+        // The same batch, committed, advances the cursor together with its projection.
+        let _ = s.transaction_immediate<i64, cohors_core.CohorsError> { tx =>
+            let _ = tx.exec(BATCH)?
+            0i64
+        }?
+        assert s.scalar_i64("SELECT applied FROM frontier WHERE origin='A'")? == .Some(2)
+        assert s.scalar_i64("SELECT count(*) FROM field_heads")? == .Some(1)
+        assert s.scalar_i64("SELECT count(*) FROM change_log")? == .Some(1)
+        assert s.scalar_i64("SELECT count(*) FROM effects")? == .Some(1)
+    }
+}
+
+test "local-only tables stay out of what a peer exchange reads" {
+    provide { std.sys.Host } {
+        let dir = scratch("export")?
+        defer std.r#test.TempDir.close(move dir) ?? ()
+        let s = Store.open(db_path(dir))?
+        defer Store.close(move s)
+        assert s.replicated_tables()? == sorted_names(REPLICATED_TABLES)
+        for name in s.table_names()? {
+            assert is_replicated(name) != is_local_only(name)
+        }
+        assert !is_replicated("frontier") && is_local_only("frontier")
+        assert is_replicated("change_log") && !is_local_only("change_log")
+        assert !is_replicated("not_a_table") && !is_local_only("not_a_table")
+    }
+}
+
+// ---- The service lock ----
+
+/// True when the service lock of `db` cannot be taken while a store is open.
+priv fn lock_is_held_while_open(db: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { cohors_core.CohorsError, std.sys.IoError } {
+    let s = Store.open(db)?
+    defer Store.close(move s)
+    held_elsewhere(lock_path_of(db))?
+}
+
+/// True when another holder keeps the lock at `lock_path`.
+priv fn held_elsewhere(lock_path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    match move std.sys.Fs.try_lock_path(lock_path)? {
+        .Some(held) => {
+            std.sys.Fs.Lock.release(move held)
+            false
+        }
+        .None => true
+    }
+}
+
+test "Store.open creates a missing data directory" {
+    provide { std.sys.Host } {
+        let dir = scratch("fresh")?
+        defer std.r#test.TempDir.close(move dir) ?? ()
+        let s = Store.open("${std.r#test.TempDir.path(dir)}/a/b/cohors.db")?
+        defer Store.close(move s)
+        assert s.versions()? == [1, 2, 3, 4]
+    }
+}
+
+test "the service lock is exclusive per directory and leaves with the store" {
+    provide { std.sys.Host } {
+        let dir = scratch("lock")?
+        defer std.r#test.TempDir.close(move dir) ?? ()
+        let db = db_path(dir)
+        let lock_path = lock_path_of(db)
+        // Free before the service starts.
+        match move std.sys.Fs.try_lock_path(lock_path)? {
+            .Some(held) => std.sys.Fs.Lock.release(move held)
+            .None => assert false
+        }
+
+        // Held while the store is open, even for a second opener in this process.
+        assert lock_is_held_while_open(db)?
+        // Released by close.
+        match move std.sys.Fs.try_lock_path(lock_path)? {
+            .Some(held) => std.sys.Fs.Lock.release(move held)
+            .None => assert false
+        }
+    }
+}
+
+// ---- Processes: simultaneous starts and crashes ----
+
+/// Builds the stand-in service with the pinned compiler that runs the tests.
+priv fn build_fixture() -> str
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs }
+    fails { std.sys.IoError, std.sys.Nonzero } {
+    let _ = check_test_root()?
+    let .Some(blood) = std.sys.Env.var("COHORS_BLOOD") else {
+        fail std.sys.io(.Invalid, "COHORS_BLOOD is not set; run the tests through scripts/blood.sh")
+    }
+    // Tests run concurrently and share one compiler store: one builds at a time.
+    let build_lock = try { std.sys.Fs.lock_path("$TEST_ROOT/fixture.lock")? } catch { e => fail e }
+    defer std.sys.Fs.Lock.release(move build_lock)
+    let cmd = std.sys.command(blood)
+    std.sys.arg(mut cmd, "--db")
+    std.sys.arg(mut cmd, NESTED_STORE)
+    std.sys.arg(mut cmd, "build")
+    std.sys.arg(mut cmd, "cohors_store.fixture.main")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, FIXTURE)
+    let out = std.sys.Process.run(cmd)?
+    assert out.status is .Code { code: 0 }
+    assert out.stdout.contains("ok: built cohors_store.fixture.main")
+    FIXTURE
+}
+
+priv fn spawn_fixture(args: Vec<str>) -> std.sys.IoChild
+    needs { std.sys.Process }
+    fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(std.sys.command(FIXTURE), std.sys.SpawnOptions.piped())?
+    let line = "${std.text.join(args, " ")}\n"
+    match move try { child.write_all(line)? } {
+        .Err(e) => {
+            std.sys.IoChild.abort(move child)
+            fail e
+        }
+        .Ok(_) => {
+            child.close_stdin()
+            child
+        }
+    }
+}
+
+priv fn exit_code(exit: std.sys.Exit) -> i64 {
+    match exit {
+        .Code { code } => code.to_i64()
+        _ => -1
+    }
+}
+
+/// One pair of starters on one directory. Answers true when both opened in
+/// turn, each alone, and exactly two openers were recorded.
+priv fn start_pair(move dir: std.r#test.TempDir) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, cohors_core.CohorsError } {
+    defer std.r#test.TempDir.close(move dir) ?? ()
+    let db = db_path(dir)
+    // Both run before either is waited for: that is the race under test.
+    let child_a = spawn_fixture(["open", db.clone()])?
+    let (out_a, out_b) = match move try spawn_fixture(["open", db.clone()]) {
+        .Err(e) => {
+            std.sys.IoChild.abort(move child_a)
+            fail e
+        }
+        .Ok(child_b) => {
+            let done_a = try std.sys.IoChild.close(move child_a)
+            let done_b = try std.sys.IoChild.close(move child_b)
+            (done_a?, done_b?)
+        }
+    }
+    let ok_a = exit_code(out_a.status) == 0 && out_a.stdout.starts_with("OPENED ")
+    let ok_b = exit_code(out_b.status) == 0 && out_b.stdout.starts_with("OPENED ")
+    let s = Store.open(db)?
+    defer Store.close(move s)
+    let openers = s.scalar_i64("SELECT count(*) FROM openers")? ?? 0
+    ok_a && ok_b && openers == 2
+}
+
+test "sixteen simultaneous service-start pairs keep exactly one opener per directory" {
+    provide { std.sys.Host } {
+        let _ = build_fixture()?
+        for trial in 1..=16 {
+            let alone = start_pair(scratch("pair")?)?
+            assert alone
+        }
+    }
+}
+
+/// Reads one stdout line of a child, or fails when it exits or stays silent.
+priv fn read_line(mut child: std.sys.IoChild) -> Result<str, std.sys.IoError>
+    {
+    let buf = std.bytes.Bytes.new()
+    try {
+        loop (rounds: u64 = 0) {
+            if rounds >= 400 {
+                fail std.sys.io(.TimedOut, "fixture stdout")
+            }
+            // A start takes longer than one poll: a timeout is a retry, not an answer.
+            let got = match try { child.read_stdout_within(mut buf, 100_000_000)? } {
+                .Ok(n) => n
+                .Err(e) => {
+                    if e.kind is .TimedOut {
+                        continue(rounds + 1)
+                    }
+                    fail e
+                },
+            }
+            if got == 0 {
+                fail std.sys.io(.UnexpectedEof, "fixture stdout")
+            }
+            let last = buf.view_of()[buf.len() - 1]
+            if last == '\n' {
+                break (buf.to_str() ?? "").trim()
+            }
+            continue(rounds + 1)
+        }
+    }
+}
+
+/// Starts the fixture, waits for its first output line (the announced point),
+/// then kills it with SIGKILL and answers the line with the exit status.
+priv fn crash_at(move args: Vec<str>) -> (str, std.sys.Exit)
+    needs { std.sys.Process }
+    fails { std.sys.IoError } {
+    let child = spawn_fixture(args)?
+    let line = read_line(mut child)
+    match move line {
+        .Err(e) => {
+            std.sys.IoChild.abort(move child)
+            fail e
+        }
+        .Ok(text) => (text, kill_and_reap(move child)?)
+    }
+}
+
+/// Kills a child with SIGKILL and returns its exit status.
+priv fn kill_and_reap(move child: std.sys.IoChild) -> std.sys.Exit
+    needs { std.sys.Process }
+    fails { std.sys.IoError } {
+    let pid = child.pid().to_u64()
+    let killed = (try std.sys.Process.kill(pid, SIGKILL)) is .Ok(_)
+    let exit = child.wait()?
+    assert killed
+    exit
+}
+
+/// Parses the newest "ACK <point> <ids>" line of an ack file.
+priv fn newest_ack(text: str) -> (u64, Vec<str>) {
+    let point: u64 = 0
+    let ids: Vec<str> = []
+    for line in text.lines() {
+        let parts = line.split(" ")
+        if parts.get_view(0) is .Some("ACK") {
+            let p = std.num.parse_u64(parts.get_cloned(1) ?? "0") ?? 0
+            let list = parts.get_cloned(2) ?? ""
+            point = p
+            ids.clear()
+            for id in list.split(",") {
+                if id.len() > 0 {
+                    ids.push(id.clone())
+                }
+            }
+        }
+    }
+    (point, ids)
+}
+
+test "a killed service never loses an acknowledged write" {
+    provide { std.sys.Host } {
+        let _ = build_fixture()?
+        for point in 1..=6 {
+            let dir = scratch("crash")?
+            defer std.r#test.TempDir.close(move dir) ?? ()
+            let db = db_path(dir)
+            let ack_file = "${std.r#test.TempDir.path(dir)}/ack.log"
+            let (line, killed) = crash_at(["crash", db.clone(), ack_file.clone(), "$point"])?
+            let ack = std.sys.Fs.read_text(ack_file)?
+            let (acked_point, acked_ids) = newest_ack(ack)
+            assert line == "AT $point"
+            assert killed is .Signal { number: 9 }
+
+            // Recovery: the next opener replays or discards the unclean WAL.
+            let s = Store.open(db)?
+            defer Store.close(move s)
+            assert s.scalar_text("PRAGMA integrity_check")? == .Some("ok")
+            assert s.scalar_text("PRAGMA journal_mode")? == .Some("wal")
+            assert s.versions()? == [1, 2, 3, 4]
+            let ids = probe_ids(mut s)?
+            assert acked_point == point
+            assert ids.len() == acked_ids.len()
+            for id in acked_ids {
+                assert ids.contains(id)
+            }
+            if point >= 5 {
+                // The snapshot taken before the kill is complete and private.
+                assert std.sys.Fs.stat("$db.bak")?.mode & 511 == 384
+            }
+        }
+    }
+}

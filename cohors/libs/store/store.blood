@@ -1,0 +1,386 @@
+namespace cohors_store
+
+// One open `cohors.db`: its schema, transactions and clock. A `Store` is the
+// only door into the database, so every rule about opening it lives here.
+
+/// How long `Store.open` keeps retrying an engine `Busy` at open.
+const OPEN_RETRY_NS: i64 = 5_000_000_000
+
+/// Wait for the service lock of a data directory: long enough for a starting
+/// twin to finish, short enough to report a stuck service.
+const LOCK_WAIT_NS: i64 = 5_000_000_000
+
+/// Name of the service lock inside the data directory. The host lock itself
+/// sits on the hidden sentinel `.<name>.lock` beside it.
+const LOCK_FILE: str = "cohors.service"
+
+/// Mode of the service lock, backups and other private files: owner read and write.
+const PRIVATE_MODE: u32 = 384
+
+/// Pragmas set on every connection after open, outside any transaction.
+const CONNECTION_PRAGMAS: str = """
+    PRAGMA journal_mode = WAL;
+    PRAGMA synchronous = FULL;
+    PRAGMA foreign_keys = ON;
+    """
+
+/// An open database together with the service lock of its data directory.
+/// Linear: close it exactly once with `Store.close`.
+pub linear struct Store {
+    priv db: bsqlite.Database
+    priv lock: std.sys.Fs.Lock
+    priv key: std.crypto.SipKey
+    /// The main database file, as passed to `Store.open`.
+    pub path: str
+}
+
+/// The per-connection hash key of this store, random per open. Share it with
+/// nothing that persists: it protects hash tables against hostile keys.
+pub fn Store.sip_key(s: Store) -> std.crypto.SipKey {
+    s.key
+}
+
+/// The service lock file of the data directory that holds `db_path`.
+pub fn lock_path_of(db_path: str) -> str {
+    let dir = std.path.parent(db_path) ?? "."
+    std.path.join(dir, LOCK_FILE)
+}
+
+/// The schema versions recorded in the open database, oldest first.
+pub fn Store.versions(mut s: Store) -> Vec<i64> needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    let rows = s.query("SELECT version FROM schema_migrations ORDER BY version")?
+    let out: Vec<i64> = []
+    for i in 0..rows.len() {
+        if rows.cell(i, 0) is .Some(v) {
+            if v.as_i64() is .Some(n) {
+                out.push(n)
+            }
+        }
+    }
+    out
+}
+
+/// Opens `path`, creating it and missing parent directories when absent.
+///
+/// Order matters and is the whole contract: take the per-directory service lock
+/// first, so one opener at a time reaches the file; open with a random SipKey,
+/// retrying an engine `Busy` for up to five seconds (another process may be
+/// mid-open, since the busy timeout only starts after open); set the busy
+/// timeout, the wall clock and the WAL, `FULL` and foreign-key pragmas; then
+/// apply every missing schema version, each in its own immediate transaction.
+/// A database written by a newer schema, or one with tables but no schema
+/// history, is refused.
+pub fn Store.open(path: str) -> Store needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { cohors_core.CohorsError } {
+    let dir = std.path.parent(path) ?? "."
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail io_fail("cannot create $dir", e) }
+    let lock = take_service_lock(lock_path_of(path))?
+    errdefer std.sys.Fs.Lock.release(move lock)
+    let (db, key) = open_retrying(path, open_deadline(std.sys.Clock.wall().ns))?
+    errdefer bsqlite.Database.close(move db)
+    let _ = try { configure(mut db)? } catch { e => fail sql_fail("cannot configure $path", e) }
+    let _ = try { migrate(mut db)? } catch { e => fail sql_fail("cannot migrate $path", e) }
+    Store { db, lock, key, path: path.clone() }
+}
+
+/// Takes the exclusive service lock of one data directory, waiting up to
+/// `LOCK_WAIT_NS` for a starting twin to release it. The lock lives as long
+/// as the store and is released by `Store.close`; while it is held, every other
+/// opener of that directory waits here.
+pub fn take_service_lock(lock_path: str) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Clock } fails { cohors_core.CohorsError } {
+    let _ = try { ensure_private_file(lock_path)? } catch { e => fail io_fail("cannot create $lock_path", e) }
+    try {
+        std.sys.Fs.lock_path_within(lock_path, std.time.Duration { ns: LOCK_WAIT_NS })?
+    } catch { e => fail io_fail("cannot lock $lock_path: is another Cohors service running?", e) }
+}
+
+/// Creates an empty `0600` file when absent, so the lock never depends on umask.
+priv fn ensure_private_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, PRIVATE_MODE)?
+}
+
+/// Runs `attempt` until it answers `.Ok`. An `.Err(Busy)` means another
+/// process is inside its own open or first commit (the engine's busy timeout
+/// only starts after open): wait one to thirty-two random milliseconds and try
+/// again, until `deadline_wall_ns` passes. Any other answer is final.
+pub fn retry_while_busy<T: ?Discard>(attempt: () -> Result<T, bsqlite.Error>, deadline_wall_ns: i64) -> T
+    needs { std.sys.Clock, std.sys.Random }
+    fails { cohors_core.CohorsError } {
+    loop {
+        match move attempt() {
+            .Ok(value) => break value
+            .Err(e) => {
+                if e != bsqlite.Error.Busy {
+                    fail sql_fail("cannot open the database", e)
+                }
+                if std.sys.Clock.wall().ns >= deadline_wall_ns {
+                    fail cohors_core.CohorsError.storage("database is locked by another opener")
+                }
+                random_pause()?
+            },
+        }
+    }
+}
+
+/// Opens the database with a fresh random SipKey and returns both, retrying
+/// while the engine answers `Busy` (see `retry_while_busy`). A silent random
+/// source is an `Io` answer: there is no safe key without it.
+pub fn open_retrying(path: str, deadline_wall_ns: i64) -> (bsqlite.Database, std.crypto.SipKey)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { cohors_core.CohorsError } {
+    retry_while_busy({ =>
+        let key = try { std.crypto.SipKey.random()? } catch { _ => return .Err(bsqlite.Error.Io) }
+        match try bsqlite.Database.open_rw_with_key(path, key) {
+            .Ok(db) => .Ok((db, key))
+            .Err(e) => .Err(e)
+        }
+    }, deadline_wall_ns)?
+}
+
+/// The deadline for an open that starts now.
+pub fn open_deadline(now_wall_ns: i64) -> i64 {
+    now_wall_ns + OPEN_RETRY_NS
+}
+
+/// Sleeps one to thirty-two milliseconds, so two racing openers separate.
+priv fn random_pause() needs { std.sys.Clock, std.sys.Random } fails { cohors_core.CohorsError } {
+    let bytes = try { std.sys.Random.bytes(2)? } catch { e => fail cohors_core.CohorsError.storage("random source failed: $e") }
+    let n = bytes[0].to_u64() * 256 + bytes[1].to_u64()
+    std.time.sleep(std.time.millis((n % 32 + 1).to_i64()))
+}
+
+/// Configures one freshly opened connection. The clock is set before any SQL
+/// that could read it; each pragma runs outside a transaction.
+priv fn configure(mut db: bsqlite.Database) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    db.set_busy_timeout(std.time.millis(5000))
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    let _ = db.exec(CONNECTION_PRAGMAS)?
+}
+
+/// Applies every missing schema version, oldest first, each together with its
+/// `schema_migrations` marker in one immediate transaction. Refuses a database
+/// from a newer build and one that has tables but no schema history.
+priv fn migrate(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let versions = applied_versions(mut db)?
+    if versions.len() > 0 && versions[versions.len() - 1] > LATEST_VERSION {
+        fail bsqlite.Error.Unsupported
+    }
+    for v in ALL_VERSIONS {
+        if !versions.contains(v) {
+            apply_version(mut db, v)?
+        }
+    }
+}
+
+/// The versions recorded in `schema_migrations`; empty for a new database.
+/// A database with tables but without that history is not ours: refuse it.
+priv fn applied_versions(mut db: bsqlite.Database) -> Vec<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<i64> = []
+    let tables = db.query("SELECT count(*) FROM sqlite_schema WHERE type = 'table'")?
+    let .Some(cell) = tables.cell(0, 0) else { return out }
+    if (cell.as_i64() ?? 0) == 0 {
+        return out
+    }
+    let present = db.query("SELECT count(*) FROM sqlite_schema WHERE name = 'schema_migrations'")?
+    let .Some(has) = present.cell(0, 0) else { return out }
+    if (has.as_i64() ?? 0) == 0 {
+        fail bsqlite.Error.Unsupported
+    }
+    let rows = db.query("SELECT version FROM schema_migrations ORDER BY version")?
+    for i in 0..rows.len() {
+        if rows.cell(i, 0) is .Some(v) {
+            if v.as_i64() is .Some(n) {
+                out.push(n)
+            }
+        }
+    }
+    out
+}
+
+/// Runs the DDL of one schema version and records its marker, or neither.
+priv fn apply_version(mut db: bsqlite.Database, version: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ddl = section(version)
+    let _ = db.transaction_immediate { tx =>
+        let _ = tx.exec(ddl)?
+        tx.exec_params("INSERT INTO schema_migrations(version) VALUES (?)", [bsqlite.OwnedVal.Int(version)])?
+    }?
+}
+
+/// The DDL of schema `version`.
+pub fn section(version: i64) -> str {
+    match version {
+        1 => SCHEMA_V1
+        2 => SCHEMA_V2
+        3 => SCHEMA_V3
+        _ => SCHEMA_V4
+    }
+}
+
+/// Sets the engine's wall clock to now. Call it before any statement that
+/// writes a SQL date (`CURRENT_TIMESTAMP`, `DEFAULT` values); the clock then
+/// stays fixed until the next call, so time never moves inside one transaction.
+pub fn Store.sync_clock(mut s: Store) needs { std.sys.Clock } {
+    s.db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+}
+
+/// Runs `PRAGMA wal_checkpoint(TRUNCATE)`: every committed frame moves into
+/// the main file and the WAL becomes empty, far below the engine's limit of
+/// 262,144 frames. Call it by WAL size and by time. A checkpoint that could not
+/// complete (a reader held a mark) fails instead of reporting success.
+pub fn Store.checkpoint(mut s: Store) needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    let rows = s.query("PRAGMA wal_checkpoint(TRUNCATE)")?
+    if rows.len() == 0 {
+        fail cohors_core.CohorsError.storage("wal_checkpoint returned nothing")
+    }
+    // Columns: busy, log frames, checkpointed frames.
+    let busy = if rows.cell(0, 0) is .Some(v) { v.as_i64() ?? 1 } else { 1 }
+    if busy != 0 {
+        fail cohors_core.CohorsError.storage("wal_checkpoint was blocked by a reader")
+    }
+}
+
+/// Whether a transaction is open on this connection.
+pub fn Store.is_in_transaction(s: Store) -> bool {
+    s.db.is_in_transaction()
+}
+
+/// Runs one statement or script, stopping at the first error, and returns the
+/// rows changed by the last statement. Nothing here rolls back: use
+/// `transaction_immediate` when several statements must stand or fall together.
+pub fn Store.exec(mut s: Store, sql: str) -> i64 needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    let out = try { s.db.exec(sql)? } catch { e => fail sql_fail("exec failed", e) }
+    out.changes
+}
+
+/// Runs one statement with positional `?` bindings; values are bound, never
+/// interpolated. Returns the rows changed.
+pub fn Store.exec_params(mut s: Store, sql: str, params: [bsqlite.OwnedVal]) -> i64
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    try { s.db.exec_params(sql, params)? } catch { e => fail sql_fail("exec failed", e) }
+}
+
+/// Runs a read query and returns every row, independent of the store's life.
+pub fn Store.query(mut s: Store, sql: str) -> bsqlite.RowSet needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    try { s.db.query(sql)? } catch { e => fail sql_fail("query failed", e) }
+}
+
+/// Runs a read query with positional `?` bindings.
+pub fn Store.query_params(mut s: Store, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    try { s.db.query_params(sql, params)? } catch { e => fail sql_fail("query failed", e) }
+}
+
+/// The first cell of the first row as text; `.None` when the query has no row
+/// or the value is SQL `NULL`.
+pub fn Store.scalar_text(mut s: Store, sql: str) -> Option<str> needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    let rows = s.query(sql)?
+    if rows.cell(0, 0) is .Some(v) {
+        v.as_str()
+    } else {
+        .None
+    }
+}
+
+/// The first cell of the first row as an integer; `.None` when the query has
+/// no row or the value is SQL `NULL`.
+pub fn Store.scalar_i64(mut s: Store, sql: str) -> Option<i64> needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    let rows = s.query(sql)?
+    if rows.cell(0, 0) is .Some(v) {
+        v.as_i64()
+    } else {
+        .None
+    }
+}
+
+/// Runs `body` inside `BEGIN IMMEDIATE` .. `COMMIT` on this store.
+///
+/// The write lock is taken before `body` runs, so two writers never work on the
+/// same snapshot. When `body` returns, the transaction commits and its value is
+/// the result. When `body` fails, or `COMMIT` itself fails, everything rolls
+/// back and the error is the one raised. Transactions do not nest: a second
+/// `BEGIN` inside fails and leaves the outer transaction as it was.
+pub fn Store.transaction_immediate<T, E>(mut s: Store, body: (mut Store) -> T from { body } fails E) -> T
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError, E } {
+    s.exec("BEGIN IMMEDIATE")?
+    defer {
+        if s.is_in_transaction() {
+            // The error that brought us here is the one to report.
+            let _ = try s.exec("ROLLBACK")
+        }
+    }
+    let value = body(mut s)?
+    s.exec("COMMIT")?
+    value
+}
+
+/// Names every user table of the open database, sorted.
+pub fn Store.table_names(mut s: Store) -> Vec<str> needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    let rows = s.query("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")?
+    let out: Vec<str> = []
+    for i in 0..rows.len() {
+        if rows.cell(i, 0) is .Some(v) {
+            if v.as_str() is .Some(name) {
+                out.push(name)
+            }
+        }
+    }
+    out
+}
+
+/// Names the tables a peer exchange may read: every table except the local-only
+/// ones (identity, cursors, gaps, blobs, effects and schema history).
+pub fn Store.replicated_tables(mut s: Store) -> Vec<str> needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    let out: Vec<str> = []
+    for name in move s.table_names()? {
+        if !is_local_only(name) {
+            out.push(name)
+        }
+    }
+    out
+}
+
+/// True for a table whose rows must never be copied to a peer.
+pub fn is_local_only(table: str) -> bool {
+    let found = false
+    for name in LOCAL_ONLY_TABLES {
+        if name == table {
+            found = true
+        }
+    }
+    found
+}
+
+/// True for a table whose rows replicate to peers. Every table is exactly one
+/// of replicated and local-only; a name that is neither is not a Cohors table.
+pub fn is_replicated(table: str) -> bool {
+    let found = false
+    for name in REPLICATED_TABLES {
+        if name == table {
+            found = true
+        }
+    }
+    found
+}
+
+/// Closes the database, then releases the service lock. Closing checkpoints
+/// committed frames into the main file and removes the WAL when no other
+/// connection is open, so a clean close leaves one complete file.
+pub fn Store.close(move s: Store) needs { std.sys.Fs } {
+    let Store { db, lock, .. } = move s
+    bsqlite.Database.close(move db)
+    std.sys.Fs.Lock.release(move lock)
+}
+
+/// Maps an engine failure onto the store's error, keeping the engine's prose.
+pub fn sql_fail(what: str, e: bsqlite.Error) -> cohors_core.CohorsError {
+    cohors_core.CohorsError.storage("$what: ${bsqlite.error_text(e)}")
+}
+
+/// Maps a host I/O failure onto the store's error, keeping path and kind.
+pub fn io_fail(what: str, e: std.sys.IoError) -> cohors_core.CohorsError {
+    cohors_core.CohorsError.storage("$what: $e")
+}

@@ -1,0 +1,96 @@
+namespace cohors_store
+
+// Verified snapshots of the main database file. A backup is only announced
+// after it has been reopened and checked, so a reported backup is restorable.
+
+/// The only answer `PRAGMA integrity_check` may give.
+const INTEGRITY_OK: str = "ok"
+
+/// Writes a consistent snapshot of this database to `dest_path`.
+///
+/// Checkpoints first, so the main file alone is complete and the WAL is empty.
+/// The copy is written as `dest_path.new` (mode `0600`, synced), reopened
+/// read-only and checked: `PRAGMA integrity_check`, schema history and length.
+/// Only a copy that passes is renamed over `dest_path`. On any failure the
+/// staged copy is removed and an older backup at `dest_path` stays as it was.
+pub fn Store.backup_to(mut s: Store, dest_path: str) needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    s.checkpoint()?
+    let parent = std.path.parent(dest_path) ?? "."
+    let _ = try { std.sys.Fs.make_dir_all(parent)? } catch { e => fail io_fail("cannot create $parent", e) }
+    let staged = "$dest_path.new"
+    if (try stage_verified(mut s, staged, dest_path)) is .Err(e) {
+        if try { std.sys.Fs.exists(staged)? } catch { x => fail io_fail("backup failed ($e) and $staged is unreadable", x) } {
+            try { std.sys.Fs.remove(staged)? } catch { x => fail io_fail("backup failed ($e) and left $staged", x) }
+        }
+        fail e
+    }
+    sync_parent_dir(dest_path)?
+}
+
+/// Writes and checks the staged copy, then renames it over `dest_path`.
+priv fn stage_verified(mut s: Store, staged: str, dest_path: str) needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    let image = try { std.sys.Fs.read(s.path)? } catch { e => fail io_fail("cannot read ${s.path}", e) }
+    let source_len = image.len()
+    remove_sidecars(staged)?
+    let file = try { std.sys.AtomicFile.create(staged, PRIVATE_MODE)? } catch { e => fail io_fail("cannot create $staged", e) }
+    match try file.write_all(image.view_of()) {
+        .Err(e) => {
+            std.sys.AtomicFile.abort(move file)
+            fail io_fail("cannot write $staged", e)
+        }
+        .Ok(_) => ()
+    }
+    try { std.sys.AtomicFile.commit_durable(move file, std.os.SyncMode.Stable)? } catch { e => fail io_fail("cannot publish $staged", e) }
+    verify_snapshot(staged, s.sip_key(), source_len)?
+    remove_sidecars(dest_path)?
+    try { std.sys.Fs.rename(staged, dest_path)? } catch { e => fail io_fail("cannot replace $dest_path", e) }
+}
+
+/// The files SQLite keeps beside a database. Only the main file is backed up.
+const SIDECAR_SUFFIXES: [str; 3] = ["-wal", "-shm", "-journal"]
+
+/// Deletes `-wal`, `-shm` and `-journal` files beside `db_path` when present.
+/// A stale one would make a later open replay or overlay something the backup
+/// never contained.
+pub fn remove_sidecars(db_path: str) needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    for suffix in SIDECAR_SUFFIXES {
+        let side = "$db_path$suffix"
+        let present = try { std.sys.Fs.exists(side)? } catch { e => fail io_fail("cannot inspect $side", e) }
+        if present {
+            let _ = try { std.sys.Fs.remove(side)? } catch { e => fail io_fail("cannot remove $side", e) }
+        }
+    }
+}
+
+/// Flushes the directory entry of a freshly published file.
+priv fn sync_parent_dir(path: str) needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    let dir = std.path.parent(path) ?? "."
+    let _ = try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))? } catch { e => fail io_fail("cannot sync $dir", e) }
+}
+
+/// Opens `path` read-only and checks that it is a complete database with this
+/// build's schema. `source_len` is the byte length the copy must have.
+pub fn verify_snapshot(path: str, key: std.crypto.SipKey, source_len: u64) needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    let db = try { bsqlite.Database.open_with_key(path, key)? } catch { e => fail sql_fail("cannot reopen $path", e) }
+    defer bsqlite.Database.close(move db)
+    let check = try { db.query("PRAGMA integrity_check")? } catch { e => fail sql_fail("integrity check failed on $path", e) }
+    let answer = if check.cell(0, 0) is .Some(v) { v.as_str() ?? "" } else { "" }
+    if answer != INTEGRITY_OK {
+        fail cohors_core.CohorsError.storage("backup $path failed integrity_check: $answer")
+    }
+    let rows = try { db.query("SELECT version FROM schema_migrations ORDER BY version")? } catch { e => fail sql_fail("cannot read schema history of $path", e) }
+    if rows.len() != ALL_VERSIONS.len() {
+        fail cohors_core.CohorsError.storage("backup $path has ${rows.len()} schema versions, expected ${ALL_VERSIONS.len()}")
+    }
+    for i in 0..rows.len() {
+        if rows.cell(i, 0) is .Some(v) {
+            if v.as_i64() != .Some(ALL_VERSIONS[i]) {
+                fail cohors_core.CohorsError.storage("backup $path has a different schema history")
+            }
+        }
+    }
+    let st = try { std.sys.Fs.stat(path)? } catch { e => fail io_fail("cannot inspect $path", e) }
+    if st.len != source_len {
+        fail cohors_core.CohorsError.storage("backup $path is ${st.len} bytes, expected $source_len")
+    }
+}

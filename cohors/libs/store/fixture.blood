@@ -1,0 +1,125 @@
+namespace cohors_store.fixture
+
+// A throwaway stand-in for the Cohors service, started and killed by
+// `store_tests.blood`. It is never installed and has no socket: it only opens
+// one store the way the real service will.
+//   fixture open <db>                        open, record one opener, pause, close
+//   fixture crash <db> <ack-file> <point>    run the write script below and
+//                                             announce each point on stdout
+// `crash` appends "ACK <point> <committed ids>" to the ack file, flushed to
+// disk, before printing "AT <point>" and waiting four seconds to be killed.
+
+/// How long a crash fixture waits at each announced point for the kill.
+const KILL_WINDOW_MS: i64 = 4000
+
+/// How long an opener holds its directory, so a twin that skipped the lock collides.
+const HOLD_MS: i64 = 200
+
+priv fn write_out(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(text)?
+}
+
+priv fn open_once(db_path: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { cohors_core.CohorsError, std.sys.IoError, std.os.Errno } {
+    let s = cohors_store.Store.open(db_path)?
+    defer cohors_store.Store.close(move s)
+    let _ = s.exec("CREATE TABLE IF NOT EXISTS openers(id INTEGER PRIMARY KEY, pid INTEGER NOT NULL)")?
+    let seen = s.scalar_i64("SELECT count(*) FROM openers")? ?? 0
+    let tag = std.sys.Random.bytes(4)?
+    let me = (tag[0].to_i64() << 24) | (tag[1].to_i64() << 16) | (tag[2].to_i64() << 8) | tag[3].to_i64()
+    let _ = s.exec_params("INSERT INTO openers(id, pid) VALUES (?, ?)", [bsqlite.OwnedVal.Int(me), bsqlite.OwnedVal.Int(me)])?
+    // Only the service lock keeps another opener out of this window.
+    std.time.sleep(std.time.millis(HOLD_MS))
+    let now = s.scalar_i64("SELECT count(*) FROM openers")? ?? 0
+    if now != seen + 1 {
+        write_out("OVERLAP $seen $now\n")?
+        return 3
+    }
+    write_out("OPENED $me\n")?
+    0
+}
+
+/// Appends one acknowledged line to the ack file and syncs it, so the test
+/// only ever trusts writes that reached the disk.
+priv fn ack(ack_path: str, point: u64, ids: str) needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    let fd = try { std.sys.Fs.open(ack_path, std.sys.OpenHow.Append)? } catch { e => fail cohors_store.io_fail("cannot open $ack_path", e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let line: str = "ACK $point $ids\n"
+    try { std.sys.Fs.write_all(fd, line)? } catch { e => fail cohors_store.io_fail("cannot write $ack_path", e) }
+    try { std.sys.Fs.sync(fd, std.os.SyncMode.Stable)? } catch { e => fail cohors_store.io_fail("cannot sync $ack_path", e) }
+}
+
+/// At the requested point, announces it and waits for the kill. True when the
+/// kill never came and the script ran on.
+priv fn await_kill(point: u64, wanted: u64) -> bool needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    if point != wanted {
+        return false
+    }
+    write_out("AT $point\n")?
+    std.time.sleep(std.time.millis(KILL_WINDOW_MS))
+    true
+}
+
+priv fn commit_probe(mut s: cohors_store.Store, id: str, n: i64) needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    let _ = s.exec_params("INSERT INTO probe(id, n) VALUES (?, ?)", [bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.Int(n)])?
+}
+
+priv fn crash(db_path: str, ack_path: str, wanted: u64) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { cohors_core.CohorsError, std.sys.IoError } {
+    let s = cohors_store.Store.open(db_path)?
+    defer cohors_store.Store.close(move s)
+    let _ = s.exec("CREATE TABLE IF NOT EXISTS probe(id TEXT PRIMARY KEY, n INTEGER NOT NULL)")?
+    ack(ack_path, 1, "")?
+    if await_kill(1, wanted)? { return 137 }
+    s.sync_clock()
+    commit_probe(mut s, "a", 1)?
+    ack(ack_path, 2, "a")?
+    if await_kill(2, wanted)? { return 137 }
+    s.checkpoint()?
+    ack(ack_path, 3, "a")?
+    if await_kill(3, wanted)? { return 137 }
+    commit_probe(mut s, "b", 2)?
+    ack(ack_path, 4, "a,b")?
+    if await_kill(4, wanted)? { return 137 }
+    s.backup_to("$db_path.bak")?
+    ack(ack_path, 5, "a,b")?
+    if await_kill(5, wanted)? { return 137 }
+    commit_probe(mut s, "c", 3)?
+    ack(ack_path, 6, "a,b,c")?
+    if await_kill(6, wanted)? { return 137 }
+    0
+}
+
+/// Reads the one command line of the fixture from standard input, so it needs
+/// no environment or process access beyond the store itself.
+priv fn read_command() -> Vec<str> needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let raw = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+    raw.to_str()?.trim().split(" ")
+}
+
+pub fn main() -> u8 fails { cohors_core.CohorsError, std.os.Errno } {
+    provide { std.sys.Host } {
+        let command: Option<Vec<str>> = try read_command()
+        let .Some(args) = move command else { return 2 }
+        let mode = args.get_cloned(0) ?? ""
+        let first = args.get_cloned(1) ?? ""
+        return try {
+            if mode == "open" {
+                open_once(first)?
+            } else if mode == "crash" {
+                crash(first, args.get_cloned(2) ?? "", std.num.parse_u64(args.get_view(3) ?? "0") ?? 0)?
+            } else {
+                write_out("usage: fixture open <db> | crash <db> <ack-file> <point>\n")?
+                2
+            }
+        } catch {
+            cohors_core.CohorsError.Storage { message } => {
+                std.sys.Stdio.eprintln("fixture: $message")
+                1
+            },
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("fixture: $path: $kind")
+                1
+            },
+            e => fail e,
+        }
+    }
+}

@@ -66,11 +66,10 @@ Use fresh HOME, runtime, config and data directories, fake LocalAPI and T3, synt
 1. Full Blood workspace gate (`check`, `lint`, `test`, release build `cohors` + `cohors-import-legacy`; asserts `ldd cohors` links ONLY `libc`/`libm`/`libgcc_s` — zero `libsqlite3`, zero `libsystemd`!).
 2. Builds `worker/build/cohors_worker.wasm` (`0` imports) and runs `worker/scripts/test-local.mjs` on local `workerd`+D1.
 3. Runs `cohors-import-legacy` on a synthetic legacy dir (and supports `--copy-real <path>` for a `/tmp` copy without printing real task text!), asserting `IMPORT_VERIFIED`.
-4. Starts `cohors serve --local-only --port 4681` in a temp dir, obtains a test session from IPC and verifies `GET /` (light/dark SSR + `blood-dom.min.js`), `GET /events?sid=…` receives live `event: bw-op` `BWOP` frames when `cohors task new` runs via `ctl.sock`, `POST /api/inbox/<id>/resolve` rejects stale head/duplicate (`409`), checks RSS `< 32 MiB`, and verifies `SIGTERM` exits `0`.
+4. Starts `cohors serve --local-only --port 4681` in a temp dir, obtains a test session from IPC and verifies `GET /` (light/dark SSR + `blood-dom.min.js`), `GET /events?sid=…` receives live `event: bw-op` `BWOP` frames when `cohors task new` runs via `ctl.sock`, `POST /api/inbox/<id>/resolve` rejects stale heads and competing answers (`409`), checks RSS `< 32 MiB`, and verifies `SIGTERM` exits `0`.
 5. Runs `cohors backup` and verifies the service reports `PRAGMA integrity_check = ok` on the snapshot and validates its blob manifest.
 6. Runs sandboxed `PREFIX=$TMP/local XDG_CONFIG_HOME=$TMP/cfg scripts/install.sh --no-systemd` + `scripts/uninstall.sh --no-systemd`, verifying clean removal and preserved `cohors.db`.
 7. Verifies zero `home-tasks` references exist anywhere inside `cohors/` or `worker/`.
-
 8. Exercise two services, a joining third and a web-only phone principal over synthetic identities. Check two-way SSE within five seconds on a healthy link, independent offline mutations, replay after crash, duplicate aliases, one authoritative approval, denied unauthorized requests and removal mid-stream. Require no effects during bootstrap and a safe restore drill.
 
 The manual authorized soak additionally checks real desktop/laptop Tailscale identity in both directions, an enrolled phone, no access from another member or LAN, resume after sleep, exact listener addresses and measured propagation times. Record only redacted results. Never run this live step as part of the automated verifier.

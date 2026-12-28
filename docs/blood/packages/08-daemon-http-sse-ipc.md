@@ -20,7 +20,7 @@ Build `cohors/libs/server/`: the single-writer `cohors` daemon on Blood `0.0.25`
 
 - **Zero-trap HTTP handlers:** Any trap kills the whole daemon (`exit 101`). Use ONLY checked ops (`get_view`, `checked_add`, `Bytes.to_str()?`, `std.SecureMap`).
 - **SSE only.** Expose only loopback and authenticated tailnet listeners per 08a. No wildcard binds, forwarding headers, public proxy or network control socket.
-- Enforce `from_board_page` (verified session principal, CSRF token, explicit allowed Host and matching Origin AND `Sec-Fetch-Site != cross-site`) on **every** mutating HTTP route (`/event`, `/api/tasks`, `/api/task/*/status`, `/api/task/*/comment`, `/api/task/*/attach`, `/api/inbox/*/resolve`, `/api/projects*`, `/api/config`, `/api/runs*`).
+- Enforce `from_board_page` (verified session principal, CSRF token, explicit allowed Host and matching Origin AND `Sec-Fetch-Site != cross-site`) on **every** mutating board route (`/event`, `/api/tasks`, `/api/task/*/status`, `/api/task/*/comment`, `/api/task/*/attach`, `/api/inbox/*/resolve`, `/api/projects*`, `/api/config`, `/api/runs*`).
 - Never bind port `4680` in tests — use ephemeral port `0` or `http.call`. Touch **only** `cohors/libs/server/`.
 
 ## Files You May Create / Change
@@ -47,8 +47,8 @@ Namespace `cohors_server`:
 ## Tests to Write (`server_tests.blood`)
 
 - Loopback & ephemeral-port tests for `/` (SSR), `/assets/blood-dom.min.js`, `/events?sid=…` (live `bw-op` SSE stream), `/event?sid=…`, and all `/api/*` JSON routes.
-- CSRF tests: missing/mismatched `Origin` or `Sec-Fetch-Site: cross-site` returns `403` on **all** mutating endpoints.
-- `/api/inbox/{id}/resolve` returns `409` on duplicate/late/wrong `expected_head_sha`.
+- CSRF tests: missing/mismatched `Origin` or `Sec-Fetch-Site: cross-site` returns `403` on **all** mutating board endpoints.
+- `/api/inbox/{id}/resolve` returns `409` at the owner on a competing request, expired item or stale SHA. An identical request ID and payload return the original result. A reused ID with different bytes is a conflict.
 - `ctl.sock` round-trip in `TempDir`: `inbox.ask` triggers `DesktopNotifier.Fake` + SSE `bw-op` frame; `inbox.resolve` wakes a blocked `inbox.wait` client!
 - Adversarial malformed JSON / invalid UTF-8 / oversized headers never trap.
 

@@ -79,16 +79,14 @@ Expose transaction-scoped log insert, field-head replacement, cursor advance, un
 
 ## One opener per database
 
-
-
-Only the service opens `cohors.db`. Two processes opening it at the same moment fail with `Error.Busy` at once: `set_busy_timeout` does not cover the open itself (dux check, 28 Dec: about half of 16 tries had at least one refused; no data was harmed). `Store.open` retries `Busy` with a short random wait for up to 5 s. Take a per-data-directory service lock before opening. CLI, MCP, importer and peers use service APIs, including for reads and backup. Exercise 16 simultaneous service-start pairs with exactly one opener per directory. Kill the service at six points on disk and verify acknowledged writes survive. Never restore an old allocation counter into a live identity.
+Only the service opens `cohors.db`. Concurrent opens can return `Error.Busy` immediately because `set_busy_timeout` starts after open. In review about half of 16 trials had at least one refusal with no corruption. `Store.open` retries `Busy` with a short random wait for up to 5 s. Take a per-data-directory service lock before opening. CLI, MCP, importer and peers use service APIs, including for reads and backup. Exercise 16 simultaneous service-start pairs with exactly one opener per directory. Kill the service at six points on disk and verify acknowledged writes survive. Never restore an old allocation counter into a live identity.
 
 ## Tests to Write
 
 - `core_tests.blood`: enum round-trips, `parse_task_key`, `utf16_len`/`truncate_title` (accents, emoji, whitespace), JSON encode/decode.
 - `store_tests.blood`: `Store.open` in `TempDir`, idempotent v1–v4 migrations, `PRAGMA journal_mode == "wal"`, `PRAGMA integrity_check == "ok"`, random SipKey usage, `checkpoint`, `backup_to` producing a verified copy, and transaction rollback on error.
 
-- Run the DDL twice against pinned bsqlite with foreign keys on. Insert colliding project keys, task numbers, comment sequences and label names, then two attempted winners for one item. Both copies of each entity survive, exactly one winner is possible. Test a missing parent staged outside projections, transactional rollback including cursor and effects, and local-only exclusions from export.
+- Extend [the proof 6 schema test](../../../spike/proof6_sync/schema_tests.blood). Run the DDL twice against pinned bsqlite with foreign keys on. Insert colliding project keys, task numbers, comment sequences and label names, then two attempted winners for one item. Both copies of each entity survive, exactly one winner is possible. Test a missing parent staged outside projections, transactional rollback including cursor and effects, and local-only exclusions from export.
 
 ## Proof Command
 

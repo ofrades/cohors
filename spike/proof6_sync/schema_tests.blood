@@ -1,0 +1,35 @@
+namespace proof6_sync
+
+test "package 01 accepts concurrent display numbers but only one winner" {
+    let ddl = provide { std.sys.Host } {
+        std.sys.Fs.read_text("../../docs/blood/packages/01-schema.sql")?
+    }
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_rw("schema.db")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("PRAGMA foreign_keys=ON; BEGIN IMMEDIATE;")?
+        let _ = db.exec(ddl)?
+        let _ = db.exec(ddl)?
+        let _ = db.exec("""
+            INSERT INTO workspaces(id,host_id) VALUES('w','A');
+            INSERT INTO projects(id,name,prefix,color,created_at) VALUES('p','project','HOM','red','0');
+            INSERT INTO tasks(id,project_id,home_id,workspace_id,number,title,status,priority,position,created_at,updated_at)
+              VALUES ('A:1','p','A','w',40,'one','todo','high',1,'0','0'),
+                     ('B:1','p','A','w',40,'two','todo','high',1,'0','0');
+            INSERT INTO comments(id,task_id,kind,author_name,body,created_at,seq)
+              VALUES ('A:2','A:1','user','user','one','0',1),('B:2','A:1','user','user','two','0',1);
+            INSERT INTO inbox_items(id,kind,state,owner_id,task_id,run_id,ask_name,generation,expected_head_sha,title,summary,created_at)
+              VALUES('i','merge_approval','open','A','A:1','r','approve',1,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','request','test','0');
+            INSERT INTO answers(request_id,item_id,submitter_id,actor_node,generation,choice,state,task_id,run_id,expected_head_sha)
+              SELECT 'A:3',id,'A','a',generation,'merge','pending',task_id,run_id,expected_head_sha FROM inbox_items;
+            INSERT INTO answers(request_id,item_id,submitter_id,actor_node,generation,choice,state,task_id,run_id,expected_head_sha)
+              SELECT 'B:3',id,'B','b',generation,'hold','pending',task_id,run_id,expected_head_sha FROM inbox_items;
+            UPDATE answers SET state='accepted',receipt_id='A:4' WHERE request_id='A:3';
+            COMMIT;
+            """)?
+        assert (try db.exec("UPDATE answers SET state='accepted',receipt_id='A:5' WHERE request_id='B:3'")) is .Err(.Constraint)
+        assert db.query("SELECT id FROM tasks WHERE number=40")?.len() == 2
+        assert db.query("SELECT id FROM comments WHERE seq=1")?.len() == 2
+        assert db.query("SELECT request_id FROM answers WHERE state='accepted'")?.len() == 1
+    }
+}

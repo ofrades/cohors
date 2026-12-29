@@ -100,7 +100,7 @@ priv fn call(mut db: cohors_store.Store, fd: std.os.Fd, server: str, path: str, 
     send_frame(fd, "POST /v1/challenge HTTP/1.1", "", end)?
     let (status, nonce) = receive(fd, end)?
     if status != OK || nonce.len() != 32 { fail cohors_core.CohorsError.guard_denied("invalid peer challenge") }
-    let bytes = request_bytes(me.cluster_id, me.node_id, server, nonce, "POST", path, body)
+    let bytes = request_bytes(me.cluster_id, me.node_id, server, RequestTarget { method: "POST", path: path.clone() }, nonce, body)
     let seed = cohors_replica.load_private_key(cohors_replica.key_path_of(db.path))?
     let packet = Packet { signature: cohors_replica.sign_bytes(seed.view_of(), bytes.view_of())?, body: body.clone() }
     send_frame(fd, "POST $path HTTP/1.1", std.json.encode(packet), end)?

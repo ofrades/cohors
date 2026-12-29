@@ -18,9 +18,14 @@ pub fn issue(doc: cohors_replica.MembershipDocument, client: str, server: str, o
         expires: now + 5000, used: false }
 }
 
-pub fn request_bytes(cluster: str, client: str, server: str, nonce: str, method: str, path: str, body: str) -> Vec<u8> {
+pub struct RequestTarget {
+    pub method: str
+    pub path: str
+}
+
+pub fn request_bytes(cluster: str, client: str, server: str, target: RequestTarget, nonce: str, body: str) -> Vec<u8> {
     std.bytes.of_str(std.json.encode<Vec<str>>(["cohors-sync-v1", cluster.clone(), client.clone(),
-        server.clone(), nonce.clone(), method.clone(), path.clone(), cohors_replica.sha256_hex(std.bytes.of_str(body).view_of())]))
+        server.clone(), nonce.clone(), target.method.clone(), target.path.clone(), cohors_replica.sha256_hex(std.bytes.of_str(body).view_of())]))
 }
 
 pub fn authorize(mut ticket: Challenge, doc: cohors_replica.MembershipDocument, client: str, server: str,
@@ -34,7 +39,7 @@ pub fn authorize(mut ticket: Challenge, doc: cohors_replica.MembershipDocument, 
     for m in doc.members {
         if m.node_id != client { continue }
         let .Some(pk) = m.public_key else { return false }
-        let bytes = request_bytes(doc.cluster_id, client, server, ticket.nonce, method, path, body)
+        let bytes = request_bytes(doc.cluster_id, client, server, RequestTarget { method: method.clone(), path: path.clone() }, ticket.nonce, body)
         return cohors_replica.verify_bytes(pk.view_of(), bytes.view_of(), signature.view_of())
     }
     false

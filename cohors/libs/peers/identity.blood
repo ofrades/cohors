@@ -42,13 +42,13 @@ pub struct PeerManagerReport {
     pub error: Option<str> = .None
 }
 
-/// Peer synchronization hook seam for Package 08a (`cohors_peers.PeerManager`).
+/// Single-writer polling service. Each destination is reverified before use.
 pub service PeerManager default PeerManager.None {
-    fn tick(now_ms: u64, commit_epoch: u64) -> PeerManagerReport
+    fn tick(mut db: cohors_store.Store, now_ms: u64, commit_epoch: u64) -> PeerManagerReport
 }
 
 pub layer PeerManager.None: PeerManager {
-    fn tick(_now_ms: u64, _commit_epoch: u64) -> PeerManagerReport {
+    fn tick(mut _db: cohors_store.Store, _now_ms: u64, _commit_epoch: u64) -> PeerManagerReport {
         PeerManagerReport {}
     }
 }
@@ -150,4 +150,74 @@ pub layer TailIdentity.Live(socket: str, owner: u64, domain: str): TailIdentity
         if !tail_ip(ip) { return .None }
         resolve_node(local_api(socket, "status") ?? "", local_api(socket, "whois?addr=$ip") ?? "", ip, owner, domain)
     }
+}
+
+priv struct PollState {
+    next: u64 = 0
+    epoch: u64 = 0
+    delay: u64 = 250
+    ip: Option<str> = .None
+}
+
+priv fn poll_box() -> std.sync.Shared<std.sync.Mutex<Map<str, PollState>>> {
+    std.sync.Shared.new_mutex(Map.new<str, PollState>())
+}
+
+priv fn close_poll_box(move box: std.sync.Shared<std.sync.Mutex<Map<str, PollState>>>) {
+    std.sync.Shared.release_mutex(move box)
+}
+
+pub layer PeerManager.Live(destinations: Vec<Destination>): PeerManager
+    needs { TailIdentity, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Random } {
+    let box: std.sync.Shared<std.sync.Mutex<Map<str, PollState>>> = poll_box()
+    defer close_poll_box(move box)
+    fn tick(mut db: cohors_store.Store, now_ms: u64, commit_epoch: u64) -> PeerManagerReport {
+        std.sync.Shared.with_mutex(box, { mut states =>
+            poll_peers(mut db, destinations, mut states, now_ms, commit_epoch)
+        })
+    }
+}
+
+priv fn poll_peers(mut db: cohors_store.Store, destinations: Vec<Destination>, mut states: Map<str, PollState>,
+    now_ms: u64, commit_epoch: u64) -> PeerManagerReport
+    needs { TailIdentity, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Random } {
+    let local = TailIdentity.status()
+    let report = PeerManagerReport {}
+    if !local.online {
+        states = Map.new()
+        report.error = .Some("tailnet offline")
+        return report
+    }
+    let .Ok(doc) = try membership(mut db) else {
+        report.error = .Some("membership unavailable")
+        return report
+    }
+    for dest in destinations {
+        if !admit(doc, dest.node, local.user_id, true) {
+            let _ = states.remove(dest.node)
+            continue
+        }
+        let state = states.lookup(dest.node) ?? PollState {}
+        if state.next > now_ms && state.epoch == commit_epoch && state.ip == local.ipv4 { continue }
+        state.epoch = commit_epoch
+        state.ip = local.ipv4.clone()
+        let outcome: Option<PeerManagerReport> = try exchange(mut db, dest)
+        match outcome {
+            .Some(result) => {
+                report.ingested_changes += result.ingested_changes
+                for node in result.revoked_nodes { report.revoked_nodes.push(node.clone()) }
+                if result.error.is_some() { report.error = result.error.clone() }
+                state.delay = 250
+                state.next = now_ms + 2000
+            }
+            .None => {
+                let jitter = std.sys.Random.bytes(1) ?? [0u8]
+                state.next = now_ms + std.num.min(5000u64, state.delay + jitter[0].to_u64())
+                state.delay = std.num.min(5000u64, state.delay * 2)
+                report.error = .Some("peer ${dest.node} unavailable or rejected")
+            }
+        }
+        states.insert(dest.node.clone(), state)
+    }
+    report
 }

@@ -277,7 +277,11 @@ priv fn run_daemon_tick(
                 })
             }
         }
-        let report = cohors_peers.PeerManager.tick(now_ms, commit_epoch)
+        let report = if cfg.tailscale {
+            std.sync.Shared.with_mutex(shared, { mut st =>
+                cohors_peers.PeerManager.tick(mut st.store, now_ms, commit_epoch)
+            })
+        } else { cohors_peers.PeerManagerReport {} }
         if !report.revoked_nodes.is_empty() {
             let all_conns: Vec<http.ConnId> = std.sync.Shared.with_mutex(shared, { mut st =>
                 let acc: Vec<http.ConnId> = []

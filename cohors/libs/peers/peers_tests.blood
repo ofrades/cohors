@@ -94,8 +94,12 @@ priv fn round_trip(mut db: cohors_store.Store, dir: str, local: str, remote: str
                 try {
                     let peer = cohors_store.Store.open("$dir/$remote/db")?
                     defer cohors_store.Store.close(move peer)
-                    let report = exchange(mut peer, Destination { node: local.clone(), ip: "127.0.0.1", port })?
-                    report.error.is_none()
+                    let dest = Destination { node: local.clone(), ip: "127.0.0.1", port }
+                    provide { PeerManager.Live([dest]) } {
+                        let report = PeerManager.tick(mut peer, 2000, 1)
+                        let idle = PeerManager.tick(mut peer, 2001, 1)
+                        report.error.is_none() && idle.error.is_none() && idle.ingested_changes == 0
+                    }
                 } catch { _ => {
                     std.sys.Stdio.eprintln("exchange failed")
                     false
@@ -176,11 +180,11 @@ test "single use challenge rejects replay, Origin, altered content and revoked m
         let revoked = membership(mut a)?
         for scenario in 0..5 {
             let ticket = issue(doc, "b", "a", "42", 0)?
-            let bytes = request_bytes("cluster", "b", "a", ticket.nonce, "POST", "/v1/frontier", "")
+            let bytes = request_bytes("cluster", "b", "a", RequestTarget { method: "POST", path: "/v1/frontier" }, ticket.nonce, "")
             let sig = cohors_replica.sign_bytes(seed.view_of(), bytes.view_of())?
             let origin: Option<str> = if scenario == 1 { .Some("https://example.invalid") } else { .None }
             let body = if scenario == 2 { "changed" } else { "" }
-            let current = if scenario == 3 { revoked.clone() } else { doc.clone() }
+            let current = if scenario == 3 { revoked } else { doc }
             let now: u64 = if scenario == 4 { 5000 } else { 1 }
             assert authorize(mut ticket, current, "b", "a", "42", now, origin, "POST", "/v1/frontier", body, sig) == (scenario == 0)
             assert !authorize(mut ticket, doc, "b", "a", "42", 2, .None, "POST", "/v1/frontier", "", sig)

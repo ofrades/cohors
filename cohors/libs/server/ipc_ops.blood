@@ -1,0 +1,1508 @@
+namespace cohors_server
+
+// Extended IPC operations on the `0600` Unix control socket (`ctl.sock`) for the
+// `cohors` CLI and stdio `cohors mcp` server (Package 09).
+// Every client command routes here so only the service ever opens `cohors.sqlite3`.
+
+// --- Extended IPC parameter & response structs ---
+
+@derive(std.Json)
+pub struct IpcCallerMeta {
+    pub is_owner: bool = true
+    pub thread_id: Option<str> = .None
+    pub source: str = "cli"
+}
+
+@derive(std.Json)
+priv struct IpcTaskListParams {
+    project: Option<str> = .None
+    statuses: Vec<str> = []
+    priority: Option<str> = .None
+    label: Option<str> = .None
+    search: Option<str> = .None
+    limit: Option<i64> = .None
+    all: bool = false
+}
+
+@derive(std.Json)
+priv struct IpcTaskCreateFullParams {
+    project: str
+    title: str
+    description: Option<str> = .None
+    priority: Option<str> = .None
+    status: Option<str> = .None
+    due_date: Option<str> = .None
+    parent: Option<str> = .None
+    labels: Vec<str> = []
+    workspace_id: Option<str> = .None
+    home_id: Option<str> = .None
+    repo_id: Option<str> = .None
+    request_id: Option<str> = .None
+    caller: IpcCallerMeta = IpcCallerMeta {}
+}
+
+@derive(std.Json)
+priv struct IpcTaskEditParams {
+    key: str
+    title: Option<str> = .None
+    description: Option<str> = .None
+    status: Option<str> = .None
+    priority: Option<str> = .None
+    due_date: Option<str> = .None
+    clear_due_date: bool = false
+    parent: Option<str> = .None
+    clear_parent: bool = false
+    add_labels: Vec<str> = []
+    remove_labels: Vec<str> = []
+    force: bool = false
+    request_id: Option<str> = .None
+    caller: IpcCallerMeta = IpcCallerMeta {}
+}
+
+@derive(std.Json)
+priv struct IpcTaskMoveParams {
+    key: str
+    status: str
+    force: bool = false
+    request_id: Option<str> = .None
+    caller: IpcCallerMeta = IpcCallerMeta {}
+}
+
+@derive(std.Json)
+priv struct IpcTaskCommentParams {
+    key: str
+    body: str
+    kind: Option<str> = .None
+    author: Option<str> = .None
+    role_name: Option<str> = .None
+    request_id: Option<str> = .None
+    caller: IpcCallerMeta = IpcCallerMeta {}
+}
+
+@derive(std.Json)
+priv struct IpcTaskAttachParams {
+    key: Option<str> = .None
+    comment_id: Option<str> = .None
+    file_name: str
+    mime: Option<str> = .None
+    data_b64: str
+    request_id: Option<str> = .None
+    caller: IpcCallerMeta = IpcCallerMeta {}
+}
+
+@derive(std.Json)
+priv struct IpcOverviewParams {
+    project: Option<str> = .None
+    all: bool = false
+}
+
+@derive(std.Json)
+priv struct IpcBoardParams {
+    project: Option<str> = .None
+    include_done: bool = false
+}
+
+@derive(std.Json)
+priv struct IpcProjectCreateFullParams {
+    name: str
+    prefix: str
+    color: Option<str> = .None
+    folder_id: Option<str> = .None
+    request_id: Option<str> = .None
+    caller: IpcCallerMeta = IpcCallerMeta {}
+}
+
+@derive(std.Json)
+priv struct IpcProjectRmParams {
+    prefix_or_id: str
+    reason: Option<str> = .None
+    request_id: Option<str> = .None
+    caller: IpcCallerMeta = IpcCallerMeta {}
+}
+
+@derive(std.Json)
+priv struct IpcLabelListParams {
+    project: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct IpcLabelCreateParams {
+    project: str
+    name: str
+    color: Option<str> = .None
+    request_id: Option<str> = .None
+    caller: IpcCallerMeta = IpcCallerMeta {}
+}
+
+@derive(std.Json)
+priv struct IpcDuxLoginParams {
+    thread_id: str
+    host: Option<str> = .None
+    link: Option<str> = .None
+    title: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct IpcCallerOnlyParams {
+    request_id: Option<str> = .None
+    caller: IpcCallerMeta = IpcCallerMeta {}
+}
+
+@derive(std.Json)
+priv struct IpcRunStartParams {
+    task_id: str
+    repo_id: str
+    host_id: Option<str> = .None
+    epoch: i64 = 1i64
+    workspace_id: Option<str> = .None
+    project_path: str
+    base_ref: str = "main"
+    rigor: str = "medium"
+    merge_approval: str = "required"
+    spec_text: str = ""
+    models_json: str = "{}"
+    verify_cmd: str = ""
+    research_question: Option<str> = .None
+    merge_target: Option<str> = .None
+    request_id: Option<str> = .None
+    caller: IpcCallerMeta = IpcCallerMeta {}
+}
+
+@derive(std.Json)
+priv struct IpcRunIdParams {
+    run_id: str
+    reason: Option<str> = .None
+    request_id: Option<str> = .None
+    caller: IpcCallerMeta = IpcCallerMeta {}
+}
+
+@derive(std.Json)
+priv struct IpcInboxListParams {
+    state: Option<str> = .None
+    kind: Option<str> = .None
+    owner_id: Option<str> = .None
+    task_id: Option<str> = .None
+    run_id: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct IpcInboxShowParams {
+    item_id: str
+}
+
+@derive(std.Json)
+priv struct IpcFeedbackShowParams {
+    task_key: str
+}
+
+@derive(std.Json)
+priv struct IpcFeedbackPullParams {
+    run_triage: bool = true
+    env_path: Option<str> = .None
+    caller: IpcCallerMeta = IpcCallerMeta {}
+}
+
+@derive(std.Json)
+priv struct IpcFeedbackTriageParams {
+    task_key: str
+    env_path: Option<str> = .None
+    caller: IpcCallerMeta = IpcCallerMeta {}
+}
+
+@derive(std.Json)
+priv struct IpcFeedbackReplyParams {
+    task_key: str
+    body: str
+    env_path: Option<str> = .None
+    request_id: Option<str> = .None
+    caller: IpcCallerMeta = IpcCallerMeta {}
+}
+
+@derive(std.Json)
+priv struct IpcOnboardingClearParams {
+    scope: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct IpcBackupParams {
+    dest_path: str
+}
+
+@derive(std.Json)
+priv struct IpcPeerAdminParams {
+    node_id: str
+    web: bool = false
+    caller: IpcCallerMeta = IpcCallerMeta {}
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EnrichedConflict {
+    pub kind: str
+    pub entity_id: str
+    pub qualified_key: Option<str> = .None
+    pub home_id: Option<str> = .None
+    pub workspace_id: Option<str> = .None
+    pub field: str
+    pub reason: str
+    pub heads: Vec<cohors_replica.ConflictHead>
+}
+
+@derive(std.Json)
+priv struct IpcConflictResolveParams {
+    id: str
+    field: Option<str> = .None
+    heads: Vec<cohors_replica.ChangeId>
+    choice_json: str
+    request_id: str
+    caller: IpcCallerMeta = IpcCallerMeta {}
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ConflictResolveReply {
+    pub state: str
+    pub entity_id: str
+    pub field: str
+    pub request_id: str
+    pub change_id: Option<cohors_replica.ChangeId> = .None
+    pub deduplicated: bool = false
+    pub reason: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PeerUnconfirmedEntry {
+    pub peer_id: str
+    pub origin: str
+    pub unconfirmed: i64
+    pub error: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PeerStatusDetail {
+    pub error: Option<str> = .None
+    pub frontier: Vec<cohors_core.Frontier>
+    pub membership: cohors_replica.MembershipDocument
+    pub pending: Vec<cohors_peers.Enrollment>
+    pub unconfirmed: Vec<PeerUnconfirmedEntry>
+    pub stalled_origins: Vec<str>
+    pub missing_blobs: Vec<cohors_replica.BlobStatus>
+    pub revocations: Vec<cohors_replica.MemberEntry>
+    pub retention_warning: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BackupReply {
+    pub path: str
+    pub blobs_count: i64
+    pub verified: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FeedbackShowReply {
+    pub task_key: str
+    pub message_id: str
+    pub expired: bool
+    pub missing: bool
+    pub text: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OverviewReply {
+    pub text: str
+    pub total_items: u64
+    pub threads_available: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BoardReply {
+    pub text: str
+    pub tasks: Vec<cohors_core.TaskSummary>
+}
+
+// --- Helpers ---
+
+priv fn make_caller(st: ServerState, meta: IpcCallerMeta) -> cohors_domain.CallerContext {
+    let is_owner = meta.is_owner && meta.source != "mcp"
+    cohors_domain.CallerContext {
+        is_owner,
+        actor_node: st.local_node_id.clone(),
+        host_id: st.host_id.clone(),
+        thread_id: meta.thread_id.clone(),
+    }
+}
+
+priv fn make_inbox_caller(st: ServerState, meta: IpcCallerMeta) -> cohors_rex_inbox.InboxCaller {
+    let is_owner = meta.is_owner && meta.source != "mcp"
+    cohors_rex_inbox.InboxCaller {
+        node_id: st.local_node_id.clone(),
+        user_id: st.local_user_id.clone(),
+        is_owner,
+        thread_id: meta.thread_id.clone(),
+    }
+}
+
+priv fn require_owner_admin(meta: IpcCallerMeta, what: str) fails { cohors_core.CohorsError } {
+    if meta.source == "mcp" {
+        fail cohors_core.CohorsError.guard_denied("$what is forbidden over MCP")
+    }
+    if !meta.is_owner {
+        fail cohors_core.CohorsError.guard_denied("$what requires the owner (refused in agent shell)")
+    }
+}
+
+priv fn empty_outcome(move resp: IpcResponse) -> IpcDispatchOutcome {
+    IpcDispatchOutcome {
+        resp: move resp,
+        frames: [],
+        notify_req: .None,
+        evict_conns: [],
+    }
+}
+
+priv fn ok_outcome(data_json: str) -> IpcDispatchOutcome {
+    empty_outcome(move IpcResponse { ok: true, data_json: data_json.clone() })
+}
+
+priv fn ok_refresh_outcome(data_json: str, frames: Vec<(str, str, str)>) -> IpcDispatchOutcome {
+    IpcDispatchOutcome {
+        resp: IpcResponse { ok: true, data_json: data_json.clone() },
+        frames: frames.clone(),
+        notify_req: .None,
+        evict_conns: [],
+    }
+}
+
+priv fn row_opt_str(rows: bsqlite.RowSet, r: u64, c: u64) -> Option<str> {
+    if rows.cell(r, c) is .Some(v) { v.as_str() } else { .None }
+}
+
+priv fn row_i64(rows: bsqlite.RowSet, r: u64, c: u64) -> i64 {
+    if rows.cell(r, c) is .Some(v) { v.as_i64() ?? 0i64 } else { 0i64 }
+}
+
+priv fn enrich_conflicts(
+    mut store: cohors_store.Store,
+    raw: Vec<cohors_replica.FieldConflict>,
+) -> Vec<EnrichedConflict>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let out: Vec<EnrichedConflict> = []
+    for i in 0..raw.len() {
+        let .Some(c) = raw.get_cloned(i) else { continue }
+        let qkey: Option<str> = .None
+        let home_id: Option<str> = .None
+        let workspace_id: Option<str> = .None
+        if c.kind == "task" {
+            if (try cohors_replica.display_task_key(mut store, c.entity_id)) is .Ok(k) {
+                qkey = .Some(k)
+            }
+            let rows = store.query_params(
+                "SELECT home_id, workspace_id FROM tasks WHERE id = ?",
+                [bsqlite.OwnedVal.text(c.entity_id)],
+            )?
+            if rows.len() > 0 {
+                if row_opt_str(rows, 0, 0) is .Some(h) { home_id = .Some(h) }
+                if row_opt_str(rows, 0, 1) is .Some(w) { workspace_id = .Some(w) }
+            }
+        }
+        out.push(EnrichedConflict {
+            kind: c.kind,
+            entity_id: c.entity_id,
+            qualified_key: qkey,
+            home_id,
+            workspace_id,
+            field: c.field,
+            reason: c.reason,
+            heads: c.heads,
+        })
+    }
+    out
+}
+
+priv fn build_peer_status_detail(
+    mut st: ServerState,
+    now_iso: str,
+) -> PeerStatusDetail
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let doc = cohors_peers.membership(mut st.store)?
+    let pending = cohors_peers.pending(mut st.store)?
+    let fr = cohors_replica.frontier(mut st.store)?
+    let missing_blobs = cohors_replica.pending_blobs(mut st.store)?
+
+    let revocations: Vec<cohors_replica.MemberEntry> = []
+    for i in 0..doc.members.len() {
+        let .Some(m) = doc.members.get_cloned(i) else { continue }
+        if m.revoked is .Some {
+            revocations.push(m)
+        }
+    }
+
+    let fr_map: Map<str, i64> = Map.new()
+    for i in 0..fr.len() {
+        let .Some(f) = fr.get_cloned(i) else { continue }
+        fr_map.insert(f.origin, f.applied)
+    }
+
+    let unconfirmed: Vec<PeerUnconfirmedEntry> = []
+    let stalled_set: Set<str> = Set.new()
+    let stalled_origins: Vec<str> = []
+
+    let prog_rows = st.store.query(
+        "SELECT peer_id, origin, confirmed, error FROM peer_progress ORDER BY peer_id, origin",
+    )?
+    for i in 0..prog_rows.len() {
+        let peer_id = row_opt_str(prog_rows, i, 0) ?? ""
+        let origin = row_opt_str(prog_rows, i, 1) ?? ""
+        let confirmed = row_i64(prog_rows, i, 2)
+        let err = row_opt_str(prog_rows, i, 3)
+        let local_applied = fr_map.lookup(origin) ?? 0i64
+        let diff = if local_applied > confirmed { local_applied - confirmed } else { 0i64 }
+        if diff > 0i64 || (err is .Some) {
+            unconfirmed.push(PeerUnconfirmedEntry {
+                peer_id,
+                origin: origin.clone(),
+                unconfirmed: diff,
+                error: err.clone(),
+            })
+        }
+        if err is .Some {
+            if stalled_set.insert(origin.clone()) {
+                stalled_origins.push(origin)
+            }
+        }
+    }
+
+    let held = cohors_replica.held_changes(mut st.store)?
+    for i in 0..held.len() {
+        let .Some(h) = held.get_cloned(i) else { continue }
+        if stalled_set.insert(h.origin.clone()) {
+            stalled_origins.push(h.origin)
+        }
+    }
+
+    let retention_warning = match try cohors_feedback.feedback_status(mut st.store, now_iso) {
+        .Ok(fs) => fs.retention_warning
+        .Err(_) => false
+    }
+
+    PeerStatusDetail {
+        error: st.peer_error.clone(),
+        frontier: fr,
+        membership: doc,
+        pending,
+        unconfirmed,
+        stalled_origins,
+        missing_blobs,
+        revocations,
+        retention_warning,
+    }
+}
+
+/// Dispatches all extended CLI/MCP IPC operations that only require standard host effects.
+priv fn dispatch_extended_ipc_op(
+    shared: view std.sync.Shared<std.sync.Mutex<ServerState>>,
+    req: IpcRequest,
+    now_iso: str,
+) -> Option<IpcDispatchOutcome>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process } {
+    let op = req.op.trim()
+
+    if op == "init" {
+        let data = std.sync.Shared.with_mutex(shared, { st =>
+            "{\"ok\":true,\"node_id\":${std.json.encode(st.local_node_id)},\"data_dir\":${std.json.encode(st.data_dir)}}"
+        })
+        return .Some(ok_outcome(data))
+    }
+
+    if op == "backup" {
+        let parsed = match try std.json.decode<IpcBackupParams>(req.params_json) {
+            .Ok(v) => v
+            .Err(_) => return .Some(empty_outcome(ipc_err_resp("invalid_input", "malformed backup params")))
+        }
+        let res: Result<str, cohors_core.CohorsError> = std.sync.Shared.with_mutex(shared, { mut st =>
+            try {
+                st.store.backup_to(parsed.dest_path)?
+                let blobs_n = st.store.scalar_i64("SELECT COUNT(*) FROM blobs WHERE state = 'complete'")? ?? 0i64
+                std.json.encode(BackupReply {
+                    path: parsed.dest_path,
+                    blobs_count: blobs_n,
+                    verified: true,
+                })
+            }
+        })
+        return .Some(match res {
+            .Ok(d) => ok_outcome(d)
+            .Err(e) => empty_outcome(ipc_cohors_err(e))
+        })
+    }
+
+    if op == "task.list" {
+        let parsed = match try std.json.decode<IpcTaskListParams>(req.params_json) {
+            .Ok(v) => v
+            .Err(_) => IpcTaskListParams { all: true }
+        }
+        let res: Result<str, cohors_core.CohorsError> = std.sync.Shared.with_mutex(shared, { mut st =>
+            try {
+                let tasks = cohors_domain.list_tasks(
+                    mut st.store,
+                    cohors_core.ListFilters {
+                        project: parsed.project,
+                        statuses: parsed.statuses,
+                        priority: parsed.priority,
+                        label: parsed.label,
+                        search: parsed.search,
+                        limit: parsed.limit,
+                        all: parsed.all,
+                    },
+                )?
+                std.json.encode(tasks)
+            }
+        })
+        return .Some(match res {
+            .Ok(d) => ok_outcome(d)
+            .Err(e) => empty_outcome(ipc_cohors_err(e))
+        })
+    }
+
+    if op == "task.create" {
+        let parsed = match try std.json.decode<IpcTaskCreateFullParams>(req.params_json) {
+            .Ok(v) => v
+            .Err(_) => return .Some(empty_outcome(ipc_err_resp("invalid_input", "malformed task.create params")))
+        }
+        let res: Result<(str, Vec<(str, str, str)>), cohors_core.CohorsError> =
+            std.sync.Shared.with_mutex(shared, { mut st =>
+                try {
+                    let caller = make_caller(st, parsed.caller)
+                    let req_id = if parsed.request_id is .Some(r) { r } else { cohors_board_web.mint_random_token()? }
+                    let task = cohors_domain.create_task(
+                        mut st.store,
+                        caller,
+                        cohors_domain.CreateTaskInput {
+                            project: parsed.project,
+                            title: parsed.title,
+                            description: parsed.description ?? "",
+                            priority: parsed.priority ?? "none",
+                            status: parsed.status ?? "todo",
+                            due_date: parsed.due_date,
+                            parent: parsed.parent,
+                            labels: parsed.labels,
+                            workspace_id: parsed.workspace_id,
+                            home_id: parsed.home_id,
+                            repo_id: parsed.repo_id,
+                        },
+                        req_id,
+                    )?
+                    st.commit_epoch += 1u64
+                    let frames = st.hub.broadcast_refresh(mut st.store)?
+                    (std.json.encode(task), frames)
+                }
+            })
+        return .Some(match res {
+            .Ok((d, frames)) => ok_refresh_outcome(d, frames)
+            .Err(e) => empty_outcome(ipc_cohors_err(e))
+        })
+    }
+
+    if op == "task.edit" {
+        let parsed = match try std.json.decode<IpcTaskEditParams>(req.params_json) {
+            .Ok(v) => v
+            .Err(_) => return .Some(empty_outcome(ipc_err_resp("invalid_input", "malformed task.edit params")))
+        }
+        let res: Result<(str, Vec<(str, str, str)>), cohors_core.CohorsError> =
+            std.sync.Shared.with_mutex(shared, { mut st =>
+                try {
+                    let caller = make_caller(st, parsed.caller)
+                    let req_id = if parsed.request_id is .Some(r) { r } else { cohors_board_web.mint_random_token()? }
+                    let task = cohors_domain.update_task(
+                        mut st.store,
+                        caller,
+                        parsed.key,
+                        cohors_domain.UpdateTaskInput {
+                            title: parsed.title,
+                            description: parsed.description,
+                            status: parsed.status,
+                            priority: parsed.priority,
+                            due_date: parsed.due_date,
+                            clear_due_date: parsed.clear_due_date,
+                            parent: parsed.parent,
+                            clear_parent: parsed.clear_parent,
+                            add_labels: parsed.add_labels,
+                            remove_labels: parsed.remove_labels,
+                            force: parsed.force,
+                        },
+                        req_id,
+                    )?
+                    st.commit_epoch += 1u64
+                    let frames = st.hub.broadcast_refresh(mut st.store)?
+                    (std.json.encode(task), frames)
+                }
+            })
+        return .Some(match res {
+            .Ok((d, frames)) => ok_refresh_outcome(d, frames)
+            .Err(e) => empty_outcome(ipc_cohors_err(e))
+        })
+    }
+
+    if op == "task.move" {
+        let parsed = match try std.json.decode<IpcTaskMoveParams>(req.params_json) {
+            .Ok(v) => v
+            .Err(_) => return .Some(empty_outcome(ipc_err_resp("invalid_input", "malformed task.move params")))
+        }
+        let res: Result<(str, Vec<(str, str, str)>), cohors_core.CohorsError> =
+            std.sync.Shared.with_mutex(shared, { mut st =>
+                try {
+                    let caller = make_caller(st, parsed.caller)
+                    let req_id = if parsed.request_id is .Some(r) { r } else { cohors_board_web.mint_random_token()? }
+                    let task = cohors_domain.update_task(
+                        mut st.store,
+                        caller,
+                        parsed.key,
+                        cohors_domain.UpdateTaskInput {
+                            status: .Some(parsed.status),
+                            force: parsed.force,
+                        },
+                        req_id,
+                    )?
+                    st.commit_epoch += 1u64
+                    let frames = st.hub.broadcast_refresh(mut st.store)?
+                    (std.json.encode(task), frames)
+                }
+            })
+        return .Some(match res {
+            .Ok((d, frames)) => ok_refresh_outcome(d, frames)
+            .Err(e) => empty_outcome(ipc_cohors_err(e))
+        })
+    }
+
+    if op == "task.comment" {
+        let parsed = match try std.json.decode<IpcTaskCommentParams>(req.params_json) {
+            .Ok(v) => v
+            .Err(_) => return .Some(empty_outcome(ipc_err_resp("invalid_input", "malformed task.comment params")))
+        }
+        let res: Result<(str, Vec<(str, str, str)>), cohors_core.CohorsError> =
+            std.sync.Shared.with_mutex(shared, { mut st =>
+                try {
+                    let caller = make_caller(st, parsed.caller)
+                    let req_id = if parsed.request_id is .Some(r) { r } else { cohors_board_web.mint_random_token()? }
+                    let comment = cohors_domain.add_comment(
+                        mut st.store,
+                        caller,
+                        parsed.key,
+                        cohors_domain.AddCommentInput {
+                            body: parsed.body,
+                            kind: parsed.kind,
+                            author: parsed.author,
+                            role_name: parsed.role_name,
+                            check_env_identity: false,
+                        },
+                        req_id,
+                    )?
+                    st.commit_epoch += 1u64
+                    let frames = st.hub.broadcast_refresh(mut st.store)?
+                    (std.json.encode(comment), frames)
+                }
+            })
+        return .Some(match res {
+            .Ok((d, frames)) => ok_refresh_outcome(d, frames)
+            .Err(e) => empty_outcome(ipc_cohors_err(e))
+        })
+    }
+
+    if op == "task.attach" {
+        let parsed = match try std.json.decode<IpcTaskAttachParams>(req.params_json) {
+            .Ok(v) => v
+            .Err(_) => return .Some(empty_outcome(ipc_err_resp("invalid_input", "malformed task.attach params")))
+        }
+        let raw_bytes = cohors_board_web.decode_base64(parsed.data_b64)
+        let res: Result<(str, Vec<(str, str, str)>), cohors_core.CohorsError> =
+            std.sync.Shared.with_mutex(shared, { mut st =>
+                try {
+                    let caller = make_caller(st, parsed.caller)
+                    let req_id = if parsed.request_id is .Some(r) { r } else { cohors_board_web.mint_random_token()? }
+                    let att = cohors_domain.attach_file(
+                        mut st.store,
+                        caller,
+                        cohors_domain.AttachFileInput {
+                            task_key: parsed.key,
+                            comment_id: parsed.comment_id,
+                            file_name: parsed.file_name,
+                            mime: parsed.mime,
+                            bytes: raw_bytes,
+                        },
+                        req_id,
+                    )?
+                    st.commit_epoch += 1u64
+                    let frames = st.hub.broadcast_refresh(mut st.store)?
+                    (std.json.encode(att), frames)
+                }
+            })
+        return .Some(match res {
+            .Ok((d, frames)) => ok_refresh_outcome(d, frames)
+            .Err(e) => empty_outcome(ipc_cohors_err(e))
+        })
+    }
+
+    if op == "overview" {
+        let parsed = match try std.json.decode<IpcOverviewParams>(req.params_json) {
+            .Ok(v) => v
+            .Err(_) => IpcOverviewParams {}
+        }
+        let res: Result<str, cohors_core.CohorsError> = std.sync.Shared.with_mutex(shared, { mut st =>
+            try {
+                let src = cohors_domain.ThreadSourceResult {
+                    available: false,
+                    threads: [],
+                    errors: [],
+                }
+                let ov = cohors_domain.build_overview(mut st.store, parsed.project, src)?
+                let text = cohors_domain.format_overview(ov, parsed.all)
+                let total_items = 0u64
+                for g in cohors_domain.OVERVIEW_GROUPS {
+                    total_items += ov.items_for(g).len()
+                }
+                std.json.encode(OverviewReply {
+                    text,
+                    total_items,
+                    threads_available: ov.threads_available,
+                })
+            }
+        })
+        return .Some(match res {
+            .Ok(d) => ok_outcome(d)
+            .Err(e) => empty_outcome(ipc_cohors_err(e))
+        })
+    }
+
+    if op == "board" {
+        let parsed = match try std.json.decode<IpcBoardParams>(req.params_json) {
+            .Ok(v) => v
+            .Err(_) => IpcBoardParams {}
+        }
+        let res: Result<str, cohors_core.CohorsError> = std.sync.Shared.with_mutex(shared, { mut st =>
+            try {
+                let tasks = cohors_domain.list_tasks(
+                    mut st.store,
+                    cohors_core.ListFilters {
+                        project: parsed.project.clone(),
+                        statuses: [],
+                        priority: .None,
+                        label: .None,
+                        search: .None,
+                        limit: .None,
+                        all: parsed.include_done,
+                    },
+                )?
+                let proj_label = parsed.project ?? "ALL"
+                let text = cohors_domain.format_board(tasks, proj_label, parsed.include_done)
+                std.json.encode(BoardReply { text, tasks })
+            }
+        })
+        return .Some(match res {
+            .Ok(d) => ok_outcome(d)
+            .Err(e) => empty_outcome(ipc_cohors_err(e))
+        })
+    }
+
+    if op == "counts" {
+        let res: Result<str, cohors_core.CohorsError> = std.sync.Shared.with_mutex(shared, { mut st =>
+            try {
+                let c = cohors_domain.counts(mut st.store)?
+                std.json.encode(c)
+            }
+        })
+        return .Some(match res {
+            .Ok(d) => ok_outcome(d)
+            .Err(e) => empty_outcome(ipc_cohors_err(e))
+        })
+    }
+
+    if op == "project.list" {
+        let res: Result<str, cohors_core.CohorsError> = std.sync.Shared.with_mutex(shared, { mut st =>
+            try {
+                let projs = cohors_domain.list_projects(mut st.store)?
+                std.json.encode(projs)
+            }
+        })
+        return .Some(match res {
+            .Ok(d) => ok_outcome(d)
+            .Err(e) => empty_outcome(ipc_cohors_err(e))
+        })
+    }
+
+    if op == "project.create" {
+        let parsed = match try std.json.decode<IpcProjectCreateFullParams>(req.params_json) {
+            .Ok(v) => v
+            .Err(_) => return .Some(empty_outcome(ipc_err_resp("invalid_input", "malformed project.create params")))
+        }
+        let res: Result<(str, Vec<(str, str, str)>), cohors_core.CohorsError> =
+            std.sync.Shared.with_mutex(shared, { mut st =>
+                try {
+                    let caller = make_caller(st, parsed.caller)
+                    let req_id = if parsed.request_id is .Some(r) { r } else { cohors_board_web.mint_random_token()? }
+                    let proj = cohors_domain.create_project(
+                        mut st.store,
+                        caller,
+                        cohors_domain.CreateProjectInput {
+                            name: parsed.name,
+                            prefix: parsed.prefix,
+                            color: parsed.color ?? "#6366f1",
+                            folder_id: parsed.folder_id,
+                        },
+                        req_id,
+                    )?
+                    st.commit_epoch += 1u64
+                    let frames = st.hub.broadcast_refresh(mut st.store)?
+                    (std.json.encode(proj), frames)
+                }
+            })
+        return .Some(match res {
+            .Ok((d, frames)) => ok_refresh_outcome(d, frames)
+            .Err(e) => empty_outcome(ipc_cohors_err(e))
+        })
+    }
+
+    if op == "project.rm" {
+        let parsed = match try std.json.decode<IpcProjectRmParams>(req.params_json) {
+            .Ok(v) => v
+            .Err(_) => return .Some(empty_outcome(ipc_err_resp("invalid_input", "malformed project.rm params")))
+        }
+        let res: Result<(str, Vec<(str, str, str)>), cohors_core.CohorsError> =
+            std.sync.Shared.with_mutex(shared, { mut st =>
+                try {
+                    let caller = make_caller(st, parsed.caller)
+                    let req_id = if parsed.request_id is .Some(r) { r } else { cohors_board_web.mint_random_token()? }
+                    let r = cohors_domain.delete_project(mut st.store, caller, parsed.prefix_or_id, parsed.reason, req_id)?
+                    st.commit_epoch += 1u64
+                    let frames = st.hub.broadcast_refresh(mut st.store)?
+                    (std.json.encode(r), frames)
+                }
+            })
+        return .Some(match res {
+            .Ok((d, frames)) => ok_refresh_outcome(d, frames)
+            .Err(e) => empty_outcome(ipc_cohors_err(e))
+        })
+    }
+
+    if op == "label.list" {
+        let parsed = match try std.json.decode<IpcLabelListParams>(req.params_json) {
+            .Ok(v) => v
+            .Err(_) => IpcLabelListParams {}
+        }
+        let res: Result<str, cohors_core.CohorsError> = std.sync.Shared.with_mutex(shared, { mut st =>
+            try {
+                let labels = cohors_domain.list_labels(mut st.store, parsed.project)?
+                std.json.encode(labels)
+            }
+        })
+        return .Some(match res {
+            .Ok(d) => ok_outcome(d)
+            .Err(e) => empty_outcome(ipc_cohors_err(e))
+        })
+    }
+
+    if op == "label.create" {
+        let parsed = match try std.json.decode<IpcLabelCreateParams>(req.params_json) {
+            .Ok(v) => v
+            .Err(_) => return .Some(empty_outcome(ipc_err_resp("invalid_input", "malformed label.create params")))
+        }
+        let res: Result<(str, Vec<(str, str, str)>), cohors_core.CohorsError> =
+            std.sync.Shared.with_mutex(shared, { mut st =>
+                try {
+                    let caller = make_caller(st, parsed.caller)
+                    let req_id = if parsed.request_id is .Some(r) { r } else { cohors_board_web.mint_random_token()? }
+                    let lbl = cohors_domain.create_label(
+                        mut st.store,
+                        caller,
+                        cohors_domain.CreateLabelInput {
+                            project: parsed.project,
+                            name: parsed.name,
+                            color: parsed.color ?? "#64748b",
+                        },
+                        req_id,
+                    )?
+                    st.commit_epoch += 1u64
+                    let frames = st.hub.broadcast_refresh(mut st.store)?
+                    (std.json.encode(lbl), frames)
+                }
+            })
+        return .Some(match res {
+            .Ok((d, frames)) => ok_refresh_outcome(d, frames)
+            .Err(e) => empty_outcome(ipc_cohors_err(e))
+        })
+    }
+
+    if op == "dux.status" {
+        let res: Result<str, cohors_core.CohorsError> = std.sync.Shared.with_mutex(shared, { mut st =>
+            try {
+                let status = cohors_domain.dux_status(mut st.store)?
+                std.json.encode(status)
+            }
+        })
+        return .Some(match res {
+            .Ok(d) => ok_outcome(d)
+            .Err(e) => empty_outcome(ipc_cohors_err(e))
+        })
+    }
+
+    if op == "dux.login" {
+        let parsed = match try std.json.decode<IpcDuxLoginParams>(req.params_json) {
+            .Ok(v) => v
+            .Err(_) => return .Some(empty_outcome(ipc_err_resp("invalid_input", "malformed dux.login params")))
+        }
+        let res: Result<str, cohors_core.CohorsError> = std.sync.Shared.with_mutex(shared, { mut st =>
+            try {
+                let host = parsed.host ?? st.host_id.clone()
+                let handle = cohors_domain.dux_login(mut st.store, parsed.thread_id, host, parsed.link, parsed.title)?
+                std.json.encode(handle)
+            }
+        })
+        return .Some(match res {
+            .Ok(d) => ok_outcome(d)
+            .Err(e) => empty_outcome(ipc_cohors_err(e))
+        })
+    }
+
+    if op == "dux.catch_up" {
+        let parsed = match try std.json.decode<IpcCallerOnlyParams>(req.params_json) {
+            .Ok(v) => v
+            .Err(_) => IpcCallerOnlyParams {}
+        }
+        let res: Result<str, cohors_core.CohorsError> = std.sync.Shared.with_mutex(shared, { mut st =>
+            try {
+                let caller = make_caller(st, parsed.caller)
+                let req_id = if parsed.request_id is .Some(r) { r } else { cohors_board_web.mint_random_token()? }
+                let cu = cohors_domain.dux_catch_up(mut st.store, caller, req_id)?
+                std.json.encode(cu)
+            }
+        })
+        return .Some(match res {
+            .Ok(d) => ok_outcome(d)
+            .Err(e) => empty_outcome(ipc_cohors_err(e))
+        })
+    }
+
+    if op == "dux.logout" {
+        let res: Result<str, cohors_core.CohorsError> = std.sync.Shared.with_mutex(shared, { mut st =>
+            try {
+                let removed = cohors_domain.dux_logout(mut st.store)?
+                "{\"logged_out\":$removed}"
+            }
+        })
+        return .Some(match res {
+            .Ok(d) => ok_outcome(d)
+            .Err(e) => empty_outcome(ipc_cohors_err(e))
+        })
+    }
+
+    if op == "dux.group" {
+        let gr = cohors_domain.group_workflow_threads()
+        return .Some(ok_outcome(std.json.encode(gr)))
+    }
+
+    if op == "run.start" {
+        let parsed = match try std.json.decode<IpcRunStartParams>(req.params_json) {
+            .Ok(v) => v
+            .Err(_) => return .Some(empty_outcome(ipc_err_resp("invalid_input", "malformed run.start params")))
+        }
+        let res: Result<(str, Vec<(str, str, str)>), cohors_core.CohorsError> =
+            std.sync.Shared.with_mutex(shared, { mut st =>
+                try {
+                    let caller = make_inbox_caller(st, parsed.caller)
+                    let req_id = if parsed.request_id is .Some(r) { r } else { cohors_board_web.mint_random_token()? }
+                    let host_id = parsed.host_id ?? st.host_id.clone()
+                    let task_id = match try cohors_replica.resolve_task_key(mut st.store, parsed.task_id) {
+                        .Ok(tid) => tid
+                        .Err(_) => parsed.task_id.clone()
+                    }
+                    let ws_id = parsed.workspace_id ?? "ws:$host_id:${parsed.repo_id}"
+                    cohors_domain.ensure_workspace(
+                        mut st.store,
+                        make_caller(st, parsed.caller),
+                        ws_id.clone(),
+                        host_id.clone(),
+                        .Some(parsed.repo_id.clone()),
+                        "ws-$req_id",
+                    )?
+                    let run = cohors_dux.enqueue_run(
+                        mut st.store,
+                        caller,
+                        cohors_dux.StartRunInput {
+                            request_id: req_id,
+                            task_id,
+                            repo_id: parsed.repo_id,
+                            host_id,
+                            epoch: parsed.epoch,
+                            workspace_id: ws_id,
+                            project_path: parsed.project_path,
+                            base_ref: parsed.base_ref,
+                            rigor: parsed.rigor,
+                            merge_approval: parsed.merge_approval,
+                            spec_text: parsed.spec_text,
+                            models_json: parsed.models_json,
+                            verify_cmd: parsed.verify_cmd,
+                            research_question: parsed.research_question,
+                            merge_target: parsed.merge_target,
+                            now_iso: now_iso.clone(),
+                        },
+                    )?
+                    st.commit_epoch += 1u64
+                    let frames = st.hub.broadcast_refresh(mut st.store)?
+                    (std.json.encode(run), frames)
+                }
+            })
+        return .Some(match res {
+            .Ok((d, frames)) => ok_refresh_outcome(d, frames)
+            .Err(e) => empty_outcome(ipc_cohors_err(e))
+        })
+    }
+
+    if op == "run.list" {
+        let res: Result<str, cohors_core.CohorsError> = std.sync.Shared.with_mutex(shared, { mut st =>
+            try {
+                let runs = cohors_dux.list_runs(mut st.store)?
+                std.json.encode(runs)
+            }
+        })
+        return .Some(match res {
+            .Ok(d) => ok_outcome(d)
+            .Err(e) => empty_outcome(ipc_cohors_err(e))
+        })
+    }
+
+    if op == "run.show" {
+        let parsed = match try std.json.decode<IpcRunIdParams>(req.params_json) {
+            .Ok(v) => v
+            .Err(_) => return .Some(empty_outcome(ipc_err_resp("invalid_input", "malformed run.show params")))
+        }
+        let res: Result<str, cohors_core.CohorsError> = std.sync.Shared.with_mutex(shared, { mut st =>
+            try {
+                let run = cohors_dux.get_run(mut st.store, parsed.run_id)?
+                std.json.encode(run)
+            }
+        })
+        return .Some(match res {
+            .Ok(d) => ok_outcome(d)
+            .Err(e) => empty_outcome(ipc_cohors_err(e))
+        })
+    }
+
+    if op == "inbox.list" {
+        let parsed = match try std.json.decode<IpcInboxListParams>(req.params_json) {
+            .Ok(v) => v
+            .Err(_) => IpcInboxListParams {}
+        }
+        let res: Result<str, cohors_core.CohorsError> = std.sync.Shared.with_mutex(shared, { mut st =>
+            try {
+                let items = cohors_rex_inbox.list_items(
+                    mut st.store,
+                    cohors_rex_inbox.ListInboxFilter {
+                        state: parsed.state,
+                        kind: parsed.kind,
+                        owner_id: parsed.owner_id,
+                        task_id: parsed.task_id,
+                        run_id: parsed.run_id,
+                    },
+                )?
+                std.json.encode(items)
+            }
+        })
+        return .Some(match res {
+            .Ok(d) => ok_outcome(d)
+            .Err(e) => empty_outcome(ipc_cohors_err(e))
+        })
+    }
+
+    if op == "inbox.show" {
+        let parsed = match try std.json.decode<IpcInboxShowParams>(req.params_json) {
+            .Ok(v) => v
+            .Err(_) => return .Some(empty_outcome(ipc_err_resp("invalid_input", "malformed inbox.show params")))
+        }
+        let res: Result<str, cohors_core.CohorsError> = std.sync.Shared.with_mutex(shared, { mut st =>
+            try {
+                let item = cohors_rex_inbox.get_item(mut st.store, parsed.item_id)?
+                std.json.encode(item)
+            }
+        })
+        return .Some(match res {
+            .Ok(d) => ok_outcome(d)
+            .Err(e) => empty_outcome(ipc_cohors_err(e))
+        })
+    }
+
+    if op == "feedback.status" {
+        let res: Result<str, cohors_core.CohorsError> = std.sync.Shared.with_mutex(shared, { mut st =>
+            try {
+                let fs = cohors_feedback.feedback_status(mut st.store, now_iso)?
+                std.json.encode(fs)
+            }
+        })
+        return .Some(match res {
+            .Ok(d) => ok_outcome(d)
+            .Err(e) => empty_outcome(ipc_cohors_err(e))
+        })
+    }
+
+    if op == "feedback.show" {
+        let parsed = match try std.json.decode<IpcFeedbackShowParams>(req.params_json) {
+            .Ok(v) => v
+            .Err(_) => return .Some(empty_outcome(ipc_err_resp("invalid_input", "malformed feedback.show params")))
+        }
+        let res: Result<str, cohors_core.CohorsError> = std.sync.Shared.with_mutex(shared, { mut st =>
+            try {
+                let orig = cohors_feedback.read_original(mut st.store, st.data_dir, parsed.task_key, now_iso)?
+                let text: Option<str> = if orig.record is .Some(rec) { .Some(rec.text.clone()) } else { .None }
+                let missing = orig.record is .None
+                std.json.encode(FeedbackShowReply {
+                    task_key: orig.task_key,
+                    message_id: orig.message_id,
+                    expired: orig.expired,
+                    missing,
+                    text,
+                })
+            }
+        })
+        return .Some(match res {
+            .Ok(d) => ok_outcome(d)
+            .Err(e) => empty_outcome(ipc_cohors_err(e))
+        })
+    }
+
+    if op == "config.onboarding.pending" {
+        let res: Result<str, cohors_core.CohorsError> = std.sync.Shared.with_mutex(shared, { mut st =>
+            try {
+                let pending = cohors_domain.onboarding_pending(mut st.store)?
+                std.json.encode(pending)
+            }
+        })
+        return .Some(match res {
+            .Ok(d) => ok_outcome(d)
+            .Err(e) => empty_outcome(ipc_cohors_err(e))
+        })
+    }
+
+    if op == "config.onboarding.clear" {
+        let parsed = match try std.json.decode<IpcOnboardingClearParams>(req.params_json) {
+            .Ok(v) => v
+            .Err(_) => IpcOnboardingClearParams {}
+        }
+        let res: Result<str, cohors_core.CohorsError> = std.sync.Shared.with_mutex(shared, { mut st =>
+            try {
+                let remaining = cohors_domain.onboarding_clear(mut st.store, parsed.scope)?
+                std.json.encode(remaining)
+            }
+        })
+        return .Some(match res {
+            .Ok(d) => ok_outcome(d)
+            .Err(e) => empty_outcome(ipc_cohors_err(e))
+        })
+    }
+
+    if op == "config.models" {
+        let res: Result<str, cohors_core.CohorsError> = std.sync.Shared.with_mutex(shared, { mut st =>
+            try {
+                let cfg = cohors_domain.load_config(mut st.store)?
+                let models = cohors_domain.resolve_models(cfg)
+                std.json.encode(models)
+            }
+        })
+        return .Some(match res {
+            .Ok(d) => ok_outcome(d)
+            .Err(e) => empty_outcome(ipc_cohors_err(e))
+        })
+    }
+
+    if op == "conflict.list" {
+        let res: Result<str, cohors_core.CohorsError> = std.sync.Shared.with_mutex(shared, { mut st =>
+            try {
+                let raw = cohors_domain.list_conflicts(mut st.store)?
+                let enriched = enrich_conflicts(mut st.store, raw)?
+                std.json.encode(enriched)
+            }
+        })
+        return .Some(match res {
+            .Ok(d) => ok_outcome(d)
+            .Err(e) => empty_outcome(ipc_cohors_err(e))
+        })
+    }
+
+    if op == "conflict.resolve" {
+        let parsed = match try std.json.decode<IpcConflictResolveParams>(req.params_json) {
+            .Ok(v) => v
+            .Err(_) => return .Some(empty_outcome(ipc_err_resp("invalid_input", "malformed conflict.resolve params")))
+        }
+        let res: Result<(str, Vec<(str, str, str)>), cohors_core.CohorsError> =
+            std.sync.Shared.with_mutex(shared, { mut st =>
+                try {
+                    let caller = make_caller(st, parsed.caller)
+                    let all = cohors_domain.list_conflicts(mut st.store)?
+                    // Resolve `parsed.id` against permanent entity_id or task key; refuse ambiguous lookups.
+                    let resolved_id = match try cohors_replica.resolve_task_key(mut st.store, parsed.id) {
+                        .Ok(tid) => tid
+                        .Err(e) => {
+                            if e is .Conflict {
+                                fail e
+                            }
+                            parsed.id.clone()
+                        }
+                    }
+                    let matches: Vec<cohors_replica.FieldConflict> = []
+                    for i in 0..all.len() {
+                        let .Some(c) = all.get_cloned(i) else { continue }
+                        if c.entity_id == resolved_id {
+                            if parsed.field is .Some(f) {
+                                if c.field == f {
+                                    matches.push(c)
+                                }
+                            } else {
+                                matches.push(c)
+                            }
+                        }
+                    }
+                    if matches.is_empty() {
+                        let reply = ConflictResolveReply {
+                            state: "refused",
+                            entity_id: resolved_id,
+                            field: parsed.field ?? "",
+                            request_id: parsed.request_id,
+                            reason: .Some("no matching conflict found"),
+                        }
+                        return .Ok((std.json.encode(reply), []))
+                    }
+                    if matches.len() > 1u64 {
+                        fail cohors_core.CohorsError.conflict("ambiguous conflict lookup for ${parsed.id}: specify --field")
+                    }
+                    let .Some(target) = matches.get_cloned(0u64) else {
+                        fail cohors_core.CohorsError.not_found("conflict", parsed.id)
+                    }
+                    match try cohors_domain.resolve_conflict(
+                        mut st.store,
+                        caller,
+                        target.kind,
+                        target.entity_id,
+                        target.field,
+                        parsed.heads,
+                        parsed.choice_json,
+                        parsed.request_id,
+                    ) {
+                        .Ok(rec) => {
+                            st.commit_epoch += 1u64
+                            let frames = st.hub.broadcast_refresh(mut st.store)?
+                            let reply = ConflictResolveReply {
+                                state: "accepted",
+                                entity_id: target.entity_id,
+                                field: target.field,
+                                request_id: parsed.request_id,
+                                change_id: .Some(rec.id),
+                                deduplicated: rec.deduplicated,
+                            }
+                            (std.json.encode(reply), frames)
+                        }
+                        .Err(e) => {
+                            let reply = ConflictResolveReply {
+                                state: "refused",
+                                entity_id: target.entity_id,
+                                field: target.field,
+                                request_id: parsed.request_id,
+                                reason: .Some(e.text()),
+                            }
+                            (std.json.encode(reply), [])
+                        }
+                    }
+                }
+            })
+        return .Some(match res {
+            .Ok((d, frames)) => ok_refresh_outcome(d, frames)
+            .Err(e) => empty_outcome(ipc_cohors_err(e))
+        })
+    }
+
+    if op == "peer.status" {
+        let res: Result<str, cohors_core.CohorsError> = std.sync.Shared.with_mutex(shared, { mut st =>
+            try {
+                let detail = build_peer_status_detail(mut st, now_iso)?
+                std.json.encode(detail)
+            }
+        })
+        return .Some(match res {
+            .Ok(d) => ok_outcome(d)
+            .Err(e) => empty_outcome(ipc_cohors_err(e))
+        })
+    }
+
+    if op == "peer.add" || op == "peer.remove" {
+        let parsed = match try std.json.decode<IpcPeerAdminParams>(req.params_json) {
+            .Ok(v) => v
+            .Err(_) => return .Some(empty_outcome(ipc_err_resp("invalid_input", "expected node_id and optional web")))
+        }
+        return .Some(std.sync.Shared.with_mutex(shared, { mut st =>
+            let evict: Vec<http.ConnId> = []
+            let result: Result<str, cohors_core.CohorsError> = try {
+                require_owner_admin(parsed.caller, op)?
+                if parsed.node_id.trim().is_empty() {
+                    fail cohors_core.CohorsError.invalid_input("node_id must not be empty")
+                }
+                if op == "peer.add" {
+                    cohors_peers.queue_add(mut st.store, cohors_peers.Enrollment {
+                        node_id: parsed.node_id,
+                        web: parsed.web,
+                    })?
+                    r#"{"state":"pending"}"#
+                } else {
+                    let _ = cohors_peers.remove(mut st.store, parsed.node_id)?
+                    st.commit_epoch += 1u64
+                    evict = revoke_node_sessions(mut st, parsed.node_id)
+                    r#"{"state":"revoked","warning":"Local copies remain. Revoke Tailscale and repository credentials separately."}"#
+                }
+            }
+            let resp = match result {
+                .Ok(data) => IpcResponse { ok: true, data_json: data }
+                .Err(err) => ipc_cohors_err(err)
+            }
+            IpcDispatchOutcome { resp, frames: [], notify_req: .None, evict_conns: evict }
+        }))
+    }
+
+    .None
+}
+
+/// Dispatches IPC operations that require daemon service layers (`T3Client`, `WorkerClient`, `TriageRunner`).
+priv fn dispatch_service_ipc_op(
+    shared: view std.sync.Shared<std.sync.Mutex<ServerState>>,
+    req: IpcRequest,
+    now_iso: str,
+) -> Option<IpcDispatchOutcome>
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.Env,
+        cohors_dux.T3Client,
+        cohors_feedback.WorkerClient,
+        cohors_feedback.TriageRunner,
+    } {
+    let op = req.op.trim()
+
+    if op == "run.cancel" {
+        let parsed = match try std.json.decode<IpcRunIdParams>(req.params_json) {
+            .Ok(v) => v
+            .Err(_) => return .Some(empty_outcome(ipc_err_resp("invalid_input", "malformed run.cancel params")))
+        }
+        let res: Result<(str, Vec<(str, str, str)>), cohors_core.CohorsError> =
+            std.sync.Shared.with_mutex(shared, { mut st =>
+                try {
+                    let caller = make_inbox_caller(st, parsed.caller)
+                    let run = cohors_dux.cancel_run(
+                        mut st.store,
+                        caller,
+                        parsed.run_id,
+                        parsed.reason ?? "canceled by CLI",
+                        now_iso,
+                    )?
+                    st.commit_epoch += 1u64
+                    let frames = st.hub.broadcast_refresh(mut st.store)?
+                    (std.json.encode(run), frames)
+                }
+            })
+        return .Some(match res {
+            .Ok((d, frames)) => ok_refresh_outcome(d, frames)
+            .Err(e) => empty_outcome(ipc_cohors_err(e))
+        })
+    }
+
+    if op == "feedback.pull" {
+        let parsed = match try std.json.decode<IpcFeedbackPullParams>(req.params_json) {
+            .Ok(v) => v
+            .Err(_) => IpcFeedbackPullParams {}
+        }
+        let now_epoch_s: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
+        let res: Result<(str, Vec<(str, str, str)>), cohors_core.CohorsError> =
+            std.sync.Shared.with_mutex(shared, { mut st =>
+                try {
+                    let env_path = parsed.env_path ?? cohors_feedback.default_config_env_path()
+                    let cfg = cohors_feedback.load_feedback_config(env_path)?
+                    let caller = make_caller(st, parsed.caller)
+                    let pr = cohors_feedback.pull_feedback(
+                        mut st.store,
+                        caller,
+                        cfg,
+                        st.data_dir,
+                        parsed.run_triage,
+                        now_iso,
+                        now_epoch_s,
+                    )?
+                    st.commit_epoch += 1u64
+                    let frames = st.hub.broadcast_refresh(mut st.store)?
+                    (std.json.encode(pr), frames)
+                }
+            })
+        return .Some(match res {
+            .Ok((d, frames)) => ok_refresh_outcome(d, frames)
+            .Err(e) => empty_outcome(ipc_cohors_err(e))
+        })
+    }
+
+    if op == "feedback.triage" {
+        let parsed = match try std.json.decode<IpcFeedbackTriageParams>(req.params_json) {
+            .Ok(v) => v
+            .Err(_) => return .Some(empty_outcome(ipc_err_resp("invalid_input", "malformed feedback.triage params")))
+        }
+        let res: Result<(str, Vec<(str, str, str)>), cohors_core.CohorsError> =
+            std.sync.Shared.with_mutex(shared, { mut st =>
+                try {
+                    let env_path = parsed.env_path ?? cohors_feedback.default_config_env_path()
+                    let cfg = cohors_feedback.load_feedback_config(env_path)?
+                    let caller = make_caller(st, parsed.caller)
+                    let triage_cfg = cfg.triage_cfg ?? cohors_feedback.TriageConfig {}
+                    let outcome = cohors_feedback.triage_task(
+                        mut st.store,
+                        caller,
+                        st.data_dir,
+                        parsed.task_key,
+                        triage_cfg,
+                        now_iso,
+                    )?
+                    st.commit_epoch += 1u64
+                    let frames = st.hub.broadcast_refresh(mut st.store)?
+                    (std.json.encode(outcome), frames)
+                }
+            })
+        return .Some(match res {
+            .Ok((d, frames)) => ok_refresh_outcome(d, frames)
+            .Err(e) => empty_outcome(ipc_cohors_err(e))
+        })
+    }
+
+    if op == "feedback.reply" {
+        let parsed = match try std.json.decode<IpcFeedbackReplyParams>(req.params_json) {
+            .Ok(v) => v
+            .Err(_) => return .Some(empty_outcome(ipc_err_resp("invalid_input", "malformed feedback.reply params")))
+        }
+        let res: Result<(str, Vec<(str, str, str)>), cohors_core.CohorsError> =
+            std.sync.Shared.with_mutex(shared, { mut st =>
+                try {
+                    let caller = make_caller(st, parsed.caller)
+                    let req_id = if parsed.request_id is .Some(r) { r } else { cohors_board_web.mint_random_token()? }
+                    let reply = cohors_feedback.reply_task(
+                        mut st.store,
+                        caller,
+                        cohors_feedback.ReplyTaskInput {
+                            data_dir: st.data_dir.clone(),
+                            task_key: parsed.task_key,
+                            raw_body: parsed.body,
+                            request_id: req_id,
+                            now_iso: now_iso.clone(),
+                        },
+                    )?
+                    st.commit_epoch += 1u64
+                    let frames = st.hub.broadcast_refresh(mut st.store)?
+                    (std.json.encode(reply), frames)
+                }
+            })
+        return .Some(match res {
+            .Ok((d, frames)) => ok_refresh_outcome(d, frames)
+            .Err(e) => empty_outcome(ipc_cohors_err(e))
+        })
+    }
+
+    .None
+}

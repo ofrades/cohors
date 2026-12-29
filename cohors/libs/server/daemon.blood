@@ -238,7 +238,7 @@ priv fn run_daemon_tick(
         cohors_rex_inbox.ReplyDelivery,
     } {
     // 1. Poll Unix control socket & wake inbox.wait waiters.
-    sched.ipc.poll_once(shared, cfg.enable_dbus, now_ms)
+    sched.ipc.poll_once_full(shared, cfg.enable_dbus, now_ms)
 
     // 2. Poll D-Bus desktop notification actions.
     if cfg.enable_dbus {

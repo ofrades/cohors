@@ -379,6 +379,7 @@ priv struct InboxAskParams {
     expected_head_sha: Option<str> = .None
     choices: Vec<str> = []
     expires_at: Option<str> = .None
+    caller: IpcCallerMeta = IpcCallerMeta {}
 }
 
 @derive(std.Json)
@@ -390,6 +391,7 @@ priv struct InboxResolveParams {
     note: Option<str> = .None
     expected_head_sha: Option<str> = .None
     actual_head_sha: Option<str> = .None
+    caller: IpcCallerMeta = IpcCallerMeta {}
 }
 
 @derive(std.Json)
@@ -435,9 +437,13 @@ priv fn dispatch_ipc_op(
     req: IpcRequest,
     now_ms: u64,
 ) -> IpcDispatchOutcome
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process } {
     let op = req.op.trim()
     let now_iso = cohors_domain.now_rfc3339()
+
+    if dispatch_extended_ipc_op(shared, req, now_iso) is .Some(ext_out) {
+        return ext_out
+    }
 
     if op == "health" || op == "status" {
         let data = std.sync.Shared.with_mutex(shared, { mut st =>
@@ -671,11 +677,11 @@ priv fn dispatch_ipc_op(
         let res: Result<(str, Vec<(str, str, str)>, Option<cohors_notify.NotifyRequest>), cohors_core.CohorsError> =
             std.sync.Shared.with_mutex(shared, { mut st =>
                 try {
-                    let principal = cohors_board_web.Principal.local(st.local_node_id, st.local_user_id)
+                    let caller = make_inbox_caller(st, parsed.caller)
                     let kind = cohors_core.InboxItemKind.parse(parsed.kind)?
                     let item = cohors_rex_inbox.create_item(
                         mut st.store,
-                        principal.to_inbox_caller(),
+                        caller,
                         cohors_rex_inbox.CreateInboxItemInput {
                             owner_id: st.local_node_id.clone(),
                             generation: 1i64,
@@ -753,7 +759,8 @@ priv fn dispatch_ipc_op(
         let res: Result<(str, Vec<(str, str, str)>), cohors_core.CohorsError> =
             std.sync.Shared.with_mutex(shared, { mut st =>
                 try {
-                    let principal = cohors_board_web.Principal.local(st.local_node_id, st.local_user_id)
+                    require_owner_admin(parsed.caller, "inbox.resolve")?
+                    let caller = make_inbox_caller(st, parsed.caller)
                     let gen = if parsed.generation is .Some(g) {
                         g
                     } else {
@@ -762,7 +769,7 @@ priv fn dispatch_ipc_op(
                     }
                     let outcome = cohors_rex_inbox.resolve_item(
                         mut st.store,
-                        principal.to_inbox_caller(),
+                        caller,
                         cohors_rex_inbox.ResolveInput {
                             request_id: parsed.request_id,
                             item_id: parsed.item_id,
@@ -876,7 +883,49 @@ pub fn IpcServer.poll_once(
     shared: view std.sync.Shared<std.sync.Mutex<ServerState>>,
     enable_dbus: bool,
     now_ms: u64,
-) needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, http.SseHub, cohors_notify.DesktopNotifier } {
+) needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, http.SseHub, cohors_notify.DesktopNotifier } {
+    srv.poll_once_with(shared, enable_dbus, now_ms, { req =>
+        dispatch_ipc_op(shared, req, now_ms)
+    })
+}
+
+/// Full daemon poll including service-layered ops (`run.cancel`, `feedback.pull/triage/reply`).
+pub fn IpcServer.poll_once_full(
+    mut srv: IpcServer,
+    shared: view std.sync.Shared<std.sync.Mutex<ServerState>>,
+    enable_dbus: bool,
+    now_ms: u64,
+) needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Env,
+    std.sys.Process,
+    http.SseHub,
+    cohors_notify.DesktopNotifier,
+    cohors_dux.T3Client,
+    cohors_feedback.WorkerClient,
+    cohors_feedback.TriageRunner,
+} {
+    let now_iso = cohors_domain.now_rfc3339()
+    srv.poll_once_with(shared, enable_dbus, now_ms, { req =>
+        if dispatch_service_ipc_op(shared, req, now_iso) is .Some(out) {
+            out
+        } else {
+            dispatch_ipc_op(shared, req, now_ms)
+        }
+    })
+}
+
+priv fn IpcServer.poll_once_with(
+    mut srv: IpcServer,
+    shared: view std.sync.Shared<std.sync.Mutex<ServerState>>,
+    enable_dbus: bool,
+    now_ms: u64,
+    dispatch: (IpcRequest) -> IpcDispatchOutcome from { dispatch },
+) needs { std.sys.Unix, std.sys.Net, std.sys.Fs, http.SseHub, cohors_notify.DesktopNotifier } {
     // 1. Accept pending clients up to IPC_MAX_CLIENTS.
     while srv.clients.len() < IPC_MAX_CLIENTS {
         let acc = try std.sys.Unix.accept(srv.listen_fd)
@@ -1047,7 +1096,7 @@ pub fn IpcServer.poll_once(
         }
 
         // Dispatch standard IPC op.
-        let outcome = dispatch_ipc_op(shared, parsed_req, now_ms)
+        let outcome = dispatch(parsed_req)
         if enable_dbus {
             if outcome.notify_req is .Some(nreq) {
                 match try cohors_notify.DesktopNotifier.send(nreq) {
@@ -1172,6 +1221,13 @@ pub fn BootstrapServer.open(data_dir: str, sock_path: str) -> BootstrapServer
         fail cohors_core.CohorsError.storage("failed to create data_dir $data_dir: ${e.kind}")
     }
     let db_path = "$data_dir/cohors.sqlite3"
+    let db_exists = match try std.sys.Fs.exists(db_path) {
+        .Ok(b) => b
+        .Err(e) => fail cohors_core.CohorsError.storage("failed to check $db_path: ${e.kind}")
+    }
+    if db_exists {
+        fail cohors_core.CohorsError.guard_denied("bootstrap mode refuses existing database at $db_path")
+    }
     let store = cohors_store.Store.open(db_path)?
     let empty_check: Result<bool, cohors_core.CohorsError> = try {
         let changes_n = store.scalar_i64("SELECT COUNT(*) FROM change_log")? ?? 0i64
@@ -1223,7 +1279,7 @@ pub fn BootstrapServer.open(data_dir: str, sock_path: str) -> BootstrapServer
 
 /// Serves one blocking bootstrap RPC request on `sock_path` and returns `true` if finalized.
 pub fn BootstrapServer.serve_one(mut srv: BootstrapServer) -> bool
-    needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock }
+    needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { cohors_core.CohorsError } {
     let cli_fd = match try std.sys.Unix.accept(srv.listen_fd) {
         .Ok(fd) => fd
@@ -1276,7 +1332,10 @@ pub fn BootstrapServer.serve_one(mut srv: BootstrapServer) -> bool
 }
 
 priv fn handle_bootstrap_op(mut srv: BootstrapServer, req: IpcRequest) -> IpcResponse
-    needs { std.sys.Fs, std.sys.Clock } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if handle_extended_bootstrap_op(mut srv, req) is .Some(ext_resp) {
+        return ext_resp
+    }
     let op = req.op.trim()
     if op == "bootstrap.batch" {
         let parsed = match try std.json.decode<BootstrapBatchParams>(req.params_json) {
@@ -1323,7 +1382,11 @@ priv fn handle_bootstrap_op(mut srv: BootstrapServer, req: IpcRequest) -> IpcRes
         }
     }
     if op == "bootstrap.finalize" {
-        return match try cohors_replica.meta_set(mut srv.store, "bootstrap.finalized", "1") {
+        let fin_res: Result<(), cohors_core.CohorsError> = try {
+            cohors_replica.meta_set(mut srv.store, "bootstrap.finalized", "1")?
+            srv.store.checkpoint()?
+        }
+        return match fin_res {
             .Ok(_) => {
                 srv.finalized = true
                 IpcResponse { ok: true, data_json: r#"{"finalized":true}"# }

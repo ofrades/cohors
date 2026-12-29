@@ -120,7 +120,11 @@ pub struct CommentAddPayload {
     pub thread_host: Option<str> = .None
     pub thread_id: Option<str> = .None
     pub body: str
+    pub notified_count: i64 = 0
     pub created_at: str
+    pub delivered_at: Option<str> = .None
+    pub delivered_to: Option<str> = .None
+    pub delivery_note: Option<str> = .None
     pub seq: Option<i64> = .None
     pub citations: Vec<CitationRefPayload> = []
 }
@@ -1089,7 +1093,7 @@ pub fn apply_change_to_projection(
             INSERT INTO comments(
                 id, task_id, kind, author_name, role_name, thread_host, thread_id,
                 body, notified_count, created_at, delivered_at, delivered_to, delivery_note, seq
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, NULL, NULL, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 bsqlite.OwnedVal.text(entity_id),
@@ -1100,7 +1104,11 @@ pub fn apply_change_to_projection(
                 opt_text(p.thread_host),
                 opt_text(p.thread_id),
                 bsqlite.OwnedVal.text(p.body),
+                bsqlite.OwnedVal.Int(p.notified_count),
                 bsqlite.OwnedVal.text(p.created_at),
+                opt_text(p.delivered_at),
+                opt_text(p.delivered_to),
+                opt_text(p.delivery_note),
                 opt_i64(p.seq),
             ],
         )?

@@ -1,0 +1,300 @@
+namespace cohors_server
+
+// Extended isolated bootstrap service RPCs for the throwaway one-time legacy importer
+// (`tools/import_legacy/`). The service alone creates and opens `cohors.sqlite3`;
+// the importer is strictly an IPC client over the private `0600` Unix socket.
+
+@derive(std.Json)
+pub struct BootstrapInitDesktopParams {
+    pub cluster_id: str
+    pub node_id: str
+    pub user_id: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BootstrapInitDesktopReply {
+    pub cluster_id: str
+    pub node_id: str
+    pub origin: str
+}
+
+@derive(std.Json)
+pub struct BootstrapRecordParams {
+    pub kind: str
+    pub entity_id: str
+    pub payload_json: str
+    pub request_id: str
+}
+
+@derive(std.Json)
+pub struct BootstrapSetMetaParams {
+    pub key: str
+    pub value: str
+}
+
+@derive(std.Json)
+pub struct BootstrapSaveFeedbackParams {
+    pub msg: cohors_feedback.WorkerMessage
+}
+
+@derive(std.Json)
+pub struct BootstrapDumpTableParams {
+    pub table: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BootstrapDumpTableReply {
+    pub table: str
+    pub count: i64
+    pub rows: Vec<str>
+}
+
+@derive(std.Json)
+pub struct BootstrapBlobVerifyParams {
+    pub digest: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BootstrapBlobVerifyReply {
+    pub digest: str
+    pub state: str
+    pub size_bytes: i64
+    pub actual_sha256: str
+}
+
+priv fn cell_to_json_text(rows: bsqlite.RowSet, row_i: u64, col_i: u64) -> str {
+    let .Some(v) = rows.cell(row_i, col_i) else { return "null" }
+    if v.as_str() is .Some(t) {
+        return std.json.encode(t)
+    }
+    if v.as_i64() is .Some(n) {
+        return "$n"
+    }
+    if v.as_f64() is .Some(f) {
+        return "$f"
+    }
+    "null"
+}
+
+priv fn dump_table_rows_json(mut store: cohors_store.Store, table: str) -> BootstrapDumpTableReply
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let sql = if table == "folders" {
+        "SELECT id, name, parent_folder_id, created_at FROM folders ORDER BY id"
+    } else if table == "projects" {
+        "SELECT id, name, prefix, next_task_number, color, folder_id, created_at FROM projects ORDER BY id"
+    } else if table == "tasks" {
+        "SELECT id, project_id, home_id, workspace_id, number, title, description, status, priority, due_date, parent_task_id, position, created_at, updated_at FROM tasks ORDER BY id"
+    } else if table == "labels" {
+        "SELECT id, project_id, name, color FROM labels ORDER BY id"
+    } else if table == "task_labels" {
+        "SELECT task_id, label_id FROM task_labels ORDER BY task_id, label_id"
+    } else if table == "comments" {
+        "SELECT id, task_id, kind, author_name, role_name, thread_host, thread_id, body, notified_count, created_at, delivered_at, delivered_to, delivery_note, seq FROM comments ORDER BY id"
+    } else if table == "attachments" {
+        "SELECT id, task_id, comment_id, file_name, mime, size_bytes, digest, blob_path, is_image, created_at FROM attachments ORDER BY id"
+    } else if table == "task_threads" {
+        "SELECT id, task_id, host_id, workspace_id, thread_id, role_name, title, live_status, attached_at, updated_at FROM task_threads ORDER BY id"
+    } else if table == "handoff_notices" {
+        "SELECT id, task_id, event, author_name, message, created_at, delivered_at, delivered_to, delivery_note FROM handoff_notices ORDER BY id"
+    } else if table == "kv_meta" {
+        "SELECT key, value FROM kv_meta WHERE key LIKE 'import.%' OR key LIKE 'domain.%' ORDER BY key"
+    } else if table == "config_values" {
+        "SELECT key, value_json FROM config_values ORDER BY key"
+    } else {
+        fail cohors_core.CohorsError.invalid_input("unsupported bootstrap dump table: $table")
+    }
+
+    let ncols: u64 = if table == "folders" { 4u64 }
+        else if table == "projects" { 7u64 }
+        else if table == "tasks" { 14u64 }
+        else if table == "labels" { 4u64 }
+        else if table == "task_labels" { 2u64 }
+        else if table == "comments" { 14u64 }
+        else if table == "attachments" { 10u64 }
+        else if table == "task_threads" { 10u64 }
+        else if table == "handoff_notices" { 9u64 }
+        else { 2u64 }
+
+    let rs = store.query(sql)?
+    let out: Vec<str> = []
+    for r in 0..rs.len() {
+        let buf = std.bytes.Bytes.with_capacity(128u64)
+        buf.push_byte('[')
+        for c in 0..ncols {
+            if c > 0u64 {
+                buf.push_byte(',')
+            }
+            buf.push_str(cell_to_json_text(rs, r, c))
+        }
+        buf.push_byte(']')
+        let row_s = match try buf.to_str() {
+            .Ok(s) => s
+            .Err(_) => "[]"
+        }
+        out.push(row_s)
+    }
+    BootstrapDumpTableReply {
+        table: table.clone(),
+        count: out.len().to_i64(),
+        rows: out,
+    }
+}
+
+priv fn handle_extended_bootstrap_op(mut srv: BootstrapServer, req: IpcRequest) -> Option<IpcResponse>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let op = req.op.trim()
+
+    if op == "bootstrap.init_desktop" {
+        let parsed = match try std.json.decode<BootstrapInitDesktopParams>(req.params_json) {
+            .Ok(p) => p
+            .Err(_) => return .Some(ipc_err_resp("invalid_input", "malformed bootstrap.init_desktop params"))
+        }
+        let res: Result<BootstrapInitDesktopReply, cohors_core.CohorsError> = try {
+            let (ident, seed, _sm) = cohors_replica.init_authority_replica(
+                mut srv.store,
+                parsed.cluster_id,
+                parsed.node_id,
+                parsed.user_id,
+            )?
+            cohors_replica.save_private_key("${srv.store.path}.authority", seed.view_of())?
+            BootstrapInitDesktopReply {
+                cluster_id: ident.cluster_id,
+                node_id: ident.node_id,
+                origin: ident.origin,
+            }
+        }
+        return .Some(match res {
+            .Ok(r) => IpcResponse { ok: true, data_json: std.json.encode(r) }
+            .Err(e) => ipc_cohors_err(e)
+        })
+    }
+
+    if op == "bootstrap.record" {
+        let parsed = match try std.json.decode<BootstrapRecordParams>(req.params_json) {
+            .Ok(p) => p
+            .Err(_) => return .Some(ipc_err_resp("invalid_input", "malformed bootstrap.record params"))
+        }
+        let res: Result<cohors_replica.RecordResult, cohors_core.CohorsError> = try {
+            let ident = cohors_replica.local_identity(mut srv.store)?
+            let actor = cohors_replica.Actor {
+                node_id: ident.node_id,
+                user_id: "rex",
+                is_owner: true,
+                thread_id: .None,
+            }
+            cohors_replica.record(
+                mut srv.store,
+                cohors_replica.Mutation {
+                    kind: parsed.kind,
+                    entity_id: parsed.entity_id,
+                    payload_json: parsed.payload_json,
+                },
+                cohors_replica.Observed.empty(),
+                actor,
+                parsed.request_id,
+            )?
+        }
+        return .Some(match res {
+            .Ok(r) => IpcResponse { ok: true, data_json: std.json.encode(r) }
+            .Err(e) => ipc_cohors_err(e)
+        })
+    }
+
+    if op == "bootstrap.set_meta" {
+        let parsed = match try std.json.decode<BootstrapSetMetaParams>(req.params_json) {
+            .Ok(p) => p
+            .Err(_) => return .Some(ipc_err_resp("invalid_input", "malformed bootstrap.set_meta params"))
+        }
+        return .Some(match try cohors_replica.meta_set(mut srv.store, parsed.key, parsed.value) {
+            .Ok(_) => IpcResponse { ok: true, data_json: r#"{"ok":true}"# }
+            .Err(e) => ipc_cohors_err(e)
+        })
+    }
+
+    if op == "bootstrap.save_feedback_original" {
+        let parsed = match try std.json.decode<BootstrapSaveFeedbackParams>(req.params_json) {
+            .Ok(p) => p
+            .Err(_) => return .Some(ipc_err_resp("invalid_input", "malformed bootstrap.save_feedback_original params"))
+        }
+        let data_dir = cohors_replica.data_dir_of(srv.store.path)
+        return .Some(match try cohors_feedback.save_local_original(data_dir, parsed.msg) {
+            .Ok(path) => IpcResponse { ok: true, data_json: "{\"path\":${std.json.encode(path)}}" }
+            .Err(e) => ipc_cohors_err(e)
+        })
+    }
+
+    if op == "bootstrap.dump_table" {
+        let parsed = match try std.json.decode<BootstrapDumpTableParams>(req.params_json) {
+            .Ok(p) => p
+            .Err(_) => return .Some(ipc_err_resp("invalid_input", "malformed bootstrap.dump_table params"))
+        }
+        return .Some(match try dump_table_rows_json(mut srv.store, parsed.table) {
+            .Ok(rep) => IpcResponse { ok: true, data_json: std.json.encode(rep) }
+            .Err(e) => ipc_cohors_err(e)
+        })
+    }
+
+    if op == "bootstrap.blob_verify" {
+        let parsed = match try std.json.decode<BootstrapBlobVerifyParams>(req.params_json) {
+            .Ok(p) => p
+            .Err(_) => return .Some(ipc_err_resp("invalid_input", "malformed bootstrap.blob_verify params"))
+        }
+        let res: Result<BootstrapBlobVerifyReply, cohors_core.CohorsError> = try {
+            let .Some(st) = cohors_replica.blob_status(mut srv.store, parsed.digest)? else {
+                fail cohors_core.CohorsError.not_found("blob", parsed.digest)
+            }
+            let blob_path = cohors_replica.final_blob_path(srv.store.path, parsed.digest)?
+            let raw = match try std.sys.Fs.read(blob_path) {
+                .Ok(b) => b
+                .Err(e) => fail cohors_core.CohorsError.storage("cannot read blob $blob_path: ${e.kind}")
+            }
+            let actual_sha = cohors_replica.sha256_hex(raw.view_of())
+            BootstrapBlobVerifyReply {
+                digest: st.digest,
+                state: st.state,
+                size_bytes: raw.len().to_i64(),
+                actual_sha256: actual_sha,
+            }
+        }
+        return .Some(match res {
+            .Ok(rep) => IpcResponse { ok: true, data_json: std.json.encode(rep) }
+            .Err(e) => ipc_cohors_err(e)
+        })
+    }
+
+    .None
+}
+
+/// Runs the isolated `0600` bootstrap service (`cohors serve --bootstrap --data-dir DIR`)
+/// until `bootstrap.finalize` completes cleanly. No HTTP, no peer sync, no effects, no live unit.
+pub fn run_bootstrap_daemon(data_dir: str, runtime_dir: str) -> u8
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if (try std.sys.Fs.make_dir_all(runtime_dir)) is .Err(e) {
+        std.sys.Stdio.eprintln("cohors bootstrap error: cannot create runtime_dir $runtime_dir: ${e.kind}")
+        return 1u8
+    }
+    let sock_path = "$runtime_dir/ctl.sock"
+    let srv = match try BootstrapServer.open(data_dir, sock_path) {
+        .Ok(s) => s
+        .Err(e) => {
+            std.sys.Stdio.eprintln("cohors bootstrap error: ${e.text()}")
+            return 1u8
+        }
+    }
+    defer srv.close()
+
+    loop {
+        match try srv.serve_one() {
+            .Ok(finalized) => {
+                if finalized {
+                    return 0u8
+                }
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("cohors bootstrap error: ${e.text()}")
+                return 1u8
+            }
+        }
+    }
+}

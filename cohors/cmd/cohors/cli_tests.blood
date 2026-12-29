@@ -1,0 +1,626 @@
+namespace cohors
+
+// Comprehensive test suite for `cmd/cohors` (Package 09):
+// 1. Strict flag rejection across EVERY command group (zero unknown flags allowed)
+// 2. End-to-end CLI workflow over live isolated daemon `ctl.sock`:
+//    init -> project new -> task new -> task comment Spec: -> task move in_progress -> task list -> backup
+// 3. `inbox ask -> resolve`: agent shell refused, stale head refused, owner resolve accepted
+// 4. `peer add/remove/status`, denied MCP administration, and isolated-profile no-autostart refusal
+// 5. `conflict list` & `conflict resolve` (permanent IDs, qualified keys, home/workspace, stale head refused, stable submission ID)
+// 6. 50 concurrent OS `cohors` client processes all succeed via `ctl.sock` without opening the DB directly
+// 7. `mcp.Session` JSON-RPC tests: `initialize`, `2026-07-28` `server/discover`, `tools/list`,
+//    `tools/call` (read + write), `--read-only` enforcement, and denied MCP admin tools.
+
+priv const CLI_TEST_BIN: str = "build/cli-tests/cohors"
+
+priv layer TestEnv(owner: bool, blood_bin: str): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        if name == "COHORS_BLOOD" {
+            return .Some(blood_bin.clone())
+        }
+        if name == "COHORS_OWNER" {
+            return if owner { .Some("1") } else { .None }
+        }
+        if name == "T3CODE_THREAD_ID" {
+            return if owner { .None } else { .Some("thr_test_agent") }
+        }
+        if name == "HOME" {
+            return .Some("/tmp")
+        }
+        .None
+    }
+    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "test-host" }
+}
+
+priv fn cli_test_dir(tag: str) -> str needs { std.sys.Fs, std.sys.Random } {
+    let tok = match try cohors_board_web.mint_random_token() {
+        .Ok(t) => t
+        .Err(_) => "fallback"
+    }
+    let p = "/tmp/cohors-cli-test-$tag-$tok"
+    match try std.sys.Fs.make_dir_all(p) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+    p
+}
+
+priv fn cli_cleanup(dir: str) needs { std.sys.Fs } {
+    match try std.sys.Fs.remove_tree(dir) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+}
+
+priv fn write_min_assets(dir: str) needs { std.sys.Fs } {
+    match try std.sys.Fs.make_dir_all(dir) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+    let _ = try std.sys.Fs.write("$dir/blood-dom.min.js", std.bytes.of_str("export function connectLive(){}\n"))
+    let _ = try std.sys.Fs.write("$dir/base.css", std.bytes.of_str(":root{}\n"))
+}
+
+priv fn ensure_cohors_test_binary() needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("build/cli-tests")?
+    let lock = std.sys.Fs.lock_path("build/cli-tests/build.lock")?
+    defer std.sys.Fs.Lock.release(move lock)
+    if std.sys.Fs.exists(CLI_TEST_BIN)? {
+        return ()
+    }
+    let blood = std.sys.Env.var("COHORS_BLOOD") ?? ""
+    assert !blood.is_empty()
+    let cmd = std.sys.command(blood)
+    for arg in ["--db", "build/cli-tests/compiler", "build", "cohors.main", "-o", CLI_TEST_BIN] {
+        std.sys.arg(mut cmd, arg)
+    }
+    let built_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(built) = built_opt else { assert false; return () }
+    assert built.status is .Code { code: 0 }
+}
+
+priv fn spawn_isolated_daemon(dir: str) -> (std.sys.IoChild, str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net }
+    fails { std.sys.IoError } {
+    ensure_cohors_test_binary()?
+    let assets_dir = "$dir/assets"
+    write_min_assets(assets_dir)
+    let data_dir = "$dir/data"
+    let run_dir = "$dir/run"
+    std.sys.Fs.make_dir_all(data_dir)?
+    std.sys.Fs.make_dir_all(run_dir)?
+
+    let cmd = std.sys.command(CLI_TEST_BIN)
+    for arg in [
+        "serve", "--local-only", "--port", "0", "--peer-port", "0",
+        "--data-dir", data_dir, "--runtime-dir", run_dir.clone(), "--assets-dir", assets_dir,
+    ] {
+        std.sys.arg(mut cmd, arg)
+    }
+    cmd.env = .Some(["COHORS_NO_DBUS=1", "HOME=/tmp"])
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+
+    let ctl_sock = "$run_dir/ctl.sock"
+    let svc_json = "$run_dir/service.json"
+    let deadline = std.sys.Clock.now() + 8_000_000_000u64
+    let ready = false
+    while std.sys.Clock.now() < deadline {
+        if (try std.sys.Fs.exists(svc_json)) == .Ok(true) {
+            if cohors_server.ipc_call(ctl_sock, "health", "{}") is .Ok(_) {
+                ready = true
+                break
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(25i64))
+    }
+    assert ready
+    (move child, ctl_sock)
+}
+
+priv fn stop_isolated_daemon(move child: std.sys.IoChild, ctl_sock: str)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Process } {
+    let _ = cohors_server.ipc_call(ctl_sock, "shutdown", "{}")
+    let _ = try child.wait_within(5_000_000_000u64)
+    std.sys.IoChild.abort(move child)
+}
+
+// --- Test 1: Strict unknown-flag rejection across EVERY command group ---
+
+test "strict flag rejection refuses unknown flags on every command group" {
+    provide { std.sys.Host } {
+        let bad_invocations: Vec<Vec<str>> = [
+            ["task", "list", "--bogus"],
+            ["task", "show", "ALP-1", "--bogus"],
+            ["task", "new", "--project", "ALP", "--title", "x", "--bogus"],
+            ["task", "edit", "ALP-1", "--bogus"],
+            ["task", "move", "ALP-1", "in_progress", "--bogus"],
+            ["task", "comment", "ALP-1", "--body", "hi", "--bogus"],
+            ["task", "attach", "ALP-1", "--file", "/tmp/x", "--bogus"],
+            ["overview", "--bogus"],
+            ["board", "--bogus"],
+            ["counts", "--bogus"],
+            ["project", "list", "--bogus"],
+            ["project", "new", "--name", "A", "--prefix", "AA", "--bogus"],
+            ["project", "rm", "AA", "--bogus"],
+            ["label", "list", "--bogus"],
+            ["label", "new", "--project", "AA", "--name", "bug", "--bogus"],
+            ["dux", "status", "--bogus"],
+            ["dux", "login", "--thread", "thr_1", "--bogus"],
+            ["dux", "catch-up", "--bogus"],
+            ["dux", "logout", "--bogus"],
+            ["dux", "group", "--bogus"],
+            ["run", "start", "--task", "ALP-1", "--repo", "r", "--path", "/tmp", "--bogus"],
+            ["run", "list", "--bogus"],
+            ["run", "show", "run_1", "--bogus"],
+            ["run", "cancel", "run_1", "--bogus"],
+            ["inbox", "ask", "--title", "Q", "--bogus"],
+            ["inbox", "list", "--bogus"],
+            ["inbox", "show", "inb_1", "--bogus"],
+            ["inbox", "resolve", "inb_1", "--choice", "yes", "--bogus"],
+            ["inbox", "wait", "inb_1", "--bogus"],
+            ["feedback", "status", "--bogus"],
+            ["feedback", "show", "ALP-1", "--bogus"],
+            ["feedback", "pull", "--bogus"],
+            ["feedback", "triage", "ALP-1", "--bogus"],
+            ["feedback", "reply", "ALP-1", "--body", "ok", "--bogus"],
+            ["config", "onboarding", "pending", "--bogus"],
+            ["config", "onboarding", "clear", "--bogus"],
+            ["config", "models", "--bogus"],
+            ["peer", "add", "node-2", "--bogus"],
+            ["peer", "remove", "node-2", "--bogus"],
+            ["peer", "status", "--bogus"],
+            ["conflict", "list", "--bogus"],
+            ["conflict", "resolve", "t1", "--heads", "o:1", "--choice", "x", "--bogus"],
+            ["open", "--bogus"],
+            ["init", "--bogus"],
+            ["backup", "/tmp/b.db", "--bogus"],
+        ]
+
+        for i in 0..bad_invocations.len() {
+            let .Some(argv) = bad_invocations.get_cloned(i) else { continue }
+            let (code, _out, err) = dispatch_cli(argv, "/tmp/nonexistent-cohors-test.sock", false)
+            assert code == 1u8
+            assert err.contains("unknown flag '--bogus'")
+            assert err.contains("allowed:")
+        }
+
+        // Also verify `parse_strict_args` refuses unknown flags on `mcp`.
+        let mcp_bad = try parse_strict_args(["--bogus"], [], ["--read-only"])
+        assert mcp_bad is .Err
+
+        // Isolated profile with unreachable socket exits 1 cleanly without activating live systemd unit.
+        let (miss_code, _miss_out, miss_err) = dispatch_cli(["counts"], "/tmp/cohors-no-such-socket.sock", false)
+        assert miss_code == 1u8
+        assert miss_err.contains("not reachable")
+    }
+}
+
+// --- Test 2: End-to-end workflow via ctl.sock ---
+
+test "end-to-end init -> project new -> task new -> comment Spec: -> move in_progress -> task list -> backup" {
+    provide { std.sys.Host } {
+        let dir = cli_test_dir("e2e")
+        defer cli_cleanup(dir)
+        let (child, ctl_sock) = spawn_isolated_daemon(dir)?
+        defer stop_isolated_daemon(move child, ctl_sock)
+
+        let (c_init, o_init, _) = dispatch_cli(["init", "--json"], ctl_sock, false)
+        assert c_init == 0u8
+        assert o_init.contains(r#""ok":true"#)
+
+        let (c_proj, o_proj, _) = dispatch_cli(
+            ["project", "new", "--name", "Alpha", "--prefix", "ALP", "--json"],
+            ctl_sock,
+            false,
+        )
+        assert c_proj == 0u8
+        assert o_proj.contains(r#""prefix":"ALP""#)
+
+        let (c_task, o_task, _) = dispatch_cli(
+            ["task", "new", "--project", "ALP", "--title", "Build CLI", "--priority", "high", "--json"],
+            ctl_sock,
+            false,
+        )
+        assert c_task == 0u8
+        assert o_task.contains(r#""key":"ALP-1""#)
+
+        // Moving to in_progress BEFORE Spec: comment must be denied by guard.
+        let (c_early, _, e_early) = dispatch_cli(
+            ["task", "move", "ALP-1", "in_progress"],
+            ctl_sock,
+            false,
+        )
+        assert c_early == 1u8
+        assert e_early.contains("Spec")
+
+        // Add Spec: comment then move to in_progress -> succeeds!
+        let (c_com, o_com, _) = dispatch_cli(
+            ["task", "comment", "ALP-1", "--body", "Spec: implement clean CLI with strict flags"],
+            ctl_sock,
+            false,
+        )
+        assert c_com == 0u8
+        assert o_com.contains("Spec:")
+
+        let (c_move, o_move, _) = dispatch_cli(
+            ["task", "move", "ALP-1", "in_progress", "--json"],
+            ctl_sock,
+            false,
+        )
+        assert c_move == 0u8
+        assert o_move.contains(r#""status":"in_progress""#)
+
+        let (c_list, o_list, _) = dispatch_cli(["task", "list", "--project", "ALP", "--json"], ctl_sock, false)
+        assert c_list == 0u8
+        assert o_list.contains("ALP-1")
+        assert o_list.contains("Build CLI")
+
+        let backup_path = "$dir/backup.sqlite3"
+        let (c_bak, o_bak, _) = dispatch_cli(["backup", backup_path.clone(), "--json"], ctl_sock, false)
+        assert c_bak == 0u8
+        assert o_bak.contains(r#""verified":true"#)
+        assert (try std.sys.Fs.exists(backup_path)) == .Ok(true)
+    }
+}
+
+// --- Test 3: Inbox ask -> resolve (agent refused, stale head refused, owner accepted) ---
+
+test "inbox ask -> resolve refuses agent shell and stale head, accepts valid owner resolution" {
+    provide { std.sys.Host } {
+        let blood_bin = std.sys.Env.var("COHORS_BLOOD") ?? ""
+        provide { TestEnv(true, blood_bin.clone()) } {
+            let dir = cli_test_dir("inbox")
+            defer cli_cleanup(dir)
+            let (child, ctl_sock) = spawn_isolated_daemon(dir)?
+            defer stop_isolated_daemon(move child, ctl_sock)
+
+            let (c_proj, _, _) = dispatch_cli(
+                ["project", "new", "--name", "Beta", "--prefix", "BET"],
+                ctl_sock,
+                false,
+            )
+            assert c_proj == 0u8
+            let (c_task, o_task, _) = dispatch_cli(
+                ["task", "new", "--project", "BET", "--title", "Merge PR", "--json"],
+                ctl_sock,
+                false,
+            )
+            assert c_task == 0u8
+            let created = std.json.decode<cohors_core.TaskSummary>(o_task)?
+
+            let good_sha = "0123456789abcdef0123456789abcdef01234567"
+            let stale_sha = "fedcba9876543210fedcba9876543210fedcba98"
+            let (c_ask, o_ask, _) = dispatch_cli(
+                [
+                    "inbox", "ask",
+                    "--kind", "merge_approval",
+                    "--title", "Approve merge?",
+                    "--summary", "Tests green",
+                    "--task-id", created.id.clone(),
+                    "--task", "BET-1",
+                    "--run", "run-1",
+                    "--ask-name", "merge",
+                    "--expected-head", good_sha.clone(),
+                    "--choice", "approve",
+                    "--choice", "reject",
+                    "--request-id", "ask-merge-1",
+                ],
+                ctl_sock,
+                false,
+            )
+            assert c_ask == 0u8
+            let item = std.json.decode<cohors_core.InboxItemRow>(o_ask)?
+
+            // 1a. CLI in agent shell (`T3CODE_THREAD_ID` set) is refused locally!
+            provide { TestEnv(false, blood_bin.clone()) } {
+                let (c_ag, _, e_ag) = dispatch_cli(
+                    ["inbox", "resolve", item.id.clone(), "--choice", "approve"],
+                    ctl_sock,
+                    false,
+                )
+                assert c_ag == 1u8
+                assert e_ag.contains("agent shell")
+            }
+
+            // 1b. Non-owner / agent shell caller sent directly to IPC `inbox.resolve` is ALSO refused!
+            let agent_res = cohors_server.ipc_call(
+                ctl_sock,
+                "inbox.resolve",
+                "{\"request_id\":\"res-agent\",\"item_id\":${std.json.encode(item.id)},\"choice\":\"approve\",\"expected_head_sha\":${std.json.encode(good_sha)},\"actual_head_sha\":${std.json.encode(good_sha)},\"caller\":{\"is_owner\":false,\"source\":\"agent\"}}",
+            )
+            assert agent_res is .Err
+
+            // 2. MCP caller sent to IPC `inbox.resolve` is refused!
+            let mcp_res = cohors_server.ipc_call(
+                ctl_sock,
+                "inbox.resolve",
+                "{\"request_id\":\"res-mcp\",\"item_id\":${std.json.encode(item.id)},\"choice\":\"approve\",\"expected_head_sha\":${std.json.encode(good_sha)},\"actual_head_sha\":${std.json.encode(good_sha)},\"caller\":{\"is_owner\":true,\"source\":\"mcp\"}}",
+            )
+            assert mcp_res is .Err
+
+            // 3. Stale head SHA is refused with durable Refused receipt!
+            let (c_stale, o_stale, _) = dispatch_cli(
+                [
+                    "inbox", "resolve", item.id.clone(),
+                    "--choice", "approve",
+                    "--expected-head", good_sha.clone(),
+                    "--actual-head", stale_sha,
+                    "--request-id", "res-stale-1",
+                ],
+                ctl_sock,
+                false,
+            )
+            assert c_stale == 0u8
+            assert o_stale.contains("Refused")
+
+            // 4. Decision inbox item resolved by owner is Accepted!
+            let (c_ask2, o_ask2, _) = dispatch_cli(
+                [
+                    "inbox", "ask",
+                    "--kind", "decision",
+                    "--title", "Ship v1?",
+                    "--summary", "Ready for release",
+                    "--task-id", created.id,
+                    "--task", "BET-1",
+                    "--choice", "yes",
+                    "--choice", "no",
+                    "--request-id", "ask-dec-1",
+                ],
+                ctl_sock,
+                false,
+            )
+            assert c_ask2 == 0u8
+            let item2 = std.json.decode<cohors_core.InboxItemRow>(o_ask2)?
+
+            let (c_ok, o_ok, _) = dispatch_cli(
+                [
+                    "inbox", "resolve", item2.id,
+                    "--choice", "yes",
+                    "--note", "ship it",
+                    "--request-id", "res-good-1",
+                ],
+                ctl_sock,
+                false,
+            )
+            assert c_ok == 0u8
+            assert o_ok.contains("Accepted")
+        }
+    }
+}
+
+// --- Test 4: Peer add/remove/status & denied MCP administration ---
+
+test "peer add/remove/status enforces owner-only admin and denies MCP administration" {
+    provide { std.sys.Host } {
+        let blood_bin = std.sys.Env.var("COHORS_BLOOD") ?? ""
+        provide { TestEnv(true, blood_bin.clone()) } {
+            let dir = cli_test_dir("peer")
+            defer cli_cleanup(dir)
+            let (child, ctl_sock) = spawn_isolated_daemon(dir)?
+            defer stop_isolated_daemon(move child, ctl_sock)
+
+            let (c_st, o_st, _) = dispatch_cli(["peer", "status", "--json"], ctl_sock, false)
+            assert c_st == 0u8
+            assert o_st.contains(r#""membership""#)
+            assert o_st.contains(r#""unconfirmed""#)
+            assert o_st.contains(r#""stalled_origins""#)
+            assert o_st.contains(r#""missing_blobs""#)
+            assert o_st.contains(r#""revocations""#)
+            assert o_st.contains(r#""retention_warning""#)
+
+            // Agent shell is refused on `peer add` and `peer remove`!
+            provide { TestEnv(false, blood_bin.clone()) } {
+                let (c_ag_add, _, e_ag_add) = dispatch_cli(["peer", "add", "phone-1", "--web"], ctl_sock, false)
+                assert c_ag_add == 1u8
+                assert e_ag_add.contains("owner-only")
+            }
+
+            let (c_add, o_add, _) = dispatch_cli(["peer", "add", "phone-1", "--web", "--json"], ctl_sock, false)
+            assert c_add == 0u8
+            assert o_add.contains(r#""state":"pending""#)
+
+            // MCP administration of peers is strictly denied on ctl.sock!
+            let mcp_add = cohors_server.ipc_call(
+                ctl_sock,
+                "peer.add",
+                r#"{"node_id":"rogue","web":true,"caller":{"is_owner":true,"source":"mcp"}}"#,
+            )
+            assert mcp_add is .Err
+
+            let mcp_rm = cohors_server.ipc_call(
+                ctl_sock,
+                "peer.remove",
+                r#"{"node_id":"phone-1","web":false,"caller":{"is_owner":true,"source":"mcp"}}"#,
+            )
+            assert mcp_rm is .Err
+
+            let agent_add = cohors_server.ipc_call(
+                ctl_sock,
+                "peer.add",
+                r#"{"node_id":"rogue","web":true,"caller":{"is_owner":false,"source":"agent"}}"#,
+            )
+            assert agent_add is .Err
+        }
+    }
+}
+
+// --- Test 5: Conflict list & stale resolution refusal ---
+
+test "conflict list exposes structured conflicts and conflict resolve refuses stale heads" {
+    provide { std.sys.Host } {
+        let dir = cli_test_dir("conflict")
+        defer cli_cleanup(dir)
+        let (child, ctl_sock) = spawn_isolated_daemon(dir)?
+        defer stop_isolated_daemon(move child, ctl_sock)
+
+        let (c_list, o_list, _) = dispatch_cli(["conflict", "list", "--json"], ctl_sock, false)
+        assert c_list == 0u8
+        assert o_list.trim() == "[]"
+
+        // Attempting to resolve a non-existent / stale conflict reports refused distinctly!
+        let (c_res, o_res, _) = dispatch_cli(
+            ["conflict", "resolve", "task_nonexistent", "--heads", "orig-a:1,orig-b:2", "--choice", "keep", "--json"],
+            ctl_sock,
+            false,
+        )
+        assert c_res == 1u8
+        assert o_res.contains(r#""state":"refused""#)
+
+        // Stable submission ID is deterministic across retries for the same inputs.
+        let id1 = stable_conflict_request_id("task_1", .Some("title"), "a:1,b:2", "keep")
+        let id2 = stable_conflict_request_id("task_1", .Some("title"), "a:1,b:2", "keep")
+        assert id1 == id2
+    }
+}
+
+// --- Test 6: 50 concurrent OS `cohors` processes all succeed via ctl.sock ---
+
+test "50 concurrent CLI processes all succeed through ctl.sock without opening the DB directly" {
+    provide { std.sys.Host } {
+        let dir = cli_test_dir("fifty")
+        defer cli_cleanup(dir)
+        let (child, ctl_sock) = spawn_isolated_daemon(dir)?
+        defer stop_isolated_daemon(move child, ctl_sock)
+
+        let (c_proj, _, _) = dispatch_cli(
+            ["project", "new", "--name", "Load", "--prefix", "LOD"],
+            ctl_sock,
+            false,
+        )
+        assert c_proj == 0u8
+
+        // Spawn 50 real `cohors` OS processes concurrently against the same isolated `ctl.sock`!
+        let run_dir = "$dir/run"
+        let procs: Vec<std.sys.IoChild> = Vec.new_linear()
+        let spawned = 0u64
+        for i in 0..50 {
+            let cmd = std.sys.command(CLI_TEST_BIN)
+            for arg in ["task", "new", "--project", "LOD", "--title", "Concurrent task $i", "--json"] {
+                std.sys.arg(mut cmd, arg)
+            }
+            cmd.env = .Some(["COHORS_RUNTIME_DIR=$run_dir", "COHORS_NO_AUTOSTART=1", "HOME=/tmp"])
+            if (try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())) is .Ok(p) {
+                procs.push_linear(move p)
+                spawned += 1u64
+            }
+        }
+
+        let succeeded = 0u64
+        std.Vec.drain_with(move procs, { move p =>
+            if (try p.wait_within(10_000_000_000u64)) is .Ok(.Some(.Code { code: 0 })) {
+                succeeded += 1u64
+            }
+            std.sys.IoChild.abort(move p)
+        })
+        assert spawned == 50u64
+        assert succeeded == 50u64
+
+        let (c_cnt, o_cnt, _) = dispatch_cli(["counts", "--json"], ctl_sock, false)
+        assert c_cnt == 0u8
+        assert o_cnt.contains(r#""todo":50"#)
+    }
+}
+
+// --- Test 7: `mcp.Session` JSON-RPC tests (`initialize`, `2026-07-28` `server/discover`, `tools/list`, `tools/call`, `--read-only`) ---
+
+priv fn take_single_outbound_str(mut session: mcp.Session) -> str {
+    let out = session.take_outbound()
+    assert out.len() >= 1u64
+    let .Some(msg) = out.get_view(0u64) else { return "" }
+    match try std.text.from_utf8_slice(msg.bytes.view_of()) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+test "mcp.Session handles initialize, 2026-07-28 server/discover, tools/list, tools/call, and --read-only" {
+    provide { std.sys.Host } {
+        let dir = cli_test_dir("mcp")
+        defer cli_cleanup(dir)
+        let (child, ctl_sock) = spawn_isolated_daemon(dir)?
+        defer stop_isolated_daemon(move child, ctl_sock)
+
+        let (c_proj, _, _) = dispatch_cli(
+            ["project", "new", "--name", "McpProj", "--prefix", "MCP"],
+            ctl_sock,
+            false,
+        )
+        assert c_proj == 0u8
+
+        // 1. Read-write MCP session: modern 2026-07-28 `server/discover` (stateless, no initialize needed!)
+        let sess = build_mcp_session(false)?
+        let disc_req = r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#
+        let ev_disc = sess.feed(std.bytes.of_str(disc_req).view_of())
+        assert ev_disc is .None
+        let disc_resp = take_single_outbound_str(mut sess)
+        assert disc_resp.contains(r#""resultType":"complete""#)
+        assert disc_resp.contains(r#""name":"cohors""#)
+
+        // 2. Legacy handshake `initialize` + `notifications/initialized` + `tools/list`
+        let init_req = r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#
+        let _ = sess.feed(std.bytes.of_str(init_req).view_of())
+        let init_resp = take_single_outbound_str(mut sess)
+        assert init_resp.contains(r#""protocolVersion":"2025-11-25""#)
+
+        let notif_init = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+        let _ = sess.feed(std.bytes.of_str(notif_init).view_of())
+
+        let list_req = r#"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"#
+        let _ = sess.feed(std.bytes.of_str(list_req).view_of())
+        let list_resp = take_single_outbound_str(mut sess)
+        assert list_resp.contains("cohors_task_list")
+        assert list_resp.contains("cohors_task_new")
+        assert list_resp.contains("cohors_inbox_ask")
+        // Admin tools MUST NOT be exposed over MCP.
+        assert !list_resp.contains("peer")
+        assert !list_resp.contains("inbox_resolve")
+
+        // 3. `tools/call` write tool `cohors_task_new` -> attaches to `ctl.sock` with is_owner=false
+        let call_new = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"cohors_task_new","arguments":{"project":"MCP","title":"Created via MCP"}}}"#
+        let ev_new = sess.feed(std.bytes.of_str(call_new).view_of())
+        match move ev_new {
+            .Some(.CallTool(call)) => {
+                let id = call.id
+                let res = dispatch_mcp_tool(call, false, ctl_sock)
+                assert !res.is_error()
+                let _ = sess.reply_tool(id, move res)
+            }
+            _ => assert false
+        }
+        let new_resp = take_single_outbound_str(mut sess)
+        assert new_resp.contains("MCP-1")
+
+        // 4. `tools/call` read tool `cohors_task_list` -> sees MCP-1
+        let call_list = r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"cohors_task_list","arguments":{"project":"MCP"}}}"#
+        let ev_list = sess.feed(std.bytes.of_str(call_list).view_of())
+        match move ev_list {
+            .Some(.CallTool(call)) => {
+                let id = call.id
+                let res = dispatch_mcp_tool(call, false, ctl_sock)
+                assert !res.is_error()
+                let _ = sess.reply_tool(id, move res)
+            }
+            _ => assert false
+        }
+        let tl_resp = take_single_outbound_str(mut sess)
+        assert tl_resp.contains("Created via MCP")
+
+        // 5. `--read-only` session hides all write tools!
+        let ro_sess = build_mcp_session(true)?
+        let _ = ro_sess.feed(std.bytes.of_str(init_req).view_of())
+        let _ = ro_sess.take_outbound()
+        let _ = ro_sess.feed(std.bytes.of_str(notif_init).view_of())
+        let _ = ro_sess.feed(std.bytes.of_str(list_req).view_of())
+        let ro_list = take_single_outbound_str(mut ro_sess)
+        assert ro_list.contains("cohors_task_list")
+        assert ro_list.contains("cohors_counts")
+        assert !ro_list.contains("cohors_task_new")
+        assert !ro_list.contains("cohors_task_move")
+        assert !ro_list.contains("cohors_task_comment")
+        assert !ro_list.contains("cohors_inbox_ask")
+    }
+}

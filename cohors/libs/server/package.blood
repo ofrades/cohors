@@ -6,6 +6,7 @@
 /// - `DesktopNotifier` D-Bus action loop, periodic timers, clock-skew guard, and signal drain.
 Package {
     name: "cohors_server"
+    entry: "cohors_server.peer_fixture.main"
     ffi: Ffi { symbols: ["getpeername"] }
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]

@@ -761,12 +761,8 @@ priv fn dispatch_ipc_op(
                 try {
                     require_owner_admin(parsed.caller, "inbox.resolve")?
                     let caller = make_inbox_caller(st, parsed.caller)
-                    let gen = if parsed.generation is .Some(g) {
-                        g
-                    } else {
-                        let existing = cohors_rex_inbox.get_item(mut st.store, parsed.item_id)?
-                        existing.generation
-                    }
+                    let existing = cohors_rex_inbox.get_item(mut st.store, parsed.item_id)?
+                    let gen = if parsed.generation is .Some(g) { g } else { existing.generation }
                     let outcome = cohors_rex_inbox.resolve_item(
                         mut st.store,
                         caller,
@@ -774,6 +770,8 @@ priv fn dispatch_ipc_op(
                             request_id: parsed.request_id,
                             item_id: parsed.item_id,
                             generation: gen,
+                            task_id: existing.task_id,
+                            run_id: existing.run_id,
                             expected_head_sha: parsed.expected_head_sha,
                             choice: parsed.choice,
                             note: parsed.note,

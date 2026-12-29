@@ -399,7 +399,7 @@ priv fn err_out(msg: str) -> (u8, str, str) {
 }
 
 priv fn handle_task(args: Vec<str>, ctl_sock: str, allow_autostart: bool) -> (u8, str, str)
-    needs { std.sys.Host } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Process } {
     if args.is_empty() {
         return err_out("usage: cohors task <list|show|new|edit|move|comment|attach>")
     }
@@ -605,7 +605,7 @@ priv fn handle_task(args: Vec<str>, ctl_sock: str, allow_autostart: bool) -> (u8
 }
 
 priv fn handle_project(args: Vec<str>, ctl_sock: str, allow_autostart: bool) -> (u8, str, str)
-    needs { std.sys.Host } {
+    needs { std.sys.Clock, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Process } {
     if args.is_empty() {
         return err_out("usage: cohors project <list|new|rm>")
     }
@@ -676,7 +676,7 @@ priv fn handle_project(args: Vec<str>, ctl_sock: str, allow_autostart: bool) -> 
 }
 
 priv fn handle_label(args: Vec<str>, ctl_sock: str, allow_autostart: bool) -> (u8, str, str)
-    needs { std.sys.Host } {
+    needs { std.sys.Clock, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Process } {
     if args.is_empty() {
         return err_out("usage: cohors label <list|new>")
     }
@@ -723,7 +723,7 @@ priv fn handle_label(args: Vec<str>, ctl_sock: str, allow_autostart: bool) -> (u
 }
 
 priv fn handle_dux(args: Vec<str>, ctl_sock: str, allow_autostart: bool) -> (u8, str, str)
-    needs { std.sys.Host } {
+    needs { std.sys.Clock, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Process } {
     if args.is_empty() {
         return err_out("usage: cohors dux <status|login|catch-up|logout|group>")
     }
@@ -786,7 +786,7 @@ priv fn handle_dux(args: Vec<str>, ctl_sock: str, allow_autostart: bool) -> (u8,
 }
 
 priv fn handle_run(args: Vec<str>, ctl_sock: str, allow_autostart: bool) -> (u8, str, str)
-    needs { std.sys.Host } {
+    needs { std.sys.Clock, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Process } {
     if args.is_empty() {
         return err_out("usage: cohors run <start|list|show|cancel>")
     }
@@ -814,7 +814,7 @@ priv fn handle_run(args: Vec<str>, ctl_sock: str, allow_autostart: bool) -> (u8,
             .Ok(v) => v
             .Err(e) => return err_out(e.text())
         }
-        let params = "{\"task_id\":${std.json.encode(task)},\"repo_id\":${std.json.encode(repo)},\"project_path\":${std.json.encode(path)},\"base_ref\":${std.json.encode(flag_opt(p, "--base") ?? "main")},\"rigor\":${std.json.encode(flag_opt(p, "--rigor") ?? "medium")},\"merge_approval\":${std.json.encode(flag_opt(p, "--merge-approval") ?? "required")},\"spec_text\":${std.json.encode(flag_opt(p, "--spec") ?? "")},\"models_json\":${std.json.encode(flag_opt(p, "--models") ?? "{}")},\"verify_cmd\":${std.json.encode(flag_opt(p, "--verify-cmd") ?? "")},\"research_question\":${std.json.encode(flag_opt(p, "--question"))},\"merge_target\":${std.json.encode(flag_opt(p, "--merge-target"))},\"workspace_id\":${std.json.encode(flag_opt(p, "--workspace"))},\"host_id\":${std.json.encode(flag_opt(p, "--host"))},\"request_id\":${std.json.encode(flag_opt(p, "--request-id"))},\"caller\":${caller_meta_json()}}"
+        let params = "{\"task_id\":${std.json.encode(task)},\"repo_id\":${std.json.encode(repo)},\"project_path\":${std.json.encode(path)},\"base_ref\":${std.json.encode(flag_opt(p, "--base") ?? "main")},\"rigor\":${std.json.encode(flag_opt(p, "--rigor") ?? "medium")},\"merge_approval\":${std.json.encode(flag_opt(p, "--merge-approval") ?? "ask")},\"spec_text\":${std.json.encode(flag_opt(p, "--spec") ?? "")},\"models_json\":${std.json.encode(flag_opt(p, "--models") ?? "{}")},\"verify_cmd\":${std.json.encode(flag_opt(p, "--verify-cmd") ?? "")},\"research_question\":${std.json.encode(flag_opt(p, "--question"))},\"merge_target\":${std.json.encode(flag_opt(p, "--merge-target"))},\"workspace_id\":${std.json.encode(flag_opt(p, "--workspace"))},\"host_id\":${std.json.encode(flag_opt(p, "--host"))},\"request_id\":${std.json.encode(flag_opt(p, "--request-id"))},\"caller\":${caller_meta_json()}}"
         return match call_service(ctl_sock, "run.start", params, allow_autostart) {
             .Ok(d) => ok_out(d)
             .Err(e) => err_out(e.text())
@@ -862,7 +862,7 @@ priv fn handle_run(args: Vec<str>, ctl_sock: str, allow_autostart: bool) -> (u8,
 }
 
 priv fn handle_inbox(args: Vec<str>, ctl_sock: str, allow_autostart: bool) -> (u8, str, str)
-    needs { std.sys.Host } {
+    needs { std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Process } {
     if args.is_empty() {
         return err_out("usage: cohors inbox <ask|list|show|resolve|wait>")
     }
@@ -988,7 +988,7 @@ priv fn handle_inbox(args: Vec<str>, ctl_sock: str, allow_autostart: bool) -> (u
 }
 
 priv fn handle_feedback(args: Vec<str>, ctl_sock: str, allow_autostart: bool) -> (u8, str, str)
-    needs { std.sys.Host } {
+    needs { std.sys.Clock, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Process } {
     if args.is_empty() {
         return err_out("usage: cohors feedback <status|show|pull|triage|reply>")
     }
@@ -1067,7 +1067,7 @@ priv fn handle_feedback(args: Vec<str>, ctl_sock: str, allow_autostart: bool) ->
 }
 
 priv fn handle_config(args: Vec<str>, ctl_sock: str, allow_autostart: bool) -> (u8, str, str)
-    needs { std.sys.Host } {
+    needs { std.sys.Clock, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Process } {
     if args.is_empty() {
         return err_out("usage: cohors config <onboarding pending|onboarding clear|models>")
     }
@@ -1117,7 +1117,7 @@ priv fn handle_config(args: Vec<str>, ctl_sock: str, allow_autostart: bool) -> (
 }
 
 priv fn handle_peer(args: Vec<str>, ctl_sock: str, allow_autostart: bool) -> (u8, str, str)
-    needs { std.sys.Host } {
+    needs { std.sys.Clock, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Process } {
     if args.is_empty() {
         return err_out("usage: cohors peer <add NODE [--web]|remove NODE|status>")
     }
@@ -1176,7 +1176,7 @@ priv fn handle_peer(args: Vec<str>, ctl_sock: str, allow_autostart: bool) -> (u8
 }
 
 priv fn handle_conflict(args: Vec<str>, ctl_sock: str, allow_autostart: bool) -> (u8, str, str)
-    needs { std.sys.Host } {
+    needs { std.sys.Clock, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Process } {
     if args.is_empty() {
         return err_out("usage: cohors conflict <list|resolve ID --heads SET --choice VALUE>")
     }
@@ -1290,6 +1290,10 @@ priv fn handle_serve(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc } {
 
     let assets_dir = flag_opt(p, "--assets-dir") ?? default_assets_dir()
     let tailscale = !flag_bool(p, "--local-only")
+    let enable_dbus = match std.sys.Env.var("COHORS_NO_DBUS") {
+        .Some(v) => v.trim() != "1" && v.trim() != "true"
+        .None => true
+    }
     let cfg = cohors_server.DaemonConfig {
         port,
         data_dir,
@@ -1298,7 +1302,7 @@ priv fn handle_serve(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc } {
         tailscale,
         peer_port,
         desktop_pin: flag_opt(p, "--desktop-pin"),
-        enable_dbus: true,
+        enable_dbus,
     }
 
     let stub_worker = cohors_feedback.StubWorkerClient.new()
@@ -1324,7 +1328,7 @@ pub fn dispatch_cli(
     ctl_sock: str,
     allow_autostart: bool,
 ) -> (u8, str, str)
-    needs { std.sys.Host } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Process } {
     if args.is_empty() {
         return ok_out(help_text())
     }

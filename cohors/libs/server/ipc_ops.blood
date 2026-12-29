@@ -158,7 +158,7 @@ priv struct IpcRunStartParams {
     project_path: str
     base_ref: str = "main"
     rigor: str = "medium"
-    merge_approval: str = "required"
+    merge_approval: str = "ask"
     spec_text: str = ""
     models_json: str = "{}"
     verify_cmd: str = ""

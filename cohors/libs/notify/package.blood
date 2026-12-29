@@ -1,0 +1,9 @@
+/// Pure-Blood D-Bus v1 desktop notifier and signal listener for Omarchy / Quickshell.
+/// Zero C, zero FFI, zero libsystemd/libdbus-1: speaks D-Bus directly over AF_UNIX.
+Package {
+    name: "cohors_notify"
+    caps: [.Env, .Fs, .Net, .Process]
+    deps: [
+        Dep { name: "cohors_core", caps: [] }
+    ]
+}

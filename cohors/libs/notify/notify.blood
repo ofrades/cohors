@@ -1,0 +1,593 @@
+namespace cohors_notify
+
+// DesktopNotifier service, Omarchy / Quickshell 0.3.2 guardrails,
+// DesktopNotifier.Dbus live layer, DesktopNotifier.Fake test layer,
+// and `open_inbox_url` helper.
+
+pub const URGENCY_LOW: u8 = 0u8
+pub const URGENCY_NORMAL: u8 = 1u8
+pub const URGENCY_CRITICAL: u8 = 2u8
+
+pub const MAX_EXTRA_ACTIONS: u64 = 3u64
+pub const DESKTOP_ENTRY_NAME: str = "cohors"
+pub const APP_NAME: str = "Cohors"
+
+@derive(Eq, Show)
+pub struct NotifyAction {
+    pub key: str
+    pub label: str
+}
+
+@derive(Eq, Show)
+pub struct NotifyRequest {
+    pub item_id: str
+    pub task_key: Option<str>
+    pub kind: cohors_core.InboxItemKind
+    pub title: str
+    pub body: str
+    pub actions: Vec<NotifyAction>
+    pub urgency: u8 = 1u8
+    pub expire_ms: i32 = 8000i32
+}
+
+@derive(Eq, Show)
+pub enum DesktopEvent {
+    ActionInvoked { item_id: str, action_key: str }
+    Closed { item_id: str, reason: u32 }
+}
+
+pub service DesktopNotifier {
+    fn send(req: NotifyRequest) -> u32 fails { cohors_core.CohorsError }
+    fn close(notif_id: u32) fails { cohors_core.CohorsError }
+    fn poll_event(timeout_ms: i32) -> Option<DesktopEvent> fails { cohors_core.CohorsError }
+}
+
+// --- Omarchy / Quickshell 0.3.2 guardrails ---
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_dropped_settings_action(act: NotifyAction) -> bool {
+    eq_ignore_ascii_case(act.key.trim(), "settings") || eq_ignore_ascii_case(act.label.trim(), "settings")
+}
+
+/// Enforces Quickshell 0.3.2 action rules:
+/// 1. Always puts `"default" -> "Open"` first so clicking the card body emits `ActionInvoked(id, "default")`.
+/// 2. Drops any action whose key or label matches `"settings"` (case-insensitive).
+/// 3. Deduplicates keys and caps extra action buttons to `<= 3` (single hairline row).
+pub fn sanitize_actions(extra: Vec<NotifyAction>) -> Vec<NotifyAction> {
+    let out: Vec<NotifyAction> = [NotifyAction { key: "default", label: "Open" }]
+    let extra_count: u64 = 0u64
+    for act in extra {
+        if extra_count >= MAX_EXTRA_ACTIONS { break }
+        if act.key.is_empty() || act.key == "default" { continue }
+        if is_dropped_settings_action(act) { continue }
+        let dup = for existing in out {
+            if existing.key == act.key { break true }
+        } else {
+            false
+        }
+        if dup { continue }
+        out.push(NotifyAction { key: act.key.clone(), label: act.label.clone() })
+        extra_count += 1u64
+    }
+    out
+}
+
+/// Formats an `InboxItemRow` into a `NotifyRequest` enforcing all Omarchy/Quickshell guardrails:
+/// - `Decision` & `MergeApproval`: urgency `2` (Critical), sticky (`expire_ms = 0`), `"default"` only.
+/// - `Fyi`: urgency `1` (Normal), `expire_ms = 8000`, `"default"` + `"ack" -> "Dismiss"`.
+/// - `AppMessage`: urgency `1` (Normal), `expire_ms = 8000`, `"default"` only.
+pub fn format_item_notification(item: cohors_core.InboxItemRow) -> NotifyRequest fails { cohors_core.CohorsError } {
+    format_item_notification_with_actions(item, [])?
+}
+
+/// Like `format_item_notification`, allowing the caller to opt into extra action buttons
+/// while still enforcing `"default"`, the case-insensitive `"settings"` filter, and the
+/// 3-extra-action cap.
+pub fn format_item_notification_with_actions(
+    item: cohors_core.InboxItemRow,
+    extra_actions: Vec<NotifyAction>,
+) -> NotifyRequest fails { cohors_core.CohorsError } {
+    let kind = cohors_core.InboxItemKind.parse(item.kind)?
+    let urgency = match kind {
+        .Decision => URGENCY_CRITICAL
+        .MergeApproval => URGENCY_CRITICAL
+        .AppMessage => URGENCY_NORMAL
+        .Fyi => URGENCY_NORMAL
+    }
+    let expire_ms = match kind {
+        .Decision => 0i32
+        .MergeApproval => 0i32
+        .AppMessage => 8000i32
+        .Fyi => 8000i32
+    }
+
+    let raw_actions: Vec<NotifyAction> = []
+    if kind == .Fyi {
+        raw_actions.push(NotifyAction { key: "ack", label: "Dismiss" })
+    }
+    for act in extra_actions {
+        raw_actions.push(NotifyAction { key: act.key.clone(), label: act.label.clone() })
+    }
+    let actions = sanitize_actions(raw_actions)
+
+    let title = match item.task_key {
+        .Some(k) => {
+            if !k.is_empty() && !item.title.starts_with("[$k]") {
+                "[$k] ${item.title}"
+            } else {
+                item.title.clone()
+            }
+        }
+        .None => item.title.clone()
+    }
+
+    NotifyRequest {
+        item_id: item.id.clone(),
+        task_key: item.task_key.clone(),
+        kind,
+        title,
+        body: item.summary.clone(),
+        actions,
+        urgency,
+        expire_ms,
+    }
+}
+
+/// Builds the D-Bus `Notify` wire payload from a `NotifyRequest`, applying action
+/// sanitization and Omarchy hints (`desktop-entry = "cohors"`, `urgency`, `resident`, `transient`).
+pub fn build_notify_payload(req: NotifyRequest) -> NotifyPayload {
+    let clean_actions = sanitize_actions(req.actions)
+    let flat_actions: Vec<str> = Vec.with_capacity(clean_actions.len() * 2u64)
+    for act in clean_actions {
+        flat_actions.push(act.key.clone())
+        flat_actions.push(act.label.clone())
+    }
+    let hints: Vec<NotifyHint> = [
+        NotifyHint { key: "desktop-entry", value: .Str { value: DESKTOP_ENTRY_NAME } },
+        NotifyHint { key: "urgency", value: .Byte { value: req.urgency } },
+        NotifyHint { key: "resident", value: .Bool { value: false } },
+        NotifyHint { key: "transient", value: .Bool { value: false } },
+    ]
+    NotifyPayload {
+        app_name: APP_NAME,
+        replaces_id: 0u32,
+        app_icon: "",
+        summary: req.title.clone(),
+        body: req.body.clone(),
+        actions: flat_actions,
+        hints,
+        expire_timeout: req.expire_ms,
+    }
+}
+
+// --- Opening inbox URLs via `cohors open` (no shell) ---
+
+priv fn has_control_or_space(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32u8 || b == 127u8 { return true }
+    }
+    false
+}
+
+/// Builds the stable inbox item URL from `base_url` and `item_id`.
+pub fn inbox_item_url(base_url: str, item_id: str) -> str fails { cohors_core.CohorsError } {
+    let base = base_url.trim()
+    let id = item_id.trim()
+    if base.is_empty() {
+        fail cohors_core.CohorsError.invalid_input("base_url must not be empty")
+    }
+    if id.is_empty() || has_control_or_space(id) || id.contains("/") {
+        fail cohors_core.CohorsError.invalid_input("invalid inbox item_id")
+    }
+    if has_control_or_space(base) {
+        fail cohors_core.CohorsError.invalid_input("invalid base_url")
+    }
+    let trimmed_base = if base.ends_with("/") {
+        base[0..(base.len() - 1u64)].clone()
+    } else {
+        base
+    }
+    "$trimmed_base/inbox/$id"
+}
+
+/// Opens the stable inbox item route via `cohors open <url>` (direct exec, no shell).
+pub fn open_inbox_url(base_url: str, item_id: str) needs { std.sys.Process } fails { cohors_core.CohorsError } {
+    let url = inbox_item_url(base_url, item_id)?
+    let cmd = std.sys.command("cohors")
+    cmd.args.push("open")
+    cmd.args.push(url)
+    try {
+        let _ = std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            let msg = std.sys.IoKind.message(kind)
+            fail cohors_core.CohorsError.external("cohors open failed ($path): $msg")
+        }
+        std.sys.Nonzero { .. } => {
+            fail cohors_core.CohorsError.external("cohors open exited with non-zero status")
+        }
+    }
+}
+
+// --- Live D-Bus layer (DesktopNotifier.Dbus) ---
+
+priv linear struct DbusNotifierState {
+    conn: Option<DbusConn>
+    active: Map<u32, str>
+    allow_reconnect: bool
+}
+
+priv fn DbusNotifierState.empty() -> DbusNotifierState {
+    DbusNotifierState {
+        conn: .None,
+        active: Map.new<u32, str>(),
+        allow_reconnect: true,
+    }
+}
+
+priv fn DbusNotifierState.from_conn(move conn: DbusConn) -> DbusNotifierState {
+    DbusNotifierState {
+        conn: .Some(move conn),
+        active: Map.new<u32, str>(),
+        allow_reconnect: false,
+    }
+}
+
+priv fn close_opt_conn(move opt: Option<DbusConn>) needs { std.sys.Net } {
+    match opt {
+        .Some(c) => DbusConn.close(move c)
+        .None => ()
+    }
+}
+
+priv fn DbusNotifierState.close(move st: DbusNotifierState) needs { std.sys.Net } {
+    let DbusNotifierState { conn, .. } = st
+    close_opt_conn(move conn)
+}
+
+priv fn new_dbus_state_empty() -> std.sync.Shared<std.sync.Mutex<DbusNotifierState>> {
+    std.sync.Shared.new_mutex<DbusNotifierState>(DbusNotifierState.empty())
+}
+
+priv fn new_dbus_state_from_conn(move conn: DbusConn) -> std.sync.Shared<std.sync.Mutex<DbusNotifierState>> {
+    std.sync.Shared.new_mutex<DbusNotifierState>(DbusNotifierState.from_conn(move conn))
+}
+
+priv fn close_dbus_state(move s: std.sync.Shared<std.sync.Mutex<DbusNotifierState>>) needs { std.sys.Net } {
+    std.sync.Shared.release_mutex_with(move s) { move st => DbusNotifierState.close(move st) }
+}
+
+priv fn put_conn(mut st: DbusNotifierState, move next: Option<DbusConn>) needs { std.sys.Net } {
+    let prev = std.mem.replace(mut st.conn, move next)
+    close_opt_conn(move prev)
+}
+
+priv fn ensure_connected(
+    mut st: DbusNotifierState,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll } fails { cohors_core.CohorsError } {
+    if st.conn is .None {
+        if !st.allow_reconnect {
+            fail cohors_core.CohorsError.external("dbus connection closed")
+        }
+        let c = DbusConn.connect_session()?
+        put_conn(mut st, .Some(move c))
+    }
+}
+
+priv fn drop_conn(mut st: DbusNotifierState) needs { std.sys.Net } {
+    put_conn(mut st, .None)
+    st.active = Map.new<u32, str>()
+}
+
+priv fn send_on_conn(
+    mut st: DbusNotifierState,
+    payload: NotifyPayload,
+) -> u32 needs { std.sys.Net, std.sys.Poll } fails { cohors_core.CohorsError } {
+    let old = std.mem.replace(mut st.conn, .None)
+    let .Some(c) = old else {
+        fail cohors_core.CohorsError.external("dbus not connected")
+    }
+    let res = try DbusConn.call_notify(mut c, payload)
+    put_conn(mut st, .Some(move c))
+    res?
+}
+
+priv fn close_on_conn(
+    mut st: DbusNotifierState,
+    notif_id: u32,
+) needs { std.sys.Net, std.sys.Poll } fails { cohors_core.CohorsError } {
+    let old = std.mem.replace(mut st.conn, .None)
+    let .Some(c) = old else {
+        return
+    }
+    let res = try DbusConn.call_close_notification(mut c, notif_id)
+    put_conn(mut st, .Some(move c))
+    res?
+}
+
+priv fn poll_on_conn(
+    mut st: DbusNotifierState,
+    timeout_ms: i32,
+) -> Option<WireMessage> needs { std.sys.Net, std.sys.Poll } fails { cohors_core.CohorsError } {
+    let old = std.mem.replace(mut st.conn, .None)
+    let .Some(c) = old else {
+        fail cohors_core.CohorsError.external("dbus not connected")
+    }
+    let res = try DbusConn.poll_message(mut c, timeout_ms)
+    put_conn(mut st, .Some(move c))
+    res?
+}
+
+priv fn map_signal_to_event(
+    mut active: Map<u32, str>,
+    msg: WireMessage,
+) -> Option<DesktopEvent> fails { cohors_core.CohorsError } {
+    let maybe_sig = decode_notification_signal(msg)?
+    let .Some(sig) = maybe_sig else { return .None }
+    match sig {
+        .ActionInvoked { notif_id, action_key } => {
+            if active.get_view(notif_id) is .Some(item_id) {
+                return .Some(.ActionInvoked {
+                    item_id: item_id.to_owned(),
+                    action_key,
+                })
+            }
+            .None
+        }
+        .NotificationClosed { notif_id, reason } => {
+            // NotificationClosed (including reason 2 under DND/fullscreen) NEVER
+            // resolves or rejects an inbox item — only evicts the mapping.
+            if active.remove(notif_id) is .Some(item_id) {
+                return .Some(.Closed { item_id, reason })
+            }
+            .None
+        }
+    }
+}
+
+/// Live pure-Blood D-Bus session bus layer for `DesktopNotifier`.
+/// Lazy-connects on first call, reconnects on EOF, and returns `CohorsError.External`
+/// cleanly on headless hosts where `DBUS_SESSION_BUS_ADDRESS` is unset or unreachable.
+pub layer DesktopNotifier.Dbus: DesktopNotifier
+    needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll } {
+    let state: std.sync.Shared<std.sync.Mutex<DbusNotifierState>> = new_dbus_state_empty()
+    defer close_dbus_state(move state)
+
+    fn send(req: NotifyRequest) -> u32 fails { cohors_core.CohorsError } {
+        std.sync.Shared.with_mutex(state) { st =>
+            ensure_connected(mut st)?
+            let payload = build_notify_payload(req)
+            let first = try send_on_conn(mut st, payload)
+            let notif_id = match first {
+                .Ok(id) => id
+                .Err(e) => {
+                    if is_bus_eof_error(e) && st.allow_reconnect {
+                        drop_conn(mut st)
+                        ensure_connected(mut st)?
+                        send_on_conn(mut st, payload)?
+                    } else {
+                        fail e
+                    }
+                }
+            }
+            st.active.insert(notif_id, req.item_id.clone())
+            notif_id
+        }
+    }
+
+    fn close(notif_id: u32) fails { cohors_core.CohorsError } {
+        std.sync.Shared.with_mutex(state) { st =>
+            let _ = st.active.remove(notif_id)
+            if st.conn is .None { return }
+            let res = try close_on_conn(mut st, notif_id)
+            match res {
+                .Ok(_) => ()
+                .Err(e) => {
+                    if is_bus_eof_error(e) {
+                        drop_conn(mut st)
+                    }
+                    fail e
+                }
+            }
+        }
+    }
+
+    fn poll_event(timeout_ms: i32) -> Option<DesktopEvent> fails { cohors_core.CohorsError } {
+        std.sync.Shared.with_mutex(state) { st =>
+            ensure_connected(mut st)?
+            let res = try poll_on_conn(mut st, timeout_ms)
+            let maybe_msg = match res {
+                .Ok(m) => m
+                .Err(e) => {
+                    if is_bus_eof_error(e) && st.allow_reconnect {
+                        drop_conn(mut st)
+                        ensure_connected(mut st)?
+                        return .None
+                    }
+                    fail e
+                }
+            }
+            let .Some(msg) = maybe_msg else { return .None }
+            map_signal_to_event(mut st.active, msg)?
+        }
+    }
+}
+
+/// D-Bus layer bound to an already-connected `DbusConn` (used by socketpair tests
+/// to exercise the full D-Bus client + signal mapping without touching the host session bus).
+pub layer DesktopNotifier.FromConn(move conn: DbusConn): DesktopNotifier
+    needs { std.sys.Net, std.sys.Poll } {
+    let state: std.sync.Shared<std.sync.Mutex<DbusNotifierState>> = new_dbus_state_from_conn(move conn)
+    defer close_dbus_state(move state)
+
+    fn send(req: NotifyRequest) -> u32 fails { cohors_core.CohorsError } {
+        std.sync.Shared.with_mutex(state) { st =>
+            let payload = build_notify_payload(req)
+            let notif_id = send_on_conn(mut st, payload)?
+            st.active.insert(notif_id, req.item_id.clone())
+            notif_id
+        }
+    }
+
+    fn close(notif_id: u32) fails { cohors_core.CohorsError } {
+        std.sync.Shared.with_mutex(state) { st =>
+            let _ = st.active.remove(notif_id)
+            close_on_conn(mut st, notif_id)?
+        }
+    }
+
+    fn poll_event(timeout_ms: i32) -> Option<DesktopEvent> fails { cohors_core.CohorsError } {
+        std.sync.Shared.with_mutex(state) { st =>
+            let maybe_msg = poll_on_conn(mut st, timeout_ms)?
+            let .Some(msg) = maybe_msg else { return .None }
+            map_signal_to_event(mut st.active, msg)?
+        }
+    }
+}
+
+// --- Test double layer (DesktopNotifier.Fake) ---
+
+@derive(Eq, Show)
+priv enum FakeRawEvent {
+    Action { notif_id: u32, action_key: str }
+    Closed { notif_id: u32, reason: u32 }
+}
+
+priv struct FakeNotifierState {
+    next_id: u32
+    sent: Vec<NotifyRequest>
+    closed_ids: Vec<u32>
+    active: Map<u32, str>
+    queue: Vec<FakeRawEvent>
+}
+
+/// Shared handle for driving and inspecting `DesktopNotifier.Fake` in tests.
+pub linear struct FakeNotifier {
+    priv inner: std.sync.Shared<std.sync.Mutex<FakeNotifierState>>
+}
+
+pub fn FakeNotifier.new() -> FakeNotifier {
+    let st = FakeNotifierState {
+        next_id: 1u32,
+        sent: [],
+        closed_ids: [],
+        active: Map.new<u32, str>(),
+        queue: [],
+    }
+    FakeNotifier {
+        inner: std.sync.Shared.new_mutex<FakeNotifierState>(move st),
+    }
+}
+
+pub fn FakeNotifier.share(f: FakeNotifier) -> FakeNotifier {
+    FakeNotifier { inner: f.inner.share() }
+}
+
+pub fn FakeNotifier.release(move f: FakeNotifier) {
+    let FakeNotifier { inner } = f
+    std.sync.Shared.release_mutex(move inner)
+}
+
+pub fn FakeNotifier.sent_requests(f: FakeNotifier) -> Vec<NotifyRequest> {
+    std.sync.Shared.with_mutex(f.inner) { st => st.sent.clone() }
+}
+
+pub fn FakeNotifier.closed_ids(f: FakeNotifier) -> Vec<u32> {
+    std.sync.Shared.with_mutex(f.inner) { st => st.closed_ids.clone() }
+}
+
+pub fn FakeNotifier.active_item(f: FakeNotifier, notif_id: u32) -> Option<str> {
+    std.sync.Shared.with_mutex(f.inner) { st =>
+        if st.active.get_view(notif_id) is .Some(v) { .Some(v.to_owned()) } else { .None }
+    }
+}
+
+pub fn FakeNotifier.active_count(f: FakeNotifier) -> u64 {
+    std.sync.Shared.with_mutex(f.inner) { st => st.active.len() }
+}
+
+pub fn FakeNotifier.push_action(f: FakeNotifier, notif_id: u32, action_key: str) {
+    std.sync.Shared.with_mutex(f.inner) { st =>
+        st.queue.push(.Action { notif_id, action_key: action_key.clone() })
+    }
+}
+
+pub fn FakeNotifier.push_closed(f: FakeNotifier, notif_id: u32, reason: u32) {
+    std.sync.Shared.with_mutex(f.inner) { st =>
+        st.queue.push(.Closed { notif_id, reason })
+    }
+}
+
+priv fn release_fake(move f: FakeNotifier) {
+    FakeNotifier.release(move f)
+}
+
+/// In-memory test layer for `DesktopNotifier` (never touches D-Bus or pops live toasts).
+pub layer DesktopNotifier.Fake(move fake: FakeNotifier): DesktopNotifier {
+    defer release_fake(move fake)
+
+    fn send(req: NotifyRequest) -> u32 fails { cohors_core.CohorsError } {
+        std.sync.Shared.with_mutex(fake.inner) { st =>
+            let id = st.next_id
+            st.next_id += 1u32
+            st.sent.push(req.clone())
+            st.active.insert(id, req.item_id.clone())
+            id
+        }
+    }
+
+    fn close(notif_id: u32) fails { cohors_core.CohorsError } {
+        std.sync.Shared.with_mutex(fake.inner) { st =>
+            let _ = st.active.remove(notif_id)
+            st.closed_ids.push(notif_id)
+        }
+    }
+
+    fn poll_event(_timeout_ms: i32) -> Option<DesktopEvent> fails { cohors_core.CohorsError } {
+        std.sync.Shared.with_mutex(fake.inner) { st =>
+            loop {
+                if st.queue.is_empty() { return .None }
+                let first = st.queue.get_cloned(0u64)
+                let rest: Vec<FakeRawEvent> = Vec.with_capacity(st.queue.len() - 1u64)
+                for i in 1..st.queue.len() {
+                    if st.queue.get_cloned(i) is .Some(ev) {
+                        rest.push(move ev)
+                    }
+                }
+                st.queue = move rest
+                let .Some(ev) = first else { return .None }
+                match ev {
+                    .Action { notif_id, action_key } => {
+                        if st.active.get_view(notif_id) is .Some(item_id) {
+                            return .Some(.ActionInvoked {
+                                item_id: item_id.to_owned(),
+                                action_key,
+                            })
+                        }
+                        continue
+                    }
+                    .Closed { notif_id, reason } => {
+                        if st.active.remove(notif_id) is .Some(item_id) {
+                            return .Some(.Closed { item_id, reason })
+                        }
+                        continue
+                    }
+                }
+            }
+        }
+    }
+}

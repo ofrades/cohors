@@ -1,0 +1,703 @@
+namespace cohors_notify
+
+// Pure-Blood D-Bus Specification v1 little-endian ('l') wire marshaler and unmarshaler.
+// All decoders bounds-check every offset and validate UTF-8 / NUL terminators so
+// truncated or corrupt frames fail cleanly with `cohors_core.CohorsError` and never trap.
+
+pub const MSG_METHOD_CALL: u8 = 1u8
+pub const MSG_METHOD_RETURN: u8 = 2u8
+pub const MSG_ERROR: u8 = 3u8
+pub const MSG_SIGNAL: u8 = 4u8
+
+pub const HDR_PATH: u8 = 1u8
+pub const HDR_INTERFACE: u8 = 2u8
+pub const HDR_MEMBER: u8 = 3u8
+pub const HDR_ERROR_NAME: u8 = 4u8
+pub const HDR_REPLY_SERIAL: u8 = 5u8
+pub const HDR_DESTINATION: u8 = 6u8
+pub const HDR_SENDER: u8 = 7u8
+pub const HDR_SIGNATURE: u8 = 8u8
+pub const HDR_UNIX_FDS: u8 = 9u8
+
+/// Conservative cap on a single D-Bus message body or header-field block (16 MiB).
+pub const MAX_MESSAGE_BYTES: u64 = 16777216u64
+
+/// A typed variant value in a D-Bus `a{sv}` notification hint dictionary.
+@derive(Eq, Show)
+pub enum HintValue {
+    Byte { value: u8 }
+    Bool { value: bool }
+    Str { value: str }
+    Uint32 { value: u32 }
+    Int32 { value: i32 }
+}
+
+/// One key/value entry in a D-Bus `a{sv}` hints dictionary.
+@derive(Eq, Show)
+pub struct NotifyHint {
+    pub key: str
+    pub value: HintValue
+}
+
+/// Decoded D-Bus v1 message header and raw body bytes.
+@derive(Eq, Show)
+pub struct WireMessage {
+    pub msg_type: u8
+    pub flags: u8
+    pub serial: u32
+    pub reply_serial: u32
+    pub path: str
+    pub iface: str
+    pub member: str
+    pub dest: str
+    pub sender: str
+    pub error_name: str
+    pub signature: str
+    pub body: Vec<u8>
+}
+
+/// Decoded `org.freedesktop.Notifications.Notify` (`susssasa{sv}i`) arguments.
+@derive(Eq, Show)
+pub struct NotifyPayload {
+    pub app_name: str
+    pub replaces_id: u32
+    pub app_icon: str
+    pub summary: str
+    pub body: str
+    pub actions: Vec<str>
+    pub hints: Vec<NotifyHint>
+    pub expire_timeout: i32
+}
+
+/// Signals emitted by `org.freedesktop.Notifications`.
+@derive(Eq, Show)
+pub enum NotificationSignal {
+    ActionInvoked { notif_id: u32, action_key: str }
+    NotificationClosed { notif_id: u32, reason: u32 }
+}
+
+priv fn wire_err(move message: str) -> cohors_core.CohorsError {
+    cohors_core.CohorsError.external(move message)
+}
+
+priv fn pad_to(mut b: std.bytes.Bytes, align: u64) {
+    let rem = b.len() % align
+    if rem != 0u64 {
+        for _ in 0..(align - rem) {
+            b.push_byte(0u8)
+        }
+    }
+}
+
+pub fn align_up(pos: u64, align: u64) -> u64 {
+    let rem = pos % align
+    if rem == 0u64 { pos } else { pos + (align - rem) }
+}
+
+priv fn push_dbus_str(mut b: std.bytes.Bytes, s: str) {
+    pad_to(mut b, 4u64)
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+    b.push_byte(0u8)
+}
+
+priv fn push_dbus_sig(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte(s.len().to_u8())
+    b.push_str(s)
+    b.push_byte(0u8)
+}
+
+priv fn push_hdr_str(mut fields: std.bytes.Bytes, code: u8, sig: str, val: str) {
+    pad_to(mut fields, 8u64)
+    fields.push_byte(code)
+    push_dbus_sig(mut fields, sig)
+    push_dbus_str(mut fields, val)
+}
+
+priv fn push_hdr_u32(mut fields: std.bytes.Bytes, code: u8, val: u32) {
+    pad_to(mut fields, 8u64)
+    fields.push_byte(code)
+    push_dbus_sig(mut fields, "u")
+    pad_to(mut fields, 4u64)
+    fields.push_u32_le(val)
+}
+
+priv fn push_hdr_sig(mut fields: std.bytes.Bytes, body_sig: str) {
+    pad_to(mut fields, 8u64)
+    fields.push_byte(HDR_SIGNATURE)
+    push_dbus_sig(mut fields, "g")
+    push_dbus_sig(mut fields, body_sig)
+}
+
+priv fn build_frame(msg_type: u8, serial: u32, fields: [u8], body: [u8]) -> Vec<u8> {
+    let msg = std.bytes.Bytes.with_capacity(64u64 + fields.len() + body.len())
+    msg.push_byte('l')
+    msg.push_byte(msg_type)
+    msg.push_byte(0u8)
+    msg.push_byte(1u8)
+    msg.push_u32_le(body.len().to_u32())
+    msg.push_u32_le(serial)
+    msg.push_u32_le(fields.len().to_u32())
+    msg.push_bytes(fields)
+    pad_to(mut msg, 8u64)
+    msg.push_bytes(body)
+    std.bytes.Bytes.into_vec(move msg)
+}
+
+/// Named header routing fields for D-Bus method calls and signals.
+@derive(Eq, Show)
+pub struct MessageTarget {
+    pub dest: str
+    pub path: str
+    pub iface: str
+    pub member: str
+    pub body_sig: str
+}
+
+pub fn build_method_call(
+    serial: u32,
+    target: MessageTarget,
+    body: [u8],
+) -> Vec<u8> {
+    let fields = std.bytes.Bytes.new()
+    push_hdr_str(mut fields, HDR_PATH, "o", target.path)
+    push_hdr_str(mut fields, HDR_INTERFACE, "s", target.iface)
+    push_hdr_str(mut fields, HDR_MEMBER, "s", target.member)
+    if !target.dest.is_empty() {
+        push_hdr_str(mut fields, HDR_DESTINATION, "s", target.dest)
+    }
+    if !target.body_sig.is_empty() {
+        push_hdr_sig(mut fields, target.body_sig)
+    }
+    build_frame(MSG_METHOD_CALL, serial, fields.view_of(), body)
+}
+
+pub fn encode_method_return(
+    serial: u32,
+    reply_serial: u32,
+    body_sig: str,
+    body: [u8],
+) -> Vec<u8> {
+    let fields = std.bytes.Bytes.new()
+    push_hdr_u32(mut fields, HDR_REPLY_SERIAL, reply_serial)
+    if !body_sig.is_empty() {
+        push_hdr_sig(mut fields, body_sig)
+    }
+    build_frame(MSG_METHOD_RETURN, serial, fields.view_of(), body)
+}
+
+pub fn encode_error_reply(
+    serial: u32,
+    reply_serial: u32,
+    error_name: str,
+    message: str,
+) -> Vec<u8> {
+    let fields = std.bytes.Bytes.new()
+    push_hdr_u32(mut fields, HDR_REPLY_SERIAL, reply_serial)
+    push_hdr_str(mut fields, HDR_ERROR_NAME, "s", error_name)
+    let body = std.bytes.Bytes.new()
+    if !message.is_empty() {
+        push_hdr_sig(mut fields, "s")
+        push_dbus_str(mut body, message)
+    }
+    build_frame(MSG_ERROR, serial, fields.view_of(), body.view_of())
+}
+
+pub fn build_signal(
+    serial: u32,
+    target: MessageTarget,
+    body: [u8],
+) -> Vec<u8> {
+    let fields = std.bytes.Bytes.new()
+    push_hdr_str(mut fields, HDR_PATH, "o", target.path)
+    push_hdr_str(mut fields, HDR_INTERFACE, "s", target.iface)
+    push_hdr_str(mut fields, HDR_MEMBER, "s", target.member)
+    if !target.body_sig.is_empty() {
+        push_hdr_sig(mut fields, target.body_sig)
+    }
+    build_frame(MSG_SIGNAL, serial, fields.view_of(), body)
+}
+
+pub fn read_u32_le(b: [u8], off: u64) -> u32 fails { cohors_core.CohorsError } {
+    if off > b.len() || b.len() - off < 4u64 {
+        fail wire_err("dbus wire: truncated u32")
+    }
+    let b0 = b[off].to_u32()
+    let b1 = b[off + 1u64].to_u32()
+    let b2 = b[off + 2u64].to_u32()
+    let b3 = b[off + 3u64].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+pub fn read_i32_le(b: [u8], off: u64) -> i32 fails { cohors_core.CohorsError } {
+    read_u32_le(b, off)?.to_i32()
+}
+
+pub fn read_dbus_str(b: [u8], pos: u64, limit: u64) -> (str, u64) fails { cohors_core.CohorsError } {
+    if limit > b.len() || pos > limit {
+        fail wire_err("dbus wire: string offset out of bounds")
+    }
+    let p = align_up(pos, 4u64)
+    if p > limit || limit - p < 4u64 {
+        fail wire_err("dbus wire: truncated string length")
+    }
+    let n = read_u32_le(b, p)?.to_u64()
+    let start = p + 4u64
+    if n > limit - start || (limit - start) - n < 1u64 {
+        fail wire_err("dbus wire: truncated string payload")
+    }
+    let end = start + n
+    if b[end] != 0u8 {
+        fail wire_err("dbus wire: missing string NUL terminator")
+    }
+    let s = try {
+        std.text.from_utf8_slice(b[start..end])?
+    } catch {
+        std.Malformed { .. } => fail wire_err("dbus wire: invalid utf-8 string"),
+    }
+    (move s, end + 1u64)
+}
+
+pub fn read_dbus_sig(b: [u8], pos: u64, limit: u64) -> (str, u64) fails { cohors_core.CohorsError } {
+    if limit > b.len() || pos >= limit {
+        fail wire_err("dbus wire: truncated signature length")
+    }
+    let n = b[pos].to_u64()
+    let start = pos + 1u64
+    if n > limit - start || (limit - start) - n < 1u64 {
+        fail wire_err("dbus wire: truncated signature payload")
+    }
+    let end = start + n
+    if b[end] != 0u8 {
+        fail wire_err("dbus wire: missing signature NUL terminator")
+    }
+    let s = try {
+        std.text.from_utf8_slice(b[start..end])?
+    } catch {
+        std.Malformed { .. } => fail wire_err("dbus wire: invalid utf-8 signature"),
+    }
+    (move s, end + 1u64)
+}
+
+/// Returns the full byte length of the first complete D-Bus message in `buf`, or
+/// `.None` if more bytes are needed. Fails cleanly on corrupt headers.
+pub fn frame_length(buf: [u8]) -> Option<u64> fails { cohors_core.CohorsError } {
+    if buf.len() < 16u64 { return .None }
+    if buf[0u64] != 'l' {
+        fail wire_err("dbus wire: unsupported endianness")
+    }
+    if buf[3u64] != 1u8 {
+        fail wire_err("dbus wire: unsupported protocol version")
+    }
+    let body_len = read_u32_le(buf, 4u64)?.to_u64()
+    let fields_len = read_u32_le(buf, 12u64)?.to_u64()
+    if body_len > MAX_MESSAGE_BYTES || fields_len > MAX_MESSAGE_BYTES {
+        fail wire_err("dbus wire: message exceeds size limit")
+    }
+    let total = align_up(16u64 + fields_len, 8u64) + body_len
+    if buf.len() < total {
+        .None
+    } else {
+        .Some(total)
+    }
+}
+
+pub fn decode_message(frame: [u8]) -> WireMessage fails { cohors_core.CohorsError } {
+    if frame.len() < 16u64 {
+        fail wire_err("dbus wire: short header")
+    }
+    if frame[0u64] != 'l' {
+        fail wire_err("dbus wire: unsupported endianness")
+    }
+    let msg_type = frame[1u64]
+    let flags = frame[2u64]
+    if frame[3u64] != 1u8 {
+        fail wire_err("dbus wire: unsupported protocol version")
+    }
+    if msg_type < MSG_METHOD_CALL || msg_type > MSG_SIGNAL {
+        fail wire_err("dbus wire: unknown message type")
+    }
+    let body_len = read_u32_le(frame, 4u64)?.to_u64()
+    let serial = read_u32_le(frame, 8u64)?
+    let fields_len = read_u32_le(frame, 12u64)?.to_u64()
+    if body_len > MAX_MESSAGE_BYTES || fields_len > MAX_MESSAGE_BYTES {
+        fail wire_err("dbus wire: message exceeds size limit")
+    }
+    let fields_end = 16u64 + fields_len
+    let body_start = align_up(fields_end, 8u64)
+    if body_start > frame.len() || frame.len() - body_start < body_len {
+        fail wire_err("dbus wire: truncated frame")
+    }
+
+    let reply_serial: u32 = 0u32
+    let path = ""
+    let iface = ""
+    let member = ""
+    let dest = ""
+    let sender = ""
+    let error_name = ""
+    let signature = ""
+
+    loop (pos: u64 = 16u64) {
+        let p = align_up(pos, 8u64)
+        if p >= fields_end { break }
+        let code = frame[p]
+        let (sig, val_pos) = read_dbus_sig(frame, p + 1u64, fields_end)?
+        if sig == "s" || sig == "o" {
+            let (s, next_p) = read_dbus_str(frame, val_pos, fields_end)?
+            if code == HDR_PATH { path = move s }
+            else if code == HDR_INTERFACE { iface = move s }
+            else if code == HDR_MEMBER { member = move s }
+            else if code == HDR_DESTINATION { dest = move s }
+            else if code == HDR_SENDER { sender = move s }
+            else if code == HDR_ERROR_NAME { error_name = move s }
+            continue(next_p)
+        } else if sig == "u" {
+            let vp = align_up(val_pos, 4u64)
+            if vp > fields_end || fields_end - vp < 4u64 {
+                fail wire_err("dbus wire: truncated u32 header field")
+            }
+            let v = read_u32_le(frame, vp)?
+            if code == HDR_REPLY_SERIAL { reply_serial = v }
+            continue(vp + 4u64)
+        } else if sig == "g" {
+            let (g, next_p) = read_dbus_sig(frame, val_pos, fields_end)?
+            if code == HDR_SIGNATURE { signature = move g }
+            continue(next_p)
+        } else if sig == "y" {
+            if val_pos >= fields_end {
+                fail wire_err("dbus wire: truncated byte header field")
+            }
+            continue(val_pos + 1u64)
+        } else if sig == "b" || sig == "i" {
+            let vp = align_up(val_pos, 4u64)
+            if vp > fields_end || fields_end - vp < 4u64 {
+                fail wire_err("dbus wire: truncated 32-bit header field")
+            }
+            continue(vp + 4u64)
+        } else {
+            fail wire_err("dbus wire: unsupported header field signature: $sig")
+        }
+    }
+
+    let body: Vec<u8> = Vec.with_capacity(body_len)
+    for i in 0..body_len {
+        body.push(frame[body_start + i])
+    }
+
+    WireMessage {
+        msg_type,
+        flags,
+        serial,
+        reply_serial,
+        path,
+        iface,
+        member,
+        dest,
+        sender,
+        error_name,
+        signature,
+        body,
+    }
+}
+
+// --- Standard D-Bus & org.freedesktop.Notifications message codecs ---
+
+pub fn encode_hello(serial: u32) -> Vec<u8> {
+    let empty: Vec<u8> = []
+    build_method_call(
+        serial,
+        MessageTarget {
+            dest: "org.freedesktop.DBus",
+            path: "/org/freedesktop/DBus",
+            iface: "org.freedesktop.DBus",
+            member: "Hello",
+            body_sig: "",
+        },
+        empty.view_of(),
+    )
+}
+
+pub fn decode_hello_reply(msg: WireMessage) -> str fails { cohors_core.CohorsError } {
+    if msg.msg_type == MSG_ERROR {
+        fail wire_err("dbus Hello failed: ${msg.error_name}")
+    }
+    if msg.msg_type != MSG_METHOD_RETURN {
+        fail wire_err("dbus Hello: unexpected message type")
+    }
+    let body = msg.body.view_of()
+    let (name, _) = read_dbus_str(body, 0u64, body.len())?
+    name
+}
+
+pub fn encode_add_match(serial: u32, rule: str) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    push_dbus_str(mut body, rule)
+    build_method_call(
+        serial,
+        MessageTarget {
+            dest: "org.freedesktop.DBus",
+            path: "/org/freedesktop/DBus",
+            iface: "org.freedesktop.DBus",
+            member: "AddMatch",
+            body_sig: "s",
+        },
+        body.view_of(),
+    )
+}
+
+pub fn decode_add_match_body(body: [u8]) -> str fails { cohors_core.CohorsError } {
+    let (rule, _) = read_dbus_str(body, 0u64, body.len())?
+    rule
+}
+
+pub fn encode_notify_body(payload: NotifyPayload) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    push_dbus_str(mut b, payload.app_name)
+    pad_to(mut b, 4u64)
+    b.push_u32_le(payload.replaces_id)
+    push_dbus_str(mut b, payload.app_icon)
+    push_dbus_str(mut b, payload.summary)
+    push_dbus_str(mut b, payload.body)
+
+    // actions: as (array of strings, element align = 4)
+    let acts = std.bytes.Bytes.new()
+    for a in payload.actions {
+        push_dbus_str(mut acts, a)
+    }
+    pad_to(mut b, 4u64)
+    b.push_u32_le(acts.len().to_u32())
+    b.push_bytes(acts.view_of())
+
+    // hints: a{sv} (array of dict entries, element align = 8)
+    let hints = std.bytes.Bytes.new()
+    for h in payload.hints {
+        pad_to(mut hints, 8u64)
+        push_dbus_str(mut hints, h.key)
+        match h.value {
+            .Byte { value } => {
+                push_dbus_sig(mut hints, "y")
+                hints.push_byte(value)
+            }
+            .Bool { value } => {
+                push_dbus_sig(mut hints, "b")
+                pad_to(mut hints, 4u64)
+                hints.push_u32_le(if value { 1u32 } else { 0u32 })
+            }
+            .Str { value } => {
+                push_dbus_sig(mut hints, "s")
+                push_dbus_str(mut hints, value)
+            }
+            .Uint32 { value } => {
+                push_dbus_sig(mut hints, "u")
+                pad_to(mut hints, 4u64)
+                hints.push_u32_le(value)
+            }
+            .Int32 { value } => {
+                push_dbus_sig(mut hints, "i")
+                pad_to(mut hints, 4u64)
+                hints.push_u32_le(value.to_u32())
+            }
+        }
+    }
+    pad_to(mut b, 4u64)
+    b.push_u32_le(hints.len().to_u32())
+    pad_to(mut b, 8u64)
+    b.push_bytes(hints.view_of())
+
+    pad_to(mut b, 4u64)
+    b.push_u32_le(payload.expire_timeout.to_u32())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_notify_body(body: [u8]) -> NotifyPayload fails { cohors_core.CohorsError } {
+    let limit = body.len()
+    let (app_name, p1) = read_dbus_str(body, 0u64, limit)?
+    let p_rep = align_up(p1, 4u64)
+    let replaces_id = read_u32_le(body, p_rep)?
+    let (app_icon, p2) = read_dbus_str(body, p_rep + 4u64, limit)?
+    let (summary, p3) = read_dbus_str(body, p2, limit)?
+    let (body_txt, p4) = read_dbus_str(body, p3, limit)?
+
+    // actions: as
+    let p_acts_len = align_up(p4, 4u64)
+    let acts_len = read_u32_le(body, p_acts_len)?.to_u64()
+    let acts_start = p_acts_len + 4u64
+    if acts_start > limit || limit - acts_start < acts_len {
+        fail wire_err("dbus wire: truncated Notify actions array")
+    }
+    let acts_end = acts_start + acts_len
+    let actions: Vec<str> = []
+    loop (pos: u64 = acts_start) {
+        if pos >= acts_end { break }
+        let (s, next_p) = read_dbus_str(body, pos, acts_end)?
+        actions.push(move s)
+        continue(next_p)
+    }
+
+    // hints: a{sv}
+    let p_hints_len = align_up(acts_end, 4u64)
+    let hints_len = read_u32_le(body, p_hints_len)?.to_u64()
+    let hints_start = align_up(p_hints_len + 4u64, 8u64)
+    if hints_start > limit || limit - hints_start < hints_len {
+        fail wire_err("dbus wire: truncated Notify hints dictionary")
+    }
+    let hints_end = hints_start + hints_len
+    let hints: Vec<NotifyHint> = []
+    loop (pos: u64 = hints_start) {
+        let p = align_up(pos, 8u64)
+        if p >= hints_end { break }
+        let (key, p_sig) = read_dbus_str(body, p, hints_end)?
+        let (sig, p_val) = read_dbus_sig(body, p_sig, hints_end)?
+        if sig == "y" {
+            if p_val >= hints_end {
+                fail wire_err("dbus wire: truncated byte hint")
+            }
+            hints.push(NotifyHint { key, value: .Byte { value: body[p_val] } })
+            continue(p_val + 1u64)
+        } else if sig == "b" {
+            let vp = align_up(p_val, 4u64)
+            if vp > hints_end || hints_end - vp < 4u64 {
+                fail wire_err("dbus wire: truncated bool hint")
+            }
+            let raw = read_u32_le(body, vp)?
+            if raw > 1u32 {
+                fail wire_err("dbus wire: invalid bool hint value")
+            }
+            hints.push(NotifyHint { key, value: .Bool { value: raw == 1u32 } })
+            continue(vp + 4u64)
+        } else if sig == "s" {
+            let (s, next_p) = read_dbus_str(body, p_val, hints_end)?
+            hints.push(NotifyHint { key, value: .Str { value: move s } })
+            continue(next_p)
+        } else if sig == "u" {
+            let vp = align_up(p_val, 4u64)
+            if vp > hints_end || hints_end - vp < 4u64 {
+                fail wire_err("dbus wire: truncated u32 hint")
+            }
+            let v = read_u32_le(body, vp)?
+            hints.push(NotifyHint { key, value: .Uint32 { value: v } })
+            continue(vp + 4u64)
+        } else if sig == "i" {
+            let vp = align_up(p_val, 4u64)
+            if vp > hints_end || hints_end - vp < 4u64 {
+                fail wire_err("dbus wire: truncated i32 hint")
+            }
+            let v = read_i32_le(body, vp)?
+            hints.push(NotifyHint { key, value: .Int32 { value: v } })
+            continue(vp + 4u64)
+        } else {
+            fail wire_err("dbus wire: unsupported Notify hint signature: $sig")
+        }
+    }
+
+    let p_exp = align_up(hints_end, 4u64)
+    let expire_timeout = read_i32_le(body, p_exp)?
+
+    NotifyPayload {
+        app_name,
+        replaces_id,
+        app_icon,
+        summary,
+        body: body_txt,
+        actions,
+        hints,
+        expire_timeout,
+    }
+}
+
+pub fn encode_notify(serial: u32, payload: NotifyPayload) -> Vec<u8> {
+    let body = encode_notify_body(payload)
+    build_method_call(
+        serial,
+        MessageTarget {
+            dest: "org.freedesktop.Notifications",
+            path: "/org/freedesktop/Notifications",
+            iface: "org.freedesktop.Notifications",
+            member: "Notify",
+            body_sig: "susssasa{sv}i",
+        },
+        body.view_of(),
+    )
+}
+
+pub fn decode_notify_reply(msg: WireMessage) -> u32 fails { cohors_core.CohorsError } {
+    if msg.msg_type == MSG_ERROR {
+        fail wire_err("dbus Notify failed: ${msg.error_name}")
+    }
+    if msg.msg_type != MSG_METHOD_RETURN {
+        fail wire_err("dbus Notify: unexpected message type")
+    }
+    read_u32_le(msg.body.view_of(), 0u64)?
+}
+
+pub fn encode_close_notification(serial: u32, notif_id: u32) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_le(notif_id)
+    build_method_call(
+        serial,
+        MessageTarget {
+            dest: "org.freedesktop.Notifications",
+            path: "/org/freedesktop/Notifications",
+            iface: "org.freedesktop.Notifications",
+            member: "CloseNotification",
+            body_sig: "u",
+        },
+        body.view_of(),
+    )
+}
+
+pub fn decode_close_notification_body(body: [u8]) -> u32 fails { cohors_core.CohorsError } {
+    read_u32_le(body, 0u64)?
+}
+
+pub fn encode_action_invoked_signal(serial: u32, notif_id: u32, action_key: str) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_le(notif_id)
+    push_dbus_str(mut body, action_key)
+    build_signal(
+        serial,
+        MessageTarget {
+            dest: "",
+            path: "/org/freedesktop/Notifications",
+            iface: "org.freedesktop.Notifications",
+            member: "ActionInvoked",
+            body_sig: "us",
+        },
+        body.view_of(),
+    )
+}
+
+pub fn encode_notification_closed_signal(serial: u32, notif_id: u32, reason: u32) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_le(notif_id)
+    body.push_u32_le(reason)
+    build_signal(
+        serial,
+        MessageTarget {
+            dest: "",
+            path: "/org/freedesktop/Notifications",
+            iface: "org.freedesktop.Notifications",
+            member: "NotificationClosed",
+            body_sig: "uu",
+        },
+        body.view_of(),
+    )
+}
+
+pub fn decode_notification_signal(msg: WireMessage) -> Option<NotificationSignal> fails { cohors_core.CohorsError } {
+    if msg.msg_type != MSG_SIGNAL { return .None }
+    if msg.iface != "org.freedesktop.Notifications" { return .None }
+    let body = msg.body.view_of()
+    if msg.member == "ActionInvoked" {
+        let notif_id = read_u32_le(body, 0u64)?
+        let (action_key, _) = read_dbus_str(body, 4u64, body.len())?
+        return .Some(.ActionInvoked { notif_id, action_key })
+    }
+    if msg.member == "NotificationClosed" {
+        let notif_id = read_u32_le(body, 0u64)?
+        let reason = read_u32_le(body, 4u64)?
+        return .Some(.NotificationClosed { notif_id, reason })
+    }
+    .None
+}

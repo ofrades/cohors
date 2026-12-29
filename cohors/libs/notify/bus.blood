@@ -1,0 +1,517 @@
+namespace cohors_notify
+
+// Persistent non-blocking AF_UNIX D-Bus v1 session bus client.
+// Pure Blood over std.sys.Unix + std.sys.Net + std.sys.Poll (zero C / FFI).
+
+priv const NOTIFICATIONS_MATCH_RULE: str = "type='signal',interface='org.freedesktop.Notifications'"
+priv const DEFAULT_RPC_TIMEOUT_MS: i32 = 5000i32
+priv const MAX_AUTH_LINE_BYTES: u64 = 4096u64
+
+priv fn bus_err(move message: str) -> cohors_core.CohorsError {
+    cohors_core.CohorsError.external(move message)
+}
+
+priv fn io_err(prefix: str, e: std.sys.IoError) -> cohors_core.CohorsError {
+    let msg = std.sys.IoKind.message(e.kind)
+    if e.path.is_empty() {
+        cohors_core.CohorsError.external("$prefix: $msg")
+    } else {
+        cohors_core.CohorsError.external("$prefix (${e.path}): $msg")
+    }
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+priv fn percent_decode(s: str) -> str fails { cohors_core.CohorsError } {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    loop (i: u64 = 0u64) {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == '%' {
+            if i + 2u64 >= s.len() {
+                fail bus_err("dbus address: truncated percent-escape")
+            }
+            let .Some(hi) = hex_val(s.byte(i + 1u64)) else {
+                fail bus_err("dbus address: invalid percent-escape")
+            }
+            let .Some(lo) = hex_val(s.byte(i + 2u64)) else {
+                fail bus_err("dbus address: invalid percent-escape")
+            }
+            out.push_byte((hi << 4u8) | lo)
+            continue(i + 3u64)
+        }
+        out.push_byte(b)
+        continue(i + 1u64)
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => fail bus_err("dbus address: invalid utf-8 path"),
+    }
+}
+
+/// Parses `DBUS_SESSION_BUS_ADDRESS` and extracts the first `unix:path=...` socket path.
+/// Supports comma-separated key=value pairs (e.g. `guid=...`) and semicolon-separated
+/// fallback address entries.
+pub fn parse_session_bus_path(addr: str) -> str fails { cohors_core.CohorsError } {
+    let trimmed = addr.trim()
+    if trimmed.is_empty() {
+        fail bus_err("DBUS_SESSION_BUS_ADDRESS is unset or empty")
+    }
+    for entry in trimmed.split(";") {
+        let e = entry.trim()
+        if !e.starts_with("unix:") { continue }
+        let rest: str = e[5..e.len()].clone()
+        for part in rest.split(",") {
+            if part.starts_with("path=") {
+                let raw: view str = part[5..part.len()]
+                let decoded = percent_decode(raw.clone())?
+                if !decoded.is_empty() {
+                    return decoded
+                }
+            }
+        }
+    }
+    fail bus_err("DBUS_SESSION_BUS_ADDRESS has no unix:path= entry")
+}
+
+/// Encodes ASCII string bytes as lowercase hex for SASL EXTERNAL.
+pub fn hex_encode_ascii(s: str) -> str {
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(s.len() * 2u64)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(hex.byte((b >> 4u8).to_u64()))
+        out.push_byte(hex.byte((b & 0x0Fu8).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+/// Reads the current process's real UID from `/proc/self/status` (`Uid:` line).
+pub fn read_self_uid() -> str needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    let status = try {
+        std.sys.Fs.read_text("/proc/self/status")?
+    } catch {
+        std.sys.IoError { path, kind } => fail io_err("read /proc/self/status", std.sys.IoError { path, kind }),
+        std.Malformed { .. } => fail bus_err("malformed utf-8 in /proc/self/status"),
+    }
+    for line in status.lines() {
+        if line.starts_with("Uid:") {
+            let rest: view str = line[4..line.len()]
+            let trimmed = rest.trim()
+            for tok in trimmed.split("\t") {
+                let t = tok.trim()
+                if !t.is_empty() {
+                    // Also guard against spaces if formatted with spaces
+                    for piece in t.split(" ") {
+                        let p = piece.trim()
+                        if !p.is_empty() { return p }
+                    }
+                }
+            }
+        }
+    }
+    fail bus_err("could not read Uid from /proc/self/status")
+}
+
+priv fn timeout_to_ns(timeout_ms: i32) -> Option<u64> {
+    if timeout_ms < 0i32 {
+        .None
+    } else {
+        .Some(timeout_ms.to_u64() * 1000000u64)
+    }
+}
+
+priv fn wait_fd(
+    fd: std.os.Fd,
+    interest: std.sys.Interest,
+    timeout_ms: i32,
+) -> bool needs { std.sys.Poll } fails { cohors_core.CohorsError } {
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        e => fail io_err("poll open", e),
+    }
+    defer close_poller(mut poller)?
+
+    try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, interest)?
+    } catch {
+        e => fail io_err("poll register", e),
+    }
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let ready = try {
+        std.sys.Poll.wait(mut poller, mut events, timeout_to_ns(timeout_ms))?
+    } catch {
+        e => fail io_err("poll wait", e),
+    }
+    ready > 0u64
+}
+
+priv fn close_poller(mut poller: std.sys.Poller) needs { std.sys.Poll } fails { cohors_core.CohorsError } {
+    try {
+        std.sys.Poll.close(mut poller)?
+    } catch {
+        e => fail io_err("poll close", e),
+    }
+}
+
+priv fn send_all_nb(
+    fd: std.os.Fd,
+    data: [u8],
+    timeout_ms: i32,
+) needs { std.sys.Net, std.sys.Poll } fails { cohors_core.CohorsError } {
+    if data.is_empty() { return }
+    let tx = std.bytes.Bytes.with_capacity(data.len())
+    tx.push_bytes(data)
+    let total = tx.len()
+
+    loop (sent: u64 = 0u64) {
+        if sent >= total { return }
+        let step: Option<u64> = try {
+            let n = std.sys.Net.send_from(fd, tx, sent)?
+            .Some(n)
+        } catch {
+            std.sys.IoError { kind, path } => {
+                if kind == .WouldBlock {
+                    .None
+                } else if kind == .BrokenPipe || kind == .UnexpectedEof {
+                    fail bus_err("dbus eof: peer closed during write")
+                } else {
+                    fail io_err("dbus send", std.sys.IoError { path, kind })
+                }
+            }
+        }
+        if step is .Some(n) {
+            if n == 0u64 {
+                fail bus_err("dbus eof: zero-byte write")
+            }
+            continue(sent + n)
+        }
+        let ready = wait_fd(fd, std.sys.Interest.of(.Writable), timeout_ms)?
+        if !ready {
+            fail bus_err("dbus write timed out")
+        }
+        continue(sent)
+    }
+}
+
+/// Attempts a single non-blocking read into `rx`, waiting up to `timeout_ms` if no bytes
+/// are immediately available. Returns `true` if bytes were appended, `false` on timeout.
+/// Fails with `"dbus eof..."` on peer close.
+priv fn recv_some_nb(
+    fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+    timeout_ms: i32,
+) -> bool needs { std.sys.Net, std.sys.Poll } fails { cohors_core.CohorsError } {
+    let first: Option<u64> = try {
+        let n = std.sys.Net.recv(fd, mut rx)?
+        .Some(n)
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind == .WouldBlock {
+                .None
+            } else if kind == .BrokenPipe || kind == .UnexpectedEof {
+                fail bus_err("dbus eof: peer closed during read")
+            } else {
+                fail io_err("dbus recv", std.sys.IoError { path, kind })
+            }
+        }
+    }
+    if first is .Some(n) {
+        if n == 0u64 {
+            fail bus_err("dbus eof: peer closed")
+        }
+        return true
+    }
+
+    if timeout_ms == 0i32 {
+        return false
+    }
+    let ready = wait_fd(fd, std.sys.Interest.of(.Readable), timeout_ms)?
+    if !ready {
+        return false
+    }
+    let second: Option<u64> = try {
+        let n = std.sys.Net.recv(fd, mut rx)?
+        .Some(n)
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind == .WouldBlock {
+                .None
+            } else if kind == .BrokenPipe || kind == .UnexpectedEof {
+                fail bus_err("dbus eof: peer closed during read")
+            } else {
+                fail io_err("dbus recv", std.sys.IoError { path, kind })
+            }
+        }
+    }
+    if second is .Some(n) {
+        if n == 0u64 {
+            fail bus_err("dbus eof: peer closed")
+        }
+        return true
+    }
+    false
+}
+
+priv fn read_auth_line(
+    fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+    timeout_ms: i32,
+) -> str needs { std.sys.Net, std.sys.Poll } fails { cohors_core.CohorsError } {
+    loop {
+        let v = rx.view_of()
+        let found: Option<u64> = for i in 0..v.len() {
+            if v[i] == '\n' { break .Some(i) }
+        } else {
+            .None
+        }
+        if found is .Some(nl) {
+            let line = try {
+                std.text.from_utf8_slice(v[0..nl])?
+            } catch {
+                std.Malformed { .. } => fail bus_err("dbus auth: invalid utf-8 response"),
+            }
+            let remain = std.bytes.Bytes.new()
+            if nl + 1u64 < v.len() {
+                remain.push_bytes(v[(nl + 1u64)..v.len()])
+            }
+            rx = move remain
+            return line.trim()
+        }
+        if rx.len() > MAX_AUTH_LINE_BYTES {
+            fail bus_err("dbus auth: response line too long")
+        }
+        let got = recv_some_nb(fd, mut rx, timeout_ms)?
+        if !got {
+            fail bus_err("dbus auth: timed out waiting for response")
+        }
+        continue
+    }
+}
+
+priv fn pop_buffered_message(mut rx: std.bytes.Bytes) -> Option<WireMessage> fails { cohors_core.CohorsError } {
+    let v = rx.view_of()
+    let maybe_len = frame_length(v)?
+    let .Some(total) = maybe_len else {
+        return .None
+    }
+    let msg = decode_message(v[0..total])?
+    let remain = std.bytes.Bytes.new()
+    if total < v.len() {
+        remain.push_bytes(v[total..v.len()])
+    }
+    rx = move remain
+    .Some(move msg)
+}
+
+/// Returns `true` when `e` indicates a closed/broken D-Bus socket that should trigger reconnect.
+pub fn is_bus_eof_error(e: cohors_core.CohorsError) -> bool {
+    match e {
+        .External { message } => message.starts_with("dbus eof"),
+        _ => false,
+    }
+}
+
+/// Persistent non-blocking D-Bus v1 connection over an `AF_UNIX` stream socket.
+/// Linear so callers cannot leak the file descriptor; close with `DbusConn.close(move c)`.
+pub linear struct DbusConn {
+    priv fd: std.os.Fd
+    priv rx: std.bytes.Bytes
+    priv next_serial: u32
+    priv unique_name: str
+    priv pending: Vec<WireMessage>
+}
+
+pub fn DbusConn.fd(c: DbusConn) -> std.os.BorrowedFd {
+    c.fd.borrow()
+}
+
+pub fn DbusConn.unique_name(c: DbusConn) -> str {
+    c.unique_name.clone()
+}
+
+pub fn DbusConn.close(move c: DbusConn) needs { std.sys.Net } {
+    let DbusConn { fd, .. } = c
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Connects to the user session bus from `DBUS_SESSION_BUS_ADDRESS`, authenticates
+/// via SASL `EXTERNAL` using `/proc/self/status` `Uid:`, calls `Hello`, and registers
+/// an `AddMatch` rule for `org.freedesktop.Notifications` signals.
+pub fn DbusConn.connect_session() -> DbusConn
+    needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll }
+    fails { cohors_core.CohorsError } {
+    let addr = std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? ""
+    let sock_path = parse_session_bus_path(addr)?
+    let uid = read_self_uid()?
+    DbusConn.connect_path(sock_path, uid)?
+}
+
+/// Connects to an explicit Unix socket path and performs SASL `EXTERNAL` + `Hello` + `AddMatch`.
+pub fn DbusConn.connect_path(path: str, uid: str) -> DbusConn
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll }
+    fails { cohors_core.CohorsError } {
+    let fd = try {
+        std.sys.Unix.connect(path)?
+    } catch {
+        e => fail io_err("dbus connect", e),
+    }
+    DbusConn.connect_fd(move fd, uid)?
+}
+
+/// Performs SASL `EXTERNAL` auth, `Hello`, and `AddMatch` over an already-connected
+/// Unix stream socket `fd` (takes ownership of `fd`, closing it on any failure).
+pub fn DbusConn.connect_fd(move fd: std.os.Fd, uid: str) -> DbusConn
+    needs { std.sys.Net, std.sys.Poll }
+    fails { cohors_core.CohorsError } {
+    let conn = DbusConn {
+        fd: move fd,
+        rx: std.bytes.Bytes.new(),
+        next_serial: 1u32,
+        unique_name: "",
+        pending: [],
+    }
+    errdefer DbusConn.close(move conn)
+
+    try {
+        std.sys.Net.set_nonblocking(conn.fd, true)?
+    } catch {
+        e => fail io_err("dbus set_nonblocking", e),
+    }
+
+    let auth = std.bytes.Bytes.new()
+    auth.push_byte(0u8)
+    auth.push_str("AUTH EXTERNAL ")
+    auth.push_str(hex_encode_ascii(uid))
+    auth.push_str("\r\n")
+    send_all_nb(conn.fd, auth.view_of(), DEFAULT_RPC_TIMEOUT_MS)?
+
+    let resp = read_auth_line(conn.fd, mut conn.rx, DEFAULT_RPC_TIMEOUT_MS)?
+    if !resp.starts_with("OK ") {
+        fail bus_err("dbus auth rejected: $resp")
+    }
+    let begin = std.bytes.of_str("BEGIN\r\n")
+    send_all_nb(conn.fd, begin.view_of(), DEFAULT_RPC_TIMEOUT_MS)?
+
+    // Hello
+    let hello_serial = DbusConn.alloc_serial(mut conn)
+    let hello_frame = encode_hello(hello_serial)
+    send_all_nb(conn.fd, hello_frame.view_of(), DEFAULT_RPC_TIMEOUT_MS)?
+    let hello_reply = DbusConn.wait_reply(mut conn, hello_serial, DEFAULT_RPC_TIMEOUT_MS)?
+    conn.unique_name = decode_hello_reply(hello_reply)?
+
+    // AddMatch for org.freedesktop.Notifications signals
+    let match_serial = DbusConn.alloc_serial(mut conn)
+    let match_frame = encode_add_match(match_serial, NOTIFICATIONS_MATCH_RULE)
+    send_all_nb(conn.fd, match_frame.view_of(), DEFAULT_RPC_TIMEOUT_MS)?
+    let match_reply = DbusConn.wait_reply(mut conn, match_serial, DEFAULT_RPC_TIMEOUT_MS)?
+    if match_reply.msg_type == MSG_ERROR {
+        fail bus_err("dbus AddMatch failed: ${match_reply.error_name}")
+    }
+
+    conn
+}
+
+priv fn DbusConn.alloc_serial(mut c: DbusConn) -> u32 {
+    let s = c.next_serial
+    c.next_serial = if s == 4294967295u32 { 1u32 } else { s + 1u32 }
+    s
+}
+
+priv fn DbusConn.recv_frame(
+    mut c: DbusConn,
+    timeout_ms: i32,
+) -> Option<WireMessage> needs { std.sys.Net, std.sys.Poll } fails { cohors_core.CohorsError } {
+    if pop_buffered_message(mut c.rx)? is .Some(msg) {
+        return .Some(move msg)
+    }
+    let got = recv_some_nb(c.fd, mut c.rx, timeout_ms)?
+    if !got {
+        return .None
+    }
+    // We received bytes; if the frame is still partial, keep reading with the same timeout.
+    loop {
+        if pop_buffered_message(mut c.rx)? is .Some(msg) {
+            return .Some(move msg)
+        }
+        let more = recv_some_nb(c.fd, mut c.rx, timeout_ms)?
+        if !more {
+            return .None
+        }
+        continue
+    }
+}
+
+priv fn DbusConn.wait_reply(
+    mut c: DbusConn,
+    serial: u32,
+    timeout_ms: i32,
+) -> WireMessage needs { std.sys.Net, std.sys.Poll } fails { cohors_core.CohorsError } {
+    loop {
+        let maybe_msg = DbusConn.recv_frame(mut c, timeout_ms)?
+        let .Some(msg) = maybe_msg else {
+            fail bus_err("dbus timed out waiting for reply to serial $serial")
+        }
+        if (msg.msg_type == MSG_METHOD_RETURN || msg.msg_type == MSG_ERROR) && msg.reply_serial == serial {
+            return msg
+        }
+        // Buffer interleaved signals or other messages so nothing is lost.
+        c.pending.push(move msg)
+        continue
+    }
+}
+
+/// Calls `org.freedesktop.Notifications.Notify` and returns the server-assigned notification ID.
+pub fn DbusConn.call_notify(
+    mut c: DbusConn,
+    payload: NotifyPayload,
+) -> u32 needs { std.sys.Net, std.sys.Poll } fails { cohors_core.CohorsError } {
+    let serial = DbusConn.alloc_serial(mut c)
+    let frame = encode_notify(serial, payload)
+    send_all_nb(c.fd, frame.view_of(), DEFAULT_RPC_TIMEOUT_MS)?
+    let reply = DbusConn.wait_reply(mut c, serial, DEFAULT_RPC_TIMEOUT_MS)?
+    decode_notify_reply(reply)?
+}
+
+/// Calls `org.freedesktop.Notifications.CloseNotification` for `notif_id`.
+pub fn DbusConn.call_close_notification(
+    mut c: DbusConn,
+    notif_id: u32,
+) needs { std.sys.Net, std.sys.Poll } fails { cohors_core.CohorsError } {
+    let serial = DbusConn.alloc_serial(mut c)
+    let frame = encode_close_notification(serial, notif_id)
+    send_all_nb(c.fd, frame.view_of(), DEFAULT_RPC_TIMEOUT_MS)?
+    let reply = DbusConn.wait_reply(mut c, serial, DEFAULT_RPC_TIMEOUT_MS)?
+    if reply.msg_type == MSG_ERROR {
+        fail bus_err("dbus CloseNotification failed: ${reply.error_name}")
+    }
+}
+
+/// Polls for the next incoming D-Bus message (returning buffered signals first).
+/// `timeout_ms < 0` waits indefinitely, `0` is non-blocking, `> 0` waits up to `timeout_ms`.
+pub fn DbusConn.poll_message(
+    mut c: DbusConn,
+    timeout_ms: i32,
+) -> Option<WireMessage> needs { std.sys.Net, std.sys.Poll } fails { cohors_core.CohorsError } {
+    if !c.pending.is_empty() {
+        // FIFO pop from index 0
+        let first = c.pending.get_cloned(0u64)
+        let rest: Vec<WireMessage> = Vec.with_capacity(c.pending.len() - 1u64)
+        for i in 1..c.pending.len() {
+            if c.pending.get_cloned(i) is .Some(m) {
+                rest.push(move m)
+            }
+        }
+        c.pending = move rest
+        return first
+    }
+    DbusConn.recv_frame(mut c, timeout_ms)?
+}

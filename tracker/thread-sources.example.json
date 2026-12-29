@@ -1,6 +1,0 @@
-{
-  "sources": [
-    { "label": "cohors", "path": "~/Work/cohors", "prefix": "COH" },
-    { "label": "my-app", "path": "~/Work/my-app", "prefix": "APP" }
-  ]
-}

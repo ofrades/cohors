@@ -1,0 +1,2095 @@
+namespace cohors_replica
+
+// Deterministic causal reducer shared by local `record()` and remote `ingest()`,
+// plus `field_heads` conflict tracking, lifecycle tombstones, hierarchy cycle
+// detection, owner-only authority validation, `rebuild_projections`, and
+// `canonical_snapshot`.
+
+// --- Mutation payload schemas ---
+
+@derive(std.Json)
+pub struct FolderCreatePayload {
+    pub name: str
+    pub parent_folder_id: Option<str> = .None
+    pub created_at: str
+}
+
+@derive(std.Json)
+pub struct FolderUpdatePayload {
+    pub name: Option<str> = .None
+    pub parent_folder_id: Option<str> = .None
+    pub clear_parent: bool = false
+}
+
+@derive(std.Json)
+pub struct ProjectCreatePayload {
+    pub name: str
+    pub prefix: str
+    pub next_task_number: i64 = 1
+    pub color: str
+    pub folder_id: Option<str> = .None
+    pub created_at: str
+}
+
+@derive(std.Json)
+pub struct ProjectUpdatePayload {
+    pub name: Option<str> = .None
+    pub prefix: Option<str> = .None
+    pub color: Option<str> = .None
+    pub folder_id: Option<str> = .None
+    pub clear_folder: bool = false
+}
+
+@derive(std.Json)
+pub struct WorkspaceUpsertPayload {
+    pub host_id: str
+    pub repo_id: Option<str> = .None
+    pub path: Option<str> = .None
+    pub t3_project_id: Option<str> = .None
+    pub environment_id: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct TaskCreatePayload {
+    pub project_id: str
+    pub home_id: str
+    pub workspace_id: str
+    pub number: i64
+    pub title: str
+    pub description: str = ""
+    pub status: str = "todo"
+    pub priority: str = "none"
+    pub due_date: Option<str> = .None
+    pub parent_task_id: Option<str> = .None
+    pub position: f64 = 0.0
+    pub created_at: str
+    pub updated_at: str
+}
+
+@derive(std.Json)
+pub struct TaskUpdatePayload {
+    pub title: Option<str> = .None
+    pub description: Option<str> = .None
+    pub status: Option<str> = .None
+    pub priority: Option<str> = .None
+    pub due_date: Option<str> = .None
+    pub clear_due_date: bool = false
+    pub parent_task_id: Option<str> = .None
+    pub clear_parent: bool = false
+    pub position: Option<f64> = .None
+    pub updated_at: str = ""
+}
+
+@derive(std.Json)
+pub struct LifecyclePayload {
+    pub expected_heads: Vec<ChangeId> = []
+    pub reason: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct LabelCreatePayload {
+    pub project_id: str
+    pub name: str
+    pub color: str
+}
+
+@derive(std.Json)
+pub struct LabelUpdatePayload {
+    pub name: Option<str> = .None
+    pub color: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct TaskLabelPayload {
+    pub task_id: str
+    pub label_id: str
+}
+
+@derive(std.Json)
+pub struct CitationRefPayload {
+    pub offset_utf16: i64
+    pub cited_id: str
+}
+
+@derive(std.Json)
+pub struct CommentAddPayload {
+    pub task_id: str
+    pub kind: str
+    pub author_name: str
+    pub role_name: Option<str> = .None
+    pub thread_host: Option<str> = .None
+    pub thread_id: Option<str> = .None
+    pub body: str
+    pub created_at: str
+    pub seq: Option<i64> = .None
+    pub citations: Vec<CitationRefPayload> = []
+}
+
+@derive(std.Json)
+pub struct CommentReadPayload {
+    pub comment_id: str
+}
+
+@derive(std.Json)
+pub struct AttachmentAddPayload {
+    pub task_id: Option<str> = .None
+    pub comment_id: Option<str> = .None
+    pub file_name: str
+    pub mime: str
+    pub size_bytes: i64
+    pub digest: str
+    pub is_image: i64 = 0
+    pub created_at: str
+}
+
+@derive(std.Json)
+pub struct TaskThreadUpsertPayload {
+    pub task_id: str
+    pub host_id: str
+    pub workspace_id: str
+    pub thread_id: str
+    pub role_name: str
+    pub title: str
+    pub live_status: str
+    pub attached_at: str
+    pub updated_at: str
+}
+
+@derive(std.Json)
+pub struct HandoffNoticeAddPayload {
+    pub task_id: str
+    pub event: str
+    pub author_name: str
+    pub message: str
+    pub created_at: str
+}
+
+@derive(std.Json)
+pub struct HandoffNoticeDeliverPayload {
+    pub owner_id: str
+    pub delivered_at: str
+    pub delivered_to: str
+    pub delivery_note: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct InboxItemCreatePayload {
+    pub kind: str
+    pub owner_id: str
+    pub task_id: Option<str> = .None
+    pub task_key: Option<str> = .None
+    pub run_id: Option<str> = .None
+    pub ask_name: Option<str> = .None
+    pub generation: i64 = 1
+    pub reply_host: Option<str> = .None
+    pub reply_thread_id: Option<str> = .None
+    pub expected_head_sha: Option<str> = .None
+    pub title: str
+    pub summary: str
+    pub payload_json: Option<str> = .None
+    pub choices_json: Option<str> = .None
+    pub expires_at: Option<str> = .None
+    pub created_at: str
+}
+
+@derive(std.Json)
+pub struct InboxItemTerminalPayload {
+    pub state: str
+    pub resolution_choice: Option<str> = .None
+    pub resolution_note: Option<str> = .None
+    pub resolved_by: Option<str> = .None
+    pub resolved_at: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct InboxItemSignalPayload {
+    pub signal_delivered_at: Option<str> = .None
+    pub signal_error: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct AnswerSubmitPayload {
+    pub item_id: str
+    pub submitter_id: str
+    pub actor_node: str
+    pub generation: i64
+    pub task_id: Option<str> = .None
+    pub run_id: Option<str> = .None
+    pub expected_head_sha: Option<str> = .None
+    pub choice: str
+    pub note: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct AnswerVerdictPayload {
+    pub item_id: str
+    pub state: str
+    pub receipt_id: Option<str> = .None
+    pub reason: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct AssignmentSetPayload {
+    pub owner_id: str
+    pub epoch: i64
+}
+
+@derive(std.Json)
+pub struct WorkflowRunUpsertPayload {
+    pub request_id: str
+    pub host_id: str
+    pub epoch: i64
+    pub repo_id: str
+    pub workspace_id: str
+    pub project_path: str
+    pub task_id: str
+    pub task_key: Option<str> = .None
+    pub base_ref: str
+    pub branch: str
+    pub head_sha: Option<str> = .None
+    pub phase: str
+    pub generation: i64
+    pub active_thread_id: Option<str> = .None
+    pub deadline_at: Option<str> = .None
+    pub payload_json: Option<str> = .None
+    pub result_json: Option<str> = .None
+    pub error: Option<str> = .None
+    pub created_at: str
+    pub updated_at: str
+}
+
+@derive(std.Json)
+pub struct WorkflowStepUpsertPayload {
+    pub run_id: str
+    pub ordinal: i64
+    pub host_id: str
+    pub workspace_id: str
+    pub phase: str
+    pub thread_id: Option<str> = .None
+    pub head_sha: Option<str> = .None
+    pub deadline_at: Option<str> = .None
+    pub payload_json: Option<str> = .None
+    pub result_json: Option<str> = .None
+    pub error: Option<str> = .None
+    pub created_at: str
+    pub updated_at: str
+}
+
+@derive(std.Json)
+pub struct RequestCreatePayload {
+    pub owner_id: str
+    pub epoch: i64
+    pub kind: str
+    pub payload_json: str
+}
+
+@derive(std.Json)
+pub struct RequestVerdictPayload {
+    pub state: str
+    pub receipt_id: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct FeedbackMessageCreatePayload {
+    pub task_id: str
+    pub item_id: str
+    pub expires_at: str
+}
+
+@derive(std.Json)
+pub struct ConfigSetPayload {
+    pub value_json: str
+}
+
+@derive(std.Json)
+pub struct FieldResolvePayload {
+    pub entity_kind: str
+    pub field: str
+    pub expected_heads: Vec<ChangeId>
+    pub value_json: str
+}
+
+// --- Helper utilities for SQL bindings ---
+
+priv fn opt_text(v: Option<str>) -> bsqlite.OwnedVal {
+    match v {
+        .Some(s) => bsqlite.OwnedVal.text(s)
+        .None => bsqlite.OwnedVal.Null
+    }
+}
+
+priv fn opt_i64(v: Option<i64>) -> bsqlite.OwnedVal {
+    match v {
+        .Some(n) => bsqlite.OwnedVal.Int(n)
+        .None => bsqlite.OwnedVal.Null
+    }
+}
+
+priv fn row_str(rows: bsqlite.RowSet, r: u64, c: u64) -> str {
+    if rows.cell(r, c) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+priv fn row_opt_str(rows: bsqlite.RowSet, r: u64, c: u64) -> Option<str> {
+    if rows.cell(r, c) is .Some(v) { v.as_str() } else { .None }
+}
+
+priv fn row_i64(rows: bsqlite.RowSet, r: u64, c: u64) -> i64 {
+    if rows.cell(r, c) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+}
+
+priv fn row_opt_i64(rows: bsqlite.RowSet, r: u64, c: u64) -> Option<i64> {
+    if rows.cell(r, c) is .Some(v) { v.as_i64() } else { .None }
+}
+
+priv fn row_f64(rows: bsqlite.RowSet, r: u64, c: u64) -> f64 {
+    if rows.cell(r, c) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
+}
+
+// --- Causal coverage & field_heads engine ---
+
+/// Returns `true` if `(head_origin, head_seq)` is in the causal past of
+/// `(incoming_origin, incoming_seq, incoming_deps)` (directly or transitively).
+pub fn is_causally_covered(
+    mut store: cohors_store.Store,
+    head_origin: str,
+    head_seq: i64,
+    incoming_origin: str,
+    incoming_seq: i64,
+    incoming_deps: Vec<cohors_core.Frontier>,
+) -> bool
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    if head_origin == incoming_origin && head_seq < incoming_seq {
+        return true
+    }
+    for d in incoming_deps {
+        if d.origin == head_origin && d.applied >= head_seq {
+            return true
+        }
+    }
+    // Transitive BFS over causal parents in `change_log`.
+    let best: Map<str, i64> = Map.new()
+    let queue: Vec<cohors_core.Frontier> = []
+    if incoming_seq > 1 {
+        best.insert(incoming_origin.clone(), incoming_seq - 1)
+        queue.push(cohors_core.Frontier { origin: incoming_origin.clone(), applied: incoming_seq - 1 })
+    }
+    for d in incoming_deps {
+        let prev = best.lookup(d.origin) ?? 0
+        if d.applied > prev {
+            best.insert(d.origin.clone(), d.applied)
+            queue.push(d.clone())
+        }
+    }
+    let idx: u64 = 0
+    while idx < queue.len() {
+        let cur = queue[idx].clone()
+        idx += 1
+        if cur.origin == head_origin && cur.applied >= head_seq {
+            return true
+        }
+        let rows = store.query_params(
+            "SELECT deps_json FROM change_log WHERE origin = ? AND seq = ?",
+            [bsqlite.OwnedVal.text(cur.origin), bsqlite.OwnedVal.Int(cur.applied)],
+        )?
+        if rows.len() == 0 {
+            continue
+        }
+        let deps_text = row_str(rows, 0, 0)
+        let parent_deps = try { std.json.decode<Vec<cohors_core.Frontier>>(deps_text)? } catch { e =>
+            fail cohors_core.CohorsError.storage("corrupt deps_json in change_log: $e")
+        }
+        for pd in parent_deps {
+            if pd.origin == head_origin && pd.applied >= head_seq {
+                return true
+            }
+            let seen = best.lookup(pd.origin) ?? 0
+            if pd.applied > seen {
+                best.insert(pd.origin.clone(), pd.applied)
+                queue.push(pd.clone())
+            }
+        }
+        if cur.applied > 1 {
+            let prev_seq = cur.applied - 1
+            let seen = best.lookup(cur.origin) ?? 0
+            if prev_seq > seen {
+                best.insert(cur.origin.clone(), prev_seq)
+                queue.push(cohors_core.Frontier { origin: cur.origin.clone(), applied: prev_seq })
+            }
+        }
+    }
+    false
+}
+
+/// Lists all current `field_heads` for `(entity_id, field)` in deterministic `(origin, seq)` order.
+pub fn get_field_heads(
+    mut store: cohors_store.Store,
+    entity_id: str,
+    field: str,
+) -> Vec<cohors_core.FieldHead>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let rows = store.query_params(
+        "SELECT entity_id, field, origin, seq, value_json FROM field_heads WHERE entity_id = ? AND field = ? ORDER BY origin ASC, seq ASC",
+        [bsqlite.OwnedVal.text(entity_id), bsqlite.OwnedVal.text(field)],
+    )?
+    let out: Vec<cohors_core.FieldHead> = []
+    for i in 0..rows.len() {
+        out.push(cohors_core.FieldHead {
+            entity_id: row_str(rows, i, 0),
+            field: row_str(rows, i, 1),
+            origin: row_str(rows, i, 2),
+            seq: row_i64(rows, i, 3),
+            value_json: row_str(rows, i, 4),
+        })
+    }
+    out
+}
+
+/// Updates `field_heads` for `(entity_id, field)`:
+/// Discards ONLY heads covered by `(origin, seq, deps)`, inserts the new head,
+/// and returns the stable ID-ordered preview `value_json` (smallest `(origin, seq)`).
+pub fn update_field_head(
+    mut store: cohors_store.Store,
+    entity_id: str,
+    field: str,
+    origin: str,
+    seq: i64,
+    deps: Vec<cohors_core.Frontier>,
+    value_json: str,
+) -> str
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let existing = get_field_heads(mut store, entity_id, field)?
+    for h in existing {
+        if is_causally_covered(mut store, h.origin, h.seq, origin, seq, deps)? {
+            let _ = store.exec_params(
+                "DELETE FROM field_heads WHERE entity_id = ? AND field = ? AND origin = ? AND seq = ?",
+                [
+                    bsqlite.OwnedVal.text(entity_id),
+                    bsqlite.OwnedVal.text(field),
+                    bsqlite.OwnedVal.text(h.origin),
+                    bsqlite.OwnedVal.Int(h.seq),
+                ],
+            )?
+        }
+    }
+    let _ = store.exec_params(
+        "INSERT OR REPLACE INTO field_heads(entity_id, field, origin, seq, value_json) VALUES (?, ?, ?, ?, ?)",
+        [
+            bsqlite.OwnedVal.text(entity_id),
+            bsqlite.OwnedVal.text(field),
+            bsqlite.OwnedVal.text(origin),
+            bsqlite.OwnedVal.Int(seq),
+            bsqlite.OwnedVal.text(value_json),
+        ],
+    )?
+    let after = get_field_heads(mut store, entity_id, field)?
+    if after.len() > 0 {
+        after[0].value_json.clone()
+    } else {
+        value_json.clone()
+    }
+}
+
+/// Returns the lifecycle status of `entity_id`:
+/// `"live"`, `"deleted"`, `"confirmed_deleted"`, or `"conflict_hidden"`.
+pub fn entity_lifecycle_state(mut store: cohors_store.Store, entity_id: str) -> str
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let heads = get_field_heads(mut store, entity_id, "lifecycle")?
+    if heads.len() == 0 {
+        return "live"
+    }
+    let has_live = false
+    let has_deleted = false
+    let has_confirmed = false
+    for h in heads {
+        if h.value_json == "\"live\"" {
+            has_live = true
+        } else if h.value_json == "\"deleted\"" {
+            has_deleted = true
+        } else if h.value_json == "\"confirmed_deleted\"" {
+            has_confirmed = true
+        }
+    }
+    if has_live && (has_deleted || has_confirmed) {
+        return "conflict_hidden"
+    }
+    if has_live {
+        return "live"
+    }
+    if has_confirmed && !has_deleted {
+        return "confirmed_deleted"
+    }
+    "deleted"
+}
+
+/// True when `entity_id` is currently active/visible (all lifecycle heads are `"live"`).
+pub fn is_entity_visible(mut store: cohors_store.Store, entity_id: str) -> bool
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    entity_lifecycle_state(mut store, entity_id)? == "live"
+}
+
+/// Verifies an ordinary edit does not attempt to revive a known tombstone.
+priv fn reject_known_tombstone_edit(
+    mut store: cohors_store.Store,
+    entity_id: str,
+    origin: str,
+    seq: i64,
+    deps: Vec<cohors_core.Frontier>,
+) needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    let heads = get_field_heads(mut store, entity_id, "lifecycle")?
+    for h in heads {
+        if h.value_json == "\"deleted\"" || h.value_json == "\"confirmed_deleted\"" {
+            if is_causally_covered(mut store, h.origin, h.seq, origin, seq, deps)? {
+                fail cohors_core.CohorsError.conflict(
+                    "cannot revive known tombstoned entity $entity_id with an ordinary edit; use restore",
+                )
+            }
+        }
+    }
+}
+
+/// Checks if a set of `expected_heads` exactly matches the current `field_heads` for `(entity_id, field)`.
+pub fn verify_exact_heads(
+    mut store: cohors_store.Store,
+    entity_id: str,
+    field: str,
+    expected: Vec<ChangeId>,
+) needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    let current = get_field_heads(mut store, entity_id, field)?
+    if current.len() != expected.len() {
+        fail cohors_core.CohorsError.conflict(
+            "stale head set for $entity_id.$field: expected ${expected.len()} heads, found ${current.len()}",
+        )
+    }
+    let sorted_exp: Vec<ChangeId> = []
+    for e in expected {
+        sorted_exp.push(e.clone())
+    }
+    sorted_exp.sort_by { a, b =>
+        let c = cmp_str_bytes(a.origin, b.origin)
+        if c != .Equal { return c }
+        if a.seq < b.seq { .Less } else if a.seq > b.seq { .Greater } else { .Equal }
+    }
+    for i in 0..current.len() {
+        if current[i].origin != sorted_exp[i].origin || current[i].seq != sorted_exp[i].seq {
+            fail cohors_core.CohorsError.conflict(
+                "stale head set for $entity_id.$field: head mismatch at index $i",
+            )
+        }
+    }
+}
+
+/// Decodes a JSON string value from `field_heads.value_json`.
+priv fn decode_json_str(v: str) -> str fails { cohors_core.CohorsError } {
+    try { std.json.decode<str>(v)? } catch { e =>
+        fail cohors_core.CohorsError.invalid_input("expected JSON string: $e")
+    }
+}
+
+/// Decodes a JSON `Option<str>` value from `field_heads.value_json`.
+priv fn decode_json_opt_str(v: str) -> Option<str> fails { cohors_core.CohorsError } {
+    if v == "null" {
+        return .None
+    }
+    .Some(decode_json_str(v)?)
+}
+
+/// Decodes a JSON `f64` value from `field_heads.value_json`.
+priv fn decode_json_f64(v: str) -> f64 fails { cohors_core.CohorsError } {
+    try { std.json.decode<f64>(v)? } catch { e =>
+        fail cohors_core.CohorsError.invalid_input("expected JSON number: $e")
+    }
+}
+
+/// Decodes a JSON `bool` value from `field_heads.value_json`.
+priv fn decode_json_bool(v: str) -> bool fails { cohors_core.CohorsError } {
+    try { std.json.decode<bool>(v)? } catch { e =>
+        fail cohors_core.CohorsError.invalid_input("expected JSON bool: $e")
+    }
+}
+
+// --- Hierarchy cycle detection & concurrent child writes ---
+
+/// Walks `tasks.parent_task_id` from `start_id` with a visited set; returns `true` on cycle.
+pub fn has_task_cycle(mut store: cohors_store.Store, start_id: str) -> bool
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let visited: Set<str> = Set.new()
+    let cur = start_id.clone()
+    loop {
+        if !visited.insert(cur.clone()) {
+            return true
+        }
+        let rows = store.query_params(
+            "SELECT parent_task_id FROM tasks WHERE id = ?",
+            [bsqlite.OwnedVal.text(cur)],
+        )?
+        if rows.len() == 0 {
+            return false
+        }
+        let .Some(parent) = row_opt_str(rows, 0, 0) else { return false }
+        cur = parent
+    }
+}
+
+/// Walks `folders.parent_folder_id` from `start_id` with a visited set; returns `true` on cycle.
+pub fn has_folder_cycle(mut store: cohors_store.Store, start_id: str) -> bool
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let visited: Set<str> = Set.new()
+    let cur = start_id.clone()
+    loop {
+        if !visited.insert(cur.clone()) {
+            return true
+        }
+        let rows = store.query_params(
+            "SELECT parent_folder_id FROM folders WHERE id = ?",
+            [bsqlite.OwnedVal.text(cur)],
+        )?
+        if rows.len() == 0 {
+            return false
+        }
+        let .Some(parent) = row_opt_str(rows, 0, 0) else { return false }
+        cur = parent
+    }
+}
+
+/// Checks if a change's missing parent should cause it to be held in `held_changes`.
+/// Returns `.Some(parent_id)` when `kind == "attachment_add"` and its parent does not exist yet.
+pub fn check_missing_parent(
+    mut store: cohors_store.Store,
+    kind: str,
+    payload_text: str,
+) -> Option<str>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    if kind != "attachment_add" {
+        return .None
+    }
+    let p = try { std.json.decode<AttachmentAddPayload>(payload_text)? } catch { std.json.Bad { .. } => return .None }
+    if p.task_id is .Some(tid) {
+        let rows = store.query_params("SELECT 1 FROM tasks WHERE id = ?", [bsqlite.OwnedVal.text(tid)])?
+        if rows.len() == 0 {
+            return .Some(tid)
+        }
+    }
+    if p.comment_id is .Some(cid) {
+        let rows = store.query_params("SELECT 1 FROM comments WHERE id = ?", [bsqlite.OwnedVal.text(cid)])?
+        if rows.len() == 0 {
+            return .Some(cid)
+        }
+    }
+    .None
+}
+
+// --- Authority checks (Rule 5) ---
+
+/// Looks up the member's `node_id` for `origin`, failing if unknown.
+priv fn require_member_node(mut store: cohors_store.Store, origin: str) -> str
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let .Some(m) = member_by_origin(mut store, origin)? else {
+        fail cohors_core.CohorsError.guard_denied("unknown member origin: $origin")
+    }
+    m.node_id
+}
+
+/// Verifies `origin` is the pinned owner of `scope` at `epoch` in `assignments`.
+priv fn require_assignment_owner(
+    mut store: cohors_store.Store,
+    origin: str,
+    scope: str,
+    epoch: i64,
+) needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    let node_id = require_member_node(mut store, origin)?
+    let rows = store.query_params(
+        "SELECT owner_id, epoch FROM assignments WHERE scope = ?",
+        [bsqlite.OwnedVal.text(scope)],
+    )?
+    if rows.len() == 0 {
+        fail cohors_core.CohorsError.guard_denied("no assignment pinned for scope $scope")
+    }
+    let owner_id = row_str(rows, 0, 0)
+    let cur_epoch = row_i64(rows, 0, 1)
+    if owner_id != node_id {
+        fail cohors_core.CohorsError.guard_denied(
+            "origin $origin ($node_id) is not the pinned owner ($owner_id) for scope $scope",
+        )
+    }
+    if epoch != cur_epoch {
+        fail cohors_core.CohorsError.guard_denied(
+            "assignment epoch mismatch for scope $scope: expected $cur_epoch, got $epoch",
+        )
+    }
+}
+
+/// Applies one verified change to the SQLite projection tables and `field_heads`.
+/// Must be called inside an active `BEGIN IMMEDIATE` transaction after the change
+/// has been inserted into `change_log`.
+/// Returns the list of entity IDs affected by this change.
+pub fn apply_change_to_projection(
+    mut store: cohors_store.Store,
+    origin: str,
+    seq: i64,
+    deps: Vec<cohors_core.Frontier>,
+    kind: str,
+    entity_id: str,
+    payload_text: str,
+) -> Vec<str>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let changed: Vec<str> = [entity_id.clone()]
+
+    if kind == "folder_create" {
+        let p = try { std.json.decode<FolderCreatePayload>(payload_text)? } catch { e =>
+            fail cohors_core.CohorsError.invalid_input("invalid folder_create payload: $e")
+        }
+        let name_v = update_field_head(mut store, entity_id, "name", origin, seq, deps, std.json.encode(p.name))?
+        let parent_v = update_field_head(mut store, entity_id, "parent_folder_id", origin, seq, deps, std.json.encode(p.parent_folder_id))?
+        let _ = update_field_head(mut store, entity_id, "lifecycle", origin, seq, deps, "\"live\"")?
+        let _ = store.exec_params(
+            "INSERT OR REPLACE INTO folders(id, name, parent_folder_id, created_at) VALUES (?, ?, ?, ?)",
+            [
+                bsqlite.OwnedVal.text(entity_id),
+                bsqlite.OwnedVal.text(decode_json_str(name_v)?),
+                opt_text(decode_json_opt_str(parent_v)?),
+                bsqlite.OwnedVal.text(p.created_at),
+            ],
+        )?
+        return changed
+    }
+
+    if kind == "folder_update" {
+        let p = try { std.json.decode<FolderUpdatePayload>(payload_text)? } catch { e =>
+            fail cohors_core.CohorsError.invalid_input("invalid folder_update payload: $e")
+        }
+        reject_known_tombstone_edit(mut store, entity_id, origin, seq, deps)?
+        let _ = update_field_head(mut store, entity_id, "lifecycle", origin, seq, deps, "\"live\"")?
+        if p.name is .Some(n) {
+            let v = update_field_head(mut store, entity_id, "name", origin, seq, deps, std.json.encode(n))?
+            let _ = store.exec_params(
+                "UPDATE folders SET name = ? WHERE id = ?",
+                [bsqlite.OwnedVal.text(decode_json_str(v)?), bsqlite.OwnedVal.text(entity_id)],
+            )?
+        }
+        if p.clear_parent || p.parent_folder_id is .Some(_) {
+            let val: Option<str> = if p.clear_parent { .None } else { p.parent_folder_id }
+            let v = update_field_head(mut store, entity_id, "parent_folder_id", origin, seq, deps, std.json.encode(val))?
+            let _ = store.exec_params(
+                "UPDATE folders SET parent_folder_id = ? WHERE id = ?",
+                [opt_text(decode_json_opt_str(v)?), bsqlite.OwnedVal.text(entity_id)],
+            )?
+        }
+        return changed
+    }
+
+    if kind == "project_create" {
+        let p = try { std.json.decode<ProjectCreatePayload>(payload_text)? } catch { e =>
+            fail cohors_core.CohorsError.invalid_input("invalid project_create payload: $e")
+        }
+        let name_v = update_field_head(mut store, entity_id, "name", origin, seq, deps, std.json.encode(p.name))?
+        let prefix_v = update_field_head(mut store, entity_id, "prefix", origin, seq, deps, std.json.encode(p.prefix))?
+        let color_v = update_field_head(mut store, entity_id, "color", origin, seq, deps, std.json.encode(p.color))?
+        let folder_v = update_field_head(mut store, entity_id, "folder_id", origin, seq, deps, std.json.encode(p.folder_id))?
+        let _ = update_field_head(mut store, entity_id, "lifecycle", origin, seq, deps, "\"live\"")?
+        let _ = store.exec_params(
+            "INSERT OR REPLACE INTO projects(id, name, prefix, next_task_number, color, folder_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                bsqlite.OwnedVal.text(entity_id),
+                bsqlite.OwnedVal.text(decode_json_str(name_v)?),
+                bsqlite.OwnedVal.text(decode_json_str(prefix_v)?),
+                bsqlite.OwnedVal.Int(p.next_task_number),
+                bsqlite.OwnedVal.text(decode_json_str(color_v)?),
+                opt_text(decode_json_opt_str(folder_v)?),
+                bsqlite.OwnedVal.text(p.created_at),
+            ],
+        )?
+        return changed
+    }
+
+    if kind == "project_update" {
+        let p = try { std.json.decode<ProjectUpdatePayload>(payload_text)? } catch { e =>
+            fail cohors_core.CohorsError.invalid_input("invalid project_update payload: $e")
+        }
+        reject_known_tombstone_edit(mut store, entity_id, origin, seq, deps)?
+        let _ = update_field_head(mut store, entity_id, "lifecycle", origin, seq, deps, "\"live\"")?
+        if p.name is .Some(n) {
+            let v = update_field_head(mut store, entity_id, "name", origin, seq, deps, std.json.encode(n))?
+            let _ = store.exec_params(
+                "UPDATE projects SET name = ? WHERE id = ?",
+                [bsqlite.OwnedVal.text(decode_json_str(v)?), bsqlite.OwnedVal.text(entity_id)],
+            )?
+        }
+        if p.prefix is .Some(pr) {
+            let v = update_field_head(mut store, entity_id, "prefix", origin, seq, deps, std.json.encode(pr))?
+            let _ = store.exec_params(
+                "UPDATE projects SET prefix = ? WHERE id = ?",
+                [bsqlite.OwnedVal.text(decode_json_str(v)?), bsqlite.OwnedVal.text(entity_id)],
+            )?
+        }
+        if p.color is .Some(c) {
+            let v = update_field_head(mut store, entity_id, "color", origin, seq, deps, std.json.encode(c))?
+            let _ = store.exec_params(
+                "UPDATE projects SET color = ? WHERE id = ?",
+                [bsqlite.OwnedVal.text(decode_json_str(v)?), bsqlite.OwnedVal.text(entity_id)],
+            )?
+        }
+        if p.clear_folder || p.folder_id is .Some(_) {
+            let val: Option<str> = if p.clear_folder { .None } else { p.folder_id }
+            let v = update_field_head(mut store, entity_id, "folder_id", origin, seq, deps, std.json.encode(val))?
+            let _ = store.exec_params(
+                "UPDATE projects SET folder_id = ? WHERE id = ?",
+                [opt_text(decode_json_opt_str(v)?), bsqlite.OwnedVal.text(entity_id)],
+            )?
+        }
+        return changed
+    }
+
+    if kind == "workspace_upsert" {
+        let p = try { std.json.decode<WorkspaceUpsertPayload>(payload_text)? } catch { e =>
+            fail cohors_core.CohorsError.invalid_input("invalid workspace_upsert payload: $e")
+        }
+        let _ = store.exec_params(
+            "INSERT OR REPLACE INTO workspaces(id, host_id, repo_id, path, t3_project_id, environment_id) VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                bsqlite.OwnedVal.text(entity_id),
+                bsqlite.OwnedVal.text(p.host_id),
+                opt_text(p.repo_id),
+                opt_text(p.path),
+                opt_text(p.t3_project_id),
+                opt_text(p.environment_id),
+            ],
+        )?
+        return changed
+    }
+
+    if kind == "task_create" {
+        let p = try { std.json.decode<TaskCreatePayload>(payload_text)? } catch { e =>
+            fail cohors_core.CohorsError.invalid_input("invalid task_create payload: $e")
+        }
+        let _ = cohors_core.TaskStatus.parse(p.status)?
+        let _ = cohors_core.TaskPriority.parse(p.priority)?
+        let title_v = update_field_head(mut store, entity_id, "title", origin, seq, deps, std.json.encode(p.title))?
+        let desc_v = update_field_head(mut store, entity_id, "description", origin, seq, deps, std.json.encode(p.description))?
+        let status_v = update_field_head(mut store, entity_id, "status", origin, seq, deps, std.json.encode(p.status))?
+        let prio_v = update_field_head(mut store, entity_id, "priority", origin, seq, deps, std.json.encode(p.priority))?
+        let due_v = update_field_head(mut store, entity_id, "due_date", origin, seq, deps, std.json.encode(p.due_date))?
+        let parent_v = update_field_head(mut store, entity_id, "parent_task_id", origin, seq, deps, std.json.encode(p.parent_task_id))?
+        let pos_v = update_field_head(mut store, entity_id, "position", origin, seq, deps, std.json.encode(p.position))?
+        let upd_v = update_field_head(mut store, entity_id, "updated_at", origin, seq, deps, std.json.encode(p.updated_at))?
+        let _ = update_field_head(mut store, entity_id, "lifecycle", origin, seq, deps, "\"live\"")?
+        let _ = store.exec_params(
+            """
+            INSERT OR REPLACE INTO tasks(
+                id, project_id, home_id, workspace_id, number, title, description,
+                status, priority, due_date, parent_task_id, position, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                bsqlite.OwnedVal.text(entity_id),
+                bsqlite.OwnedVal.text(p.project_id),
+                bsqlite.OwnedVal.text(p.home_id),
+                bsqlite.OwnedVal.text(p.workspace_id),
+                bsqlite.OwnedVal.Int(p.number),
+                bsqlite.OwnedVal.text(decode_json_str(title_v)?),
+                bsqlite.OwnedVal.text(decode_json_str(desc_v)?),
+                bsqlite.OwnedVal.text(decode_json_str(status_v)?),
+                bsqlite.OwnedVal.text(decode_json_str(prio_v)?),
+                opt_text(decode_json_opt_str(due_v)?),
+                opt_text(decode_json_opt_str(parent_v)?),
+                bsqlite.OwnedVal.Real(decode_json_f64(pos_v)?),
+                bsqlite.OwnedVal.text(p.created_at),
+                bsqlite.OwnedVal.text(decode_json_str(upd_v)?),
+            ],
+        )?
+        // Advance project's next_task_number monotonically.
+        let _ = store.exec_params(
+            "UPDATE projects SET next_task_number = max(next_task_number, ? + 1) WHERE id = ?",
+            [bsqlite.OwnedVal.Int(p.number), bsqlite.OwnedVal.text(p.project_id)],
+        )?
+        return changed
+    }
+
+    if kind == "task_update" {
+        let p = try { std.json.decode<TaskUpdatePayload>(payload_text)? } catch { e =>
+            fail cohors_core.CohorsError.invalid_input("invalid task_update payload: $e")
+        }
+        reject_known_tombstone_edit(mut store, entity_id, origin, seq, deps)?
+        let _ = update_field_head(mut store, entity_id, "lifecycle", origin, seq, deps, "\"live\"")?
+        if p.title is .Some(t) {
+            let v = update_field_head(mut store, entity_id, "title", origin, seq, deps, std.json.encode(t))?
+            let _ = store.exec_params(
+                "UPDATE tasks SET title = ? WHERE id = ?",
+                [bsqlite.OwnedVal.text(decode_json_str(v)?), bsqlite.OwnedVal.text(entity_id)],
+            )?
+        }
+        if p.description is .Some(d) {
+            let v = update_field_head(mut store, entity_id, "description", origin, seq, deps, std.json.encode(d))?
+            let _ = store.exec_params(
+                "UPDATE tasks SET description = ? WHERE id = ?",
+                [bsqlite.OwnedVal.text(decode_json_str(v)?), bsqlite.OwnedVal.text(entity_id)],
+            )?
+        }
+        if p.status is .Some(st) {
+            let _ = cohors_core.TaskStatus.parse(st)?
+            let v = update_field_head(mut store, entity_id, "status", origin, seq, deps, std.json.encode(st))?
+            let _ = store.exec_params(
+                "UPDATE tasks SET status = ? WHERE id = ?",
+                [bsqlite.OwnedVal.text(decode_json_str(v)?), bsqlite.OwnedVal.text(entity_id)],
+            )?
+        }
+        if p.priority is .Some(pr) {
+            let _ = cohors_core.TaskPriority.parse(pr)?
+            let v = update_field_head(mut store, entity_id, "priority", origin, seq, deps, std.json.encode(pr))?
+            let _ = store.exec_params(
+                "UPDATE tasks SET priority = ? WHERE id = ?",
+                [bsqlite.OwnedVal.text(decode_json_str(v)?), bsqlite.OwnedVal.text(entity_id)],
+            )?
+        }
+        if p.clear_due_date || p.due_date is .Some(_) {
+            let val: Option<str> = if p.clear_due_date { .None } else { p.due_date }
+            let v = update_field_head(mut store, entity_id, "due_date", origin, seq, deps, std.json.encode(val))?
+            let _ = store.exec_params(
+                "UPDATE tasks SET due_date = ? WHERE id = ?",
+                [opt_text(decode_json_opt_str(v)?), bsqlite.OwnedVal.text(entity_id)],
+            )?
+        }
+        if p.clear_parent || p.parent_task_id is .Some(_) {
+            let val: Option<str> = if p.clear_parent { .None } else { p.parent_task_id }
+            let v = update_field_head(mut store, entity_id, "parent_task_id", origin, seq, deps, std.json.encode(val))?
+            let _ = store.exec_params(
+                "UPDATE tasks SET parent_task_id = ? WHERE id = ?",
+                [opt_text(decode_json_opt_str(v)?), bsqlite.OwnedVal.text(entity_id)],
+            )?
+        }
+        if p.position is .Some(pos) {
+            let v = update_field_head(mut store, entity_id, "position", origin, seq, deps, std.json.encode(pos))?
+            let _ = store.exec_params(
+                "UPDATE tasks SET position = ? WHERE id = ?",
+                [bsqlite.OwnedVal.Real(decode_json_f64(v)?), bsqlite.OwnedVal.text(entity_id)],
+            )?
+        }
+        if p.updated_at.len() > 0 {
+            let v = update_field_head(mut store, entity_id, "updated_at", origin, seq, deps, std.json.encode(p.updated_at))?
+            let _ = store.exec_params(
+                "UPDATE tasks SET updated_at = ? WHERE id = ?",
+                [bsqlite.OwnedVal.text(decode_json_str(v)?), bsqlite.OwnedVal.text(entity_id)],
+            )?
+        }
+        return changed
+    }
+
+    if kind == "task_delete" || kind == "project_delete" || kind == "folder_delete" || kind == "label_delete" {
+        let _ = update_field_head(mut store, entity_id, "lifecycle", origin, seq, deps, "\"deleted\"")?
+        return changed
+    }
+
+    if kind == "task_restore" || kind == "project_restore" || kind == "folder_restore" {
+        let p = try { std.json.decode<LifecyclePayload>(payload_text)? } catch { e =>
+            fail cohors_core.CohorsError.invalid_input("invalid restore payload: $e")
+        }
+        if p.expected_heads.len() == 0 {
+            fail cohors_core.CohorsError.invalid_input("restore must explicitly reference reviewed lifecycle heads")
+        }
+        let _ = update_field_head(mut store, entity_id, "lifecycle", origin, seq, deps, "\"live\"")?
+        return changed
+    }
+
+    if kind == "task_confirm_delete" || kind == "project_confirm_delete" || kind == "folder_confirm_delete" {
+        let p = try { std.json.decode<LifecyclePayload>(payload_text)? } catch { e =>
+            fail cohors_core.CohorsError.invalid_input("invalid confirm_delete payload: $e")
+        }
+        if p.expected_heads.len() == 0 {
+            fail cohors_core.CohorsError.invalid_input("confirm_delete must explicitly reference reviewed lifecycle heads")
+        }
+        let _ = update_field_head(mut store, entity_id, "lifecycle", origin, seq, deps, "\"confirmed_deleted\"")?
+        return changed
+    }
+
+    if kind == "label_create" {
+        let p = try { std.json.decode<LabelCreatePayload>(payload_text)? } catch { e =>
+            fail cohors_core.CohorsError.invalid_input("invalid label_create payload: $e")
+        }
+        let name_v = update_field_head(mut store, entity_id, "name", origin, seq, deps, std.json.encode(p.name))?
+        let color_v = update_field_head(mut store, entity_id, "color", origin, seq, deps, std.json.encode(p.color))?
+        let _ = update_field_head(mut store, entity_id, "lifecycle", origin, seq, deps, "\"live\"")?
+        let _ = store.exec_params(
+            "INSERT OR REPLACE INTO labels(id, project_id, name, color) VALUES (?, ?, ?, ?)",
+            [
+                bsqlite.OwnedVal.text(entity_id),
+                bsqlite.OwnedVal.text(p.project_id),
+                bsqlite.OwnedVal.text(decode_json_str(name_v)?),
+                bsqlite.OwnedVal.text(decode_json_str(color_v)?),
+            ],
+        )?
+        return changed
+    }
+
+    if kind == "label_update" {
+        let p = try { std.json.decode<LabelUpdatePayload>(payload_text)? } catch { e =>
+            fail cohors_core.CohorsError.invalid_input("invalid label_update payload: $e")
+        }
+        reject_known_tombstone_edit(mut store, entity_id, origin, seq, deps)?
+        let _ = update_field_head(mut store, entity_id, "lifecycle", origin, seq, deps, "\"live\"")?
+        if p.name is .Some(n) {
+            let v = update_field_head(mut store, entity_id, "name", origin, seq, deps, std.json.encode(n))?
+            let _ = store.exec_params(
+                "UPDATE labels SET name = ? WHERE id = ?",
+                [bsqlite.OwnedVal.text(decode_json_str(v)?), bsqlite.OwnedVal.text(entity_id)],
+            )?
+        }
+        if p.color is .Some(c) {
+            let v = update_field_head(mut store, entity_id, "color", origin, seq, deps, std.json.encode(c))?
+            let _ = store.exec_params(
+                "UPDATE labels SET color = ? WHERE id = ?",
+                [bsqlite.OwnedVal.text(decode_json_str(v)?), bsqlite.OwnedVal.text(entity_id)],
+            )?
+        }
+        return changed
+    }
+
+    if kind == "task_label_add" || kind == "task_label_remove" {
+        let p = try { std.json.decode<TaskLabelPayload>(payload_text)? } catch { e =>
+            fail cohors_core.CohorsError.invalid_input("invalid task_label payload: $e")
+        }
+        let pair_id = "task_label:${p.task_id}:${p.label_id}"
+        let target_val = if kind == "task_label_add" { "true" } else { "false" }
+        let preview = update_field_head(mut store, pair_id, "present", origin, seq, deps, target_val)?
+        if decode_json_bool(preview)? {
+            let _ = store.exec_params(
+                "INSERT OR IGNORE INTO task_labels(task_id, label_id) VALUES (?, ?)",
+                [bsqlite.OwnedVal.text(p.task_id), bsqlite.OwnedVal.text(p.label_id)],
+            )?
+        } else {
+            let _ = store.exec_params(
+                "DELETE FROM task_labels WHERE task_id = ? AND label_id = ?",
+                [bsqlite.OwnedVal.text(p.task_id), bsqlite.OwnedVal.text(p.label_id)],
+            )?
+        }
+        changed.push(p.task_id)
+        return changed
+    }
+
+    if kind == "comment_add" {
+        let p = try { std.json.decode<CommentAddPayload>(payload_text)? } catch { e =>
+            fail cohors_core.CohorsError.invalid_input("invalid comment_add payload: $e")
+        }
+        let _ = cohors_core.CommentKind.parse(p.kind)?
+        // Comments are immutable: reject if comment_id already exists.
+        let exists = store.query_params("SELECT 1 FROM comments WHERE id = ?", [bsqlite.OwnedVal.text(entity_id)])?
+        if exists.len() > 0 {
+            fail cohors_core.CohorsError.conflict("comments are immutable: $entity_id already exists")
+        }
+        let _ = store.exec_params(
+            """
+            INSERT INTO comments(
+                id, task_id, kind, author_name, role_name, thread_host, thread_id,
+                body, notified_count, created_at, delivered_at, delivered_to, delivery_note, seq
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, NULL, NULL, ?)
+            """,
+            [
+                bsqlite.OwnedVal.text(entity_id),
+                bsqlite.OwnedVal.text(p.task_id),
+                bsqlite.OwnedVal.text(p.kind),
+                bsqlite.OwnedVal.text(p.author_name),
+                opt_text(p.role_name),
+                opt_text(p.thread_host),
+                opt_text(p.thread_id),
+                bsqlite.OwnedVal.text(p.body),
+                bsqlite.OwnedVal.text(p.created_at),
+                opt_i64(p.seq),
+            ],
+        )?
+        for c in p.citations {
+            let _ = store.exec_params(
+                "INSERT OR IGNORE INTO comment_refs(comment_id, offset_utf16, cited_id) VALUES (?, ?, ?)",
+                [
+                    bsqlite.OwnedVal.text(entity_id),
+                    bsqlite.OwnedVal.Int(c.offset_utf16),
+                    bsqlite.OwnedVal.text(c.cited_id),
+                ],
+            )?
+        }
+        changed.push(p.task_id)
+        return changed
+    }
+
+    if kind == "comment_read" {
+        let p = try { std.json.decode<CommentReadPayload>(payload_text)? } catch { e =>
+            fail cohors_core.CohorsError.invalid_input("invalid comment_read payload: $e")
+        }
+        let _ = store.exec_params(
+            "INSERT OR IGNORE INTO read_comments(comment_id) VALUES (?)",
+            [bsqlite.OwnedVal.text(p.comment_id)],
+        )?
+        return changed
+    }
+
+    if kind == "attachment_add" {
+        let p = try { std.json.decode<AttachmentAddPayload>(payload_text)? } catch { e =>
+            fail cohors_core.CohorsError.invalid_input("invalid attachment_add payload: $e")
+        }
+        if !is_valid_sha256_hex(p.digest) {
+            fail cohors_core.CohorsError.invalid_input("attachment has invalid SHA-256 digest: ${p.digest}")
+        }
+        register_pending_blob_in_tx(mut store, p.digest, p.size_bytes)?
+        let blob_path = ""
+        if blob_status(mut store, p.digest)? is .Some(st) {
+            if st.state == "complete" {
+                blob_path = final_blob_path(store.path, p.digest)?
+            }
+        }
+        let _ = store.exec_params(
+            """
+            INSERT OR REPLACE INTO attachments(
+                id, task_id, comment_id, file_name, mime, size_bytes, digest, blob_path, is_image, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                bsqlite.OwnedVal.text(entity_id),
+                opt_text(p.task_id),
+                opt_text(p.comment_id),
+                bsqlite.OwnedVal.text(p.file_name),
+                bsqlite.OwnedVal.text(p.mime),
+                bsqlite.OwnedVal.Int(p.size_bytes),
+                bsqlite.OwnedVal.text(p.digest),
+                bsqlite.OwnedVal.text(blob_path),
+                bsqlite.OwnedVal.Int(p.is_image),
+                bsqlite.OwnedVal.text(p.created_at),
+            ],
+        )?
+        return changed
+    }
+
+    if kind == "task_thread_upsert" {
+        let p = try { std.json.decode<TaskThreadUpsertPayload>(payload_text)? } catch { e =>
+            fail cohors_core.CohorsError.invalid_input("invalid task_thread_upsert payload: $e")
+        }
+        let _ = store.exec_params(
+            """
+            INSERT OR REPLACE INTO task_threads(
+                id, task_id, host_id, workspace_id, thread_id, role_name, title, live_status, attached_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                bsqlite.OwnedVal.text(entity_id),
+                bsqlite.OwnedVal.text(p.task_id),
+                bsqlite.OwnedVal.text(p.host_id),
+                bsqlite.OwnedVal.text(p.workspace_id),
+                bsqlite.OwnedVal.text(p.thread_id),
+                bsqlite.OwnedVal.text(p.role_name),
+                bsqlite.OwnedVal.text(p.title),
+                bsqlite.OwnedVal.text(p.live_status),
+                bsqlite.OwnedVal.text(p.attached_at),
+                bsqlite.OwnedVal.text(p.updated_at),
+            ],
+        )?
+        changed.push(p.task_id)
+        return changed
+    }
+
+    if kind == "handoff_notice_add" {
+        let p = try { std.json.decode<HandoffNoticeAddPayload>(payload_text)? } catch { e =>
+            fail cohors_core.CohorsError.invalid_input("invalid handoff_notice_add payload: $e")
+        }
+        let _ = store.exec_params(
+            """
+            INSERT OR REPLACE INTO handoff_notices(
+                id, task_id, event, author_name, message, created_at, delivered_at, delivered_to, delivery_note
+            ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL)
+            """,
+            [
+                bsqlite.OwnedVal.text(entity_id),
+                bsqlite.OwnedVal.text(p.task_id),
+                bsqlite.OwnedVal.text(p.event),
+                bsqlite.OwnedVal.text(p.author_name),
+                bsqlite.OwnedVal.text(p.message),
+                bsqlite.OwnedVal.text(p.created_at),
+            ],
+        )?
+        return changed
+    }
+
+    if kind == "handoff_notice_deliver" {
+        let p = try { std.json.decode<HandoffNoticeDeliverPayload>(payload_text)? } catch { e =>
+            fail cohors_core.CohorsError.invalid_input("invalid handoff_notice_deliver payload: $e")
+        }
+        let node_id = require_member_node(mut store, origin)?
+        if node_id != p.owner_id {
+            fail cohors_core.CohorsError.guard_denied("only owning host ${p.owner_id} may mark handoff delivered")
+        }
+        let _ = store.exec_params(
+            "UPDATE handoff_notices SET delivered_at = ?, delivered_to = ?, delivery_note = ? WHERE id = ?",
+            [
+                bsqlite.OwnedVal.text(p.delivered_at),
+                bsqlite.OwnedVal.text(p.delivered_to),
+                opt_text(p.delivery_note),
+                bsqlite.OwnedVal.text(entity_id),
+            ],
+        )?
+        return changed
+    }
+
+    if kind == "inbox_item_create" {
+        let p = try { std.json.decode<InboxItemCreatePayload>(payload_text)? } catch { e =>
+            fail cohors_core.CohorsError.invalid_input("invalid inbox_item_create payload: $e")
+        }
+        let _ = cohors_core.InboxItemKind.parse(p.kind)?
+        let _ = store.exec_params(
+            """
+            INSERT OR REPLACE INTO inbox_items(
+                id, kind, state, owner_id, task_id, task_key, run_id, ask_name, generation,
+                reply_host, reply_thread_id, expected_head_sha, title, summary, payload_json,
+                choices_json, resolution_choice, resolution_note, resolved_by, resolved_at,
+                signal_delivered_at, signal_error, expires_at, created_at
+            ) VALUES (?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?)
+            """,
+            [
+                bsqlite.OwnedVal.text(entity_id),
+                bsqlite.OwnedVal.text(p.kind),
+                bsqlite.OwnedVal.text(p.owner_id),
+                opt_text(p.task_id),
+                opt_text(p.task_key),
+                opt_text(p.run_id),
+                opt_text(p.ask_name),
+                bsqlite.OwnedVal.Int(p.generation),
+                opt_text(p.reply_host),
+                opt_text(p.reply_thread_id),
+                opt_text(p.expected_head_sha),
+                bsqlite.OwnedVal.text(p.title),
+                bsqlite.OwnedVal.text(p.summary),
+                opt_text(p.payload_json),
+                opt_text(p.choices_json),
+                opt_text(p.expires_at),
+                bsqlite.OwnedVal.text(p.created_at),
+            ],
+        )?
+        return changed
+    }
+
+    if kind == "inbox_item_terminal" {
+        let p = try { std.json.decode<InboxItemTerminalPayload>(payload_text)? } catch { e =>
+            fail cohors_core.CohorsError.invalid_input("invalid inbox_item_terminal payload: $e")
+        }
+        let _ = cohors_core.InboxItemState.parse(p.state)?
+        if p.state == "open" {
+            fail cohors_core.CohorsError.invalid_input("inbox_item_terminal requires a terminal state")
+        }
+        let node_id = require_member_node(mut store, origin)?
+        let rows = store.query_params(
+            "SELECT owner_id FROM inbox_items WHERE id = ?",
+            [bsqlite.OwnedVal.text(entity_id)],
+        )?
+        if rows.len() == 0 {
+            fail cohors_core.CohorsError.not_found("inbox_item", entity_id.clone())
+        }
+        let owner_id = row_str(rows, 0, 0)
+        if node_id != owner_id {
+            fail cohors_core.CohorsError.guard_denied(
+                "only item owner $owner_id may emit terminal state for $entity_id (got $node_id)",
+            )
+        }
+        let _ = store.exec_params(
+            """
+            UPDATE inbox_items
+               SET state = ?, resolution_choice = ?, resolution_note = ?, resolved_by = ?, resolved_at = ?
+             WHERE id = ?
+            """,
+            [
+                bsqlite.OwnedVal.text(p.state),
+                opt_text(p.resolution_choice),
+                opt_text(p.resolution_note),
+                opt_text(p.resolved_by),
+                opt_text(p.resolved_at),
+                bsqlite.OwnedVal.text(entity_id),
+            ],
+        )?
+        return changed
+    }
+
+    if kind == "inbox_item_signal" {
+        let p = try { std.json.decode<InboxItemSignalPayload>(payload_text)? } catch { e =>
+            fail cohors_core.CohorsError.invalid_input("invalid inbox_item_signal payload: $e")
+        }
+        let node_id = require_member_node(mut store, origin)?
+        let rows = store.query_params(
+            "SELECT owner_id FROM inbox_items WHERE id = ?",
+            [bsqlite.OwnedVal.text(entity_id)],
+        )?
+        if rows.len() == 0 {
+            fail cohors_core.CohorsError.not_found("inbox_item", entity_id.clone())
+        }
+        if node_id != row_str(rows, 0, 0) {
+            fail cohors_core.CohorsError.guard_denied("only item owner may record signal delivery")
+        }
+        let _ = store.exec_params(
+            "UPDATE inbox_items SET signal_delivered_at = ?, signal_error = ? WHERE id = ?",
+            [
+                opt_text(p.signal_delivered_at),
+                opt_text(p.signal_error),
+                bsqlite.OwnedVal.text(entity_id),
+            ],
+        )?
+        return changed
+    }
+
+    if kind == "answer_submit" {
+        let p = try { std.json.decode<AnswerSubmitPayload>(payload_text)? } catch { e =>
+            fail cohors_core.CohorsError.invalid_input("invalid answer_submit payload: $e")
+        }
+        // Any enrolled replica may submit a pending intent; never accepted directly.
+        let _ = store.exec_params(
+            """
+            INSERT OR IGNORE INTO answers(
+                request_id, item_id, submitter_id, actor_node, generation,
+                task_id, run_id, expected_head_sha, choice, note, state, receipt_id, reason
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL)
+            """,
+            [
+                bsqlite.OwnedVal.text(entity_id),
+                bsqlite.OwnedVal.text(p.item_id),
+                bsqlite.OwnedVal.text(p.submitter_id),
+                bsqlite.OwnedVal.text(p.actor_node),
+                bsqlite.OwnedVal.Int(p.generation),
+                opt_text(p.task_id),
+                opt_text(p.run_id),
+                opt_text(p.expected_head_sha),
+                bsqlite.OwnedVal.text(p.choice),
+                opt_text(p.note),
+            ],
+        )?
+        changed.push(p.item_id)
+        return changed
+    }
+
+    if kind == "answer_verdict" {
+        let p = try { std.json.decode<AnswerVerdictPayload>(payload_text)? } catch { e =>
+            fail cohors_core.CohorsError.invalid_input("invalid answer_verdict payload: $e")
+        }
+        if p.state != "accepted" && p.state != "refused" {
+            fail cohors_core.CohorsError.invalid_input("answer_verdict state must be accepted or refused")
+        }
+        let node_id = require_member_node(mut store, origin)?
+        let rows = store.query_params(
+            "SELECT owner_id FROM inbox_items WHERE id = ?",
+            [bsqlite.OwnedVal.text(p.item_id)],
+        )?
+        if rows.len() == 0 {
+            fail cohors_core.CohorsError.not_found("inbox_item", p.item_id.clone())
+        }
+        if node_id != row_str(rows, 0, 0) {
+            fail cohors_core.CohorsError.guard_denied(
+                "only item owner may emit answer verdict for ${p.item_id} (got $node_id)",
+            )
+        }
+        let _ = store.exec_params(
+            "UPDATE answers SET state = ?, receipt_id = ?, reason = ? WHERE request_id = ?",
+            [
+                bsqlite.OwnedVal.text(p.state),
+                opt_text(p.receipt_id),
+                opt_text(p.reason),
+                bsqlite.OwnedVal.text(entity_id),
+            ],
+        )?
+        changed.push(p.item_id)
+        return changed
+    }
+
+    if kind == "assignment_set" {
+        let p = try { std.json.decode<AssignmentSetPayload>(payload_text)? } catch { e =>
+            fail cohors_core.CohorsError.invalid_input("invalid assignment_set payload: $e")
+        }
+        if !is_authority_origin(mut store, origin)? {
+            fail cohors_core.CohorsError.guard_denied("only cluster authority may change assignments")
+        }
+        if p.epoch < 1 {
+            fail cohors_core.CohorsError.invalid_input("assignment epoch must be positive")
+        }
+        let cur = store.query_params(
+            "SELECT epoch FROM assignments WHERE scope = ?",
+            [bsqlite.OwnedVal.text(entity_id)],
+        )?
+        if cur.len() > 0 {
+            let prev_epoch = row_i64(cur, 0, 0)
+            if p.epoch <= prev_epoch {
+                fail cohors_core.CohorsError.conflict(
+                    "assignment epoch for $entity_id must strictly increase ($prev_epoch -> ${p.epoch})",
+                )
+            }
+        }
+        let _ = store.exec_params(
+            "INSERT OR REPLACE INTO assignments(scope, owner_id, epoch) VALUES (?, ?, ?)",
+            [
+                bsqlite.OwnedVal.text(entity_id),
+                bsqlite.OwnedVal.text(p.owner_id),
+                bsqlite.OwnedVal.Int(p.epoch),
+            ],
+        )?
+        return changed
+    }
+
+    if kind == "workflow_run_upsert" {
+        let p = try { std.json.decode<WorkflowRunUpsertPayload>(payload_text)? } catch { e =>
+            fail cohors_core.CohorsError.invalid_input("invalid workflow_run_upsert payload: $e")
+        }
+        let _ = cohors_core.RunPhase.parse(p.phase)?
+        require_assignment_owner(mut store, origin, "repo:${p.repo_id}", p.epoch)?
+        let _ = store.exec_params(
+            """
+            INSERT OR REPLACE INTO workflow_runs(
+                run_id, request_id, host_id, epoch, repo_id, workspace_id, project_path,
+                task_id, task_key, base_ref, branch, head_sha, phase, generation,
+                active_thread_id, deadline_at, payload_json, result_json, error, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                bsqlite.OwnedVal.text(entity_id),
+                bsqlite.OwnedVal.text(p.request_id),
+                bsqlite.OwnedVal.text(p.host_id),
+                bsqlite.OwnedVal.Int(p.epoch),
+                bsqlite.OwnedVal.text(p.repo_id),
+                bsqlite.OwnedVal.text(p.workspace_id),
+                bsqlite.OwnedVal.text(p.project_path),
+                bsqlite.OwnedVal.text(p.task_id),
+                opt_text(p.task_key),
+                bsqlite.OwnedVal.text(p.base_ref),
+                bsqlite.OwnedVal.text(p.branch),
+                opt_text(p.head_sha),
+                bsqlite.OwnedVal.text(p.phase),
+                bsqlite.OwnedVal.Int(p.generation),
+                opt_text(p.active_thread_id),
+                opt_text(p.deadline_at),
+                opt_text(p.payload_json),
+                opt_text(p.result_json),
+                opt_text(p.error),
+                bsqlite.OwnedVal.text(p.created_at),
+                bsqlite.OwnedVal.text(p.updated_at),
+            ],
+        )?
+        changed.push(p.task_id)
+        return changed
+    }
+
+    if kind == "workflow_step_upsert" {
+        let p = try { std.json.decode<WorkflowStepUpsertPayload>(payload_text)? } catch { e =>
+            fail cohors_core.CohorsError.invalid_input("invalid workflow_step_upsert payload: $e")
+        }
+        let _ = cohors_core.RunPhase.parse(p.phase)?
+        let run_rows = store.query_params(
+            "SELECT repo_id, epoch FROM workflow_runs WHERE run_id = ?",
+            [bsqlite.OwnedVal.text(p.run_id)],
+        )?
+        if run_rows.len() == 0 {
+            fail cohors_core.CohorsError.not_found("workflow_run", p.run_id.clone())
+        }
+        require_assignment_owner(mut store, origin, "repo:${row_str(run_rows, 0, 0)}", row_i64(run_rows, 0, 1))?
+        let _ = store.exec_params(
+            """
+            INSERT OR REPLACE INTO workflow_steps(
+                run_id, ordinal, host_id, workspace_id, phase, thread_id, head_sha,
+                deadline_at, payload_json, result_json, error, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                bsqlite.OwnedVal.text(p.run_id),
+                bsqlite.OwnedVal.Int(p.ordinal),
+                bsqlite.OwnedVal.text(p.host_id),
+                bsqlite.OwnedVal.text(p.workspace_id),
+                bsqlite.OwnedVal.text(p.phase),
+                opt_text(p.thread_id),
+                opt_text(p.head_sha),
+                opt_text(p.deadline_at),
+                opt_text(p.payload_json),
+                opt_text(p.result_json),
+                opt_text(p.error),
+                bsqlite.OwnedVal.text(p.created_at),
+                bsqlite.OwnedVal.text(p.updated_at),
+            ],
+        )?
+        changed.push(p.run_id)
+        return changed
+    }
+
+    if kind == "request_create" {
+        let p = try { std.json.decode<RequestCreatePayload>(payload_text)? } catch { e =>
+            fail cohors_core.CohorsError.invalid_input("invalid request_create payload: $e")
+        }
+        let _ = store.exec_params(
+            "INSERT OR IGNORE INTO requests(id, owner_id, epoch, kind, payload_json, state, receipt_id) VALUES (?, ?, ?, ?, ?, 'pending', NULL)",
+            [
+                bsqlite.OwnedVal.text(entity_id),
+                bsqlite.OwnedVal.text(p.owner_id),
+                bsqlite.OwnedVal.Int(p.epoch),
+                bsqlite.OwnedVal.text(p.kind),
+                bsqlite.OwnedVal.text(p.payload_json),
+            ],
+        )?
+        return changed
+    }
+
+    if kind == "request_verdict" {
+        let p = try { std.json.decode<RequestVerdictPayload>(payload_text)? } catch { e =>
+            fail cohors_core.CohorsError.invalid_input("invalid request_verdict payload: $e")
+        }
+        let node_id = require_member_node(mut store, origin)?
+        let rows = store.query_params(
+            "SELECT owner_id FROM requests WHERE id = ?",
+            [bsqlite.OwnedVal.text(entity_id)],
+        )?
+        if rows.len() == 0 {
+            fail cohors_core.CohorsError.not_found("request", entity_id.clone())
+        }
+        if node_id != row_str(rows, 0, 0) {
+            fail cohors_core.CohorsError.guard_denied("only request owner may emit request verdict")
+        }
+        let _ = store.exec_params(
+            "UPDATE requests SET state = ?, receipt_id = ? WHERE id = ?",
+            [
+                bsqlite.OwnedVal.text(p.state),
+                opt_text(p.receipt_id),
+                bsqlite.OwnedVal.text(entity_id),
+            ],
+        )?
+        return changed
+    }
+
+    if kind == "feedback_message_create" {
+        let p = try { std.json.decode<FeedbackMessageCreatePayload>(payload_text)? } catch { e =>
+            fail cohors_core.CohorsError.invalid_input("invalid feedback_message_create payload: $e")
+        }
+        let node_id = require_member_node(mut store, origin)?
+        let cur = store.query("SELECT owner_id FROM assignments WHERE scope = 'collector'")?
+        if cur.len() > 0 && row_str(cur, 0, 0) != node_id {
+            fail cohors_core.CohorsError.guard_denied("only pinned collector owner may emit feedback_messages")
+        }
+        let _ = store.exec_params(
+            "INSERT OR IGNORE INTO feedback_messages(message_id, task_id, item_id, expires_at) VALUES (?, ?, ?, ?)",
+            [
+                bsqlite.OwnedVal.text(entity_id),
+                bsqlite.OwnedVal.text(p.task_id),
+                bsqlite.OwnedVal.text(p.item_id),
+                bsqlite.OwnedVal.text(p.expires_at),
+            ],
+        )?
+        return changed
+    }
+
+    if kind == "config_set" {
+        let p = try { std.json.decode<ConfigSetPayload>(payload_text)? } catch { e =>
+            fail cohors_core.CohorsError.invalid_input("invalid config_set payload: $e")
+        }
+        let v = update_field_head(mut store, "config:$entity_id", "value", origin, seq, deps, p.value_json)?
+        let _ = store.exec_params(
+            "INSERT OR REPLACE INTO config_values(key, value_json) VALUES (?, ?)",
+            [bsqlite.OwnedVal.text(entity_id), bsqlite.OwnedVal.text(v)],
+        )?
+        return changed
+    }
+
+    if kind == "field_resolve" {
+        let p = try { std.json.decode<FieldResolvePayload>(payload_text)? } catch { e =>
+            fail cohors_core.CohorsError.invalid_input("invalid field_resolve payload: $e")
+        }
+        if p.expected_heads.len() == 0 {
+            fail cohors_core.CohorsError.invalid_input("field_resolve must reference reviewed heads")
+        }
+        let preview = update_field_head(mut store, entity_id, p.field, origin, seq, deps, p.value_json)?
+        project_resolved_field(mut store, p, entity_id, preview)?
+        return changed
+    }
+
+    fail cohors_core.CohorsError.invalid_input("unknown change kind: $kind")
+}
+
+/// Projects a resolved field value back into the corresponding SQL table column.
+priv fn project_resolved_field(
+    mut store: cohors_store.Store,
+    p: FieldResolvePayload,
+    entity_id: str,
+    preview_json: str,
+) needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    let entity_kind = p.entity_kind
+    let field = p.field
+    if field == "lifecycle" {
+        return
+    }
+    if entity_kind == "task" {
+        if field == "title" {
+            let _ = store.exec_params("UPDATE tasks SET title = ? WHERE id = ?", [bsqlite.OwnedVal.text(decode_json_str(preview_json)?), bsqlite.OwnedVal.text(entity_id)])?
+            return
+        }
+        if field == "description" {
+            let _ = store.exec_params("UPDATE tasks SET description = ? WHERE id = ?", [bsqlite.OwnedVal.text(decode_json_str(preview_json)?), bsqlite.OwnedVal.text(entity_id)])?
+            return
+        }
+        if field == "status" {
+            let s = decode_json_str(preview_json)?
+            let _ = cohors_core.TaskStatus.parse(s)?
+            let _ = store.exec_params("UPDATE tasks SET status = ? WHERE id = ?", [bsqlite.OwnedVal.text(s), bsqlite.OwnedVal.text(entity_id)])?
+            return
+        }
+        if field == "priority" {
+            let pr = decode_json_str(preview_json)?
+            let _ = cohors_core.TaskPriority.parse(pr)?
+            let _ = store.exec_params("UPDATE tasks SET priority = ? WHERE id = ?", [bsqlite.OwnedVal.text(pr), bsqlite.OwnedVal.text(entity_id)])?
+            return
+        }
+        if field == "due_date" {
+            let _ = store.exec_params("UPDATE tasks SET due_date = ? WHERE id = ?", [opt_text(decode_json_opt_str(preview_json)?), bsqlite.OwnedVal.text(entity_id)])?
+            return
+        }
+        if field == "parent_task_id" {
+            let _ = store.exec_params("UPDATE tasks SET parent_task_id = ? WHERE id = ?", [opt_text(decode_json_opt_str(preview_json)?), bsqlite.OwnedVal.text(entity_id)])?
+            return
+        }
+        if field == "position" {
+            let _ = store.exec_params("UPDATE tasks SET position = ? WHERE id = ?", [bsqlite.OwnedVal.Real(decode_json_f64(preview_json)?), bsqlite.OwnedVal.text(entity_id)])?
+            return
+        }
+    }
+    if entity_kind == "project" {
+        if field == "name" {
+            let _ = store.exec_params("UPDATE projects SET name = ? WHERE id = ?", [bsqlite.OwnedVal.text(decode_json_str(preview_json)?), bsqlite.OwnedVal.text(entity_id)])?
+            return
+        }
+        if field == "prefix" {
+            let _ = store.exec_params("UPDATE projects SET prefix = ? WHERE id = ?", [bsqlite.OwnedVal.text(decode_json_str(preview_json)?), bsqlite.OwnedVal.text(entity_id)])?
+            return
+        }
+        if field == "color" {
+            let _ = store.exec_params("UPDATE projects SET color = ? WHERE id = ?", [bsqlite.OwnedVal.text(decode_json_str(preview_json)?), bsqlite.OwnedVal.text(entity_id)])?
+            return
+        }
+        if field == "folder_id" {
+            let _ = store.exec_params("UPDATE projects SET folder_id = ? WHERE id = ?", [opt_text(decode_json_opt_str(preview_json)?), bsqlite.OwnedVal.text(entity_id)])?
+            return
+        }
+    }
+    if entity_kind == "folder" {
+        if field == "name" {
+            let _ = store.exec_params("UPDATE folders SET name = ? WHERE id = ?", [bsqlite.OwnedVal.text(decode_json_str(preview_json)?), bsqlite.OwnedVal.text(entity_id)])?
+            return
+        }
+        if field == "parent_folder_id" {
+            let _ = store.exec_params("UPDATE folders SET parent_folder_id = ? WHERE id = ?", [opt_text(decode_json_opt_str(preview_json)?), bsqlite.OwnedVal.text(entity_id)])?
+            return
+        }
+    }
+    if entity_kind == "label" {
+        if field == "name" {
+            let _ = store.exec_params("UPDATE labels SET name = ? WHERE id = ?", [bsqlite.OwnedVal.text(decode_json_str(preview_json)?), bsqlite.OwnedVal.text(entity_id)])?
+            return
+        }
+        if field == "color" {
+            let _ = store.exec_params("UPDATE labels SET color = ? WHERE id = ?", [bsqlite.OwnedVal.text(decode_json_str(preview_json)?), bsqlite.OwnedVal.text(entity_id)])?
+            return
+        }
+    }
+    if entity_kind == "config" {
+        let key: str = if entity_id.starts_with("config:") { entity_id[7..].clone() } else { entity_id.clone() }
+        let _ = store.exec_params("INSERT OR REPLACE INTO config_values(key, value_json) VALUES (?, ?)", [bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(preview_json)])?
+        return
+    }
+}
+
+/// Rebuilds all replicated projection tables and `field_heads` from `change_log`
+/// in deterministic `(depth, origin, seq)` order without scheduling any effects.
+pub fn rebuild_projections(mut store: cohors_store.Store)
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let _ = store.transaction_immediate<(), cohors_core.CohorsError> { tx =>
+        // Clear projection tables in reverse FK order. Never touch change_log,
+        // membership_log, members, kv_meta, frontier, held_changes, blobs, or effects.
+        let clear_sql: [str; 21] = [
+            "DELETE FROM field_heads",
+            "DELETE FROM feedback_messages",
+            "DELETE FROM workflow_steps",
+            "DELETE FROM workflow_runs",
+            "DELETE FROM requests",
+            "DELETE FROM assignments",
+            "DELETE FROM answers",
+            "DELETE FROM inbox_items",
+            "DELETE FROM read_comments",
+            "DELETE FROM comment_refs",
+            "DELETE FROM handoff_notices",
+            "DELETE FROM task_threads",
+            "DELETE FROM attachments",
+            "DELETE FROM comments",
+            "DELETE FROM task_labels",
+            "DELETE FROM labels",
+            "DELETE FROM tasks",
+            "DELETE FROM workspaces",
+            "DELETE FROM projects",
+            "DELETE FROM folders",
+            "DELETE FROM config_values",
+        ]
+        for stmt in clear_sql {
+            let _ = tx.exec(stmt)?
+        }
+        let rows = tx.query(
+            "SELECT origin, seq, deps_json, kind, entity_id, payload FROM change_log ORDER BY depth ASC, origin ASC, seq ASC",
+        )?
+        for i in 0..rows.len() {
+            let origin = row_str(rows, i, 0)
+            let seq = row_i64(rows, i, 1)
+            let deps_text = row_str(rows, i, 2)
+            let kind = row_str(rows, i, 3)
+            let entity_id = row_str(rows, i, 4)
+            let payload_bytes: Vec<u8> = if rows.cell(i, 5) is .Some(v) {
+                if v.as_blob() is .Some(b) { b.to_vec() } else { [] }
+            } else { [] }
+            let payload_text = try { std.text.from_utf8(payload_bytes)? } catch { _ =>
+                fail cohors_core.CohorsError.storage("non-UTF8 payload in change_log ($origin:$seq)")
+            }
+            let deps = try { std.json.decode<Vec<cohors_core.Frontier>>(deps_text)? } catch { e =>
+                fail cohors_core.CohorsError.storage("corrupt deps_json in change_log ($origin:$seq): $e")
+            }
+            let _ = apply_change_to_projection(mut tx, origin, seq, deps, kind, entity_id, payload_text)?
+        }
+    }?
+}
+
+/// Lists all unresolved conflicts:
+/// - multi-head mutable fields (excluding `updated_at` metadata and all-`"live"` lifecycle heads),
+/// - lifecycle delete-vs-live conflicts,
+/// - hierarchy cycles (tasks and folders),
+/// - concurrent child writes under tombstoned parents,
+/// - quarantined forks in `held_changes`.
+pub fn list_conflicts(mut store: cohors_store.Store) -> Vec<FieldConflict>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let out: Vec<FieldConflict> = []
+
+    // 1. Multi-head fields in `field_heads`.
+    let groups = store.query(
+        "SELECT entity_id, field FROM field_heads GROUP BY entity_id, field HAVING count(*) > 1 ORDER BY entity_id ASC, field ASC",
+    )?
+    for i in 0..groups.len() {
+        let entity_id = row_str(groups, i, 0)
+        let field = row_str(groups, i, 1)
+        if field == "updated_at" {
+            continue
+        }
+        let heads_raw = get_field_heads(mut store, entity_id, field)?
+        // For lifecycle, concurrent live+live is NOT a conflict (Rule 4).
+        if field == "lifecycle" {
+            let distinct: Set<str> = Set.new()
+            for h in heads_raw {
+                let _ = distinct.insert(h.value_json.clone())
+            }
+            if distinct.len() <= 1 {
+                continue
+            }
+        }
+        let heads: Vec<ConflictHead> = []
+        for h in heads_raw {
+            let author_node = if member_by_origin(mut store, h.origin)? is .Some(m) {
+                m.node_id
+            } else {
+                h.origin.clone()
+            }
+            heads.push(ConflictHead {
+                origin: h.origin.clone(),
+                seq: h.seq,
+                author_node,
+                value_json: h.value_json.clone(),
+            })
+        }
+        let kind = if field == "lifecycle" { "lifecycle_conflict" } else { "field_conflict" }
+        let reason = if field == "lifecycle" {
+            "concurrent delete and live edit; entity hidden until restored or confirmed deleted"
+        } else {
+            "concurrent edits to $entity_id.$field"
+        }
+        out.push(FieldConflict {
+            kind,
+            entity_id,
+            field,
+            heads,
+            reason,
+        })
+    }
+
+    // 2. Hierarchy cycles in tasks and folders (detected before traversal).
+    let task_rows = store.query("SELECT id, project_id, parent_task_id FROM tasks ORDER BY id ASC")?
+    for i in 0..task_rows.len() {
+        let tid = row_str(task_rows, i, 0)
+        let pid = row_str(task_rows, i, 1)
+        let parent_tid = row_opt_str(task_rows, i, 2)
+        if parent_tid is .Some(_) {
+            if has_task_cycle(mut store, tid)? {
+                out.push(FieldConflict {
+                    kind: "hierarchy_cycle",
+                    entity_id: tid.clone(),
+                    field: "parent_task_id",
+                    heads: [],
+                    reason: "task parent hierarchy contains a cycle",
+                })
+            }
+        }
+        // 3. Concurrent child writes under a tombstoned parent task or project.
+        if is_entity_visible(mut store, tid)? {
+            if !is_entity_visible(mut store, pid)? {
+                out.push(FieldConflict {
+                    kind: "concurrent_child_write",
+                    entity_id: tid.clone(),
+                    field: "project_id",
+                    heads: [],
+                    reason: "live task under deleted project $pid",
+                })
+            }
+            if parent_tid is .Some(pt) {
+                if !is_entity_visible(mut store, pt)? {
+                    out.push(FieldConflict {
+                        kind: "concurrent_child_write",
+                        entity_id: tid,
+                        field: "parent_task_id",
+                        heads: [],
+                        reason: "live child task under deleted parent task $pt",
+                    })
+                }
+            }
+        }
+    }
+
+    let folder_rows = store.query("SELECT id, parent_folder_id FROM folders ORDER BY id ASC")?
+    for i in 0..folder_rows.len() {
+        let fid = row_str(folder_rows, i, 0)
+        let parent_fid = row_opt_str(folder_rows, i, 1)
+        if parent_fid is .Some(pf) {
+            if has_folder_cycle(mut store, fid)? {
+                out.push(FieldConflict {
+                    kind: "hierarchy_cycle",
+                    entity_id: fid.clone(),
+                    field: "parent_folder_id",
+                    heads: [],
+                    reason: "folder parent hierarchy contains a cycle",
+                })
+            }
+            if is_entity_visible(mut store, fid)? && !is_entity_visible(mut store, pf)? {
+                out.push(FieldConflict {
+                    kind: "concurrent_child_write",
+                    entity_id: fid,
+                    field: "parent_folder_id",
+                    heads: [],
+                    reason: "live folder under deleted parent folder $pf",
+                })
+            }
+        }
+    }
+
+    // 4. Quarantined forks in `held_changes`.
+    let forks = store.query(
+        "SELECT origin, seq, reason FROM held_changes WHERE reason LIKE 'fork:%' ORDER BY origin ASC, seq ASC",
+    )?
+    for i in 0..forks.len() {
+        let orig = row_str(forks, i, 0)
+        let seq = row_i64(forks, i, 1)
+        let reason = row_str(forks, i, 2)
+        out.push(FieldConflict {
+            kind: "quarantined_fork",
+            entity_id: "$orig:$seq",
+            field: "envelope",
+            heads: [],
+            reason,
+        })
+    }
+
+    out
+}
+
+/// Captures a canonical, order-independent snapshot of the store's replicated projection
+/// for comparing convergence across replicas and across `rebuild_projections`.
+pub fn canonical_snapshot(mut store: cohors_store.Store) -> CanonicalSnapshot
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let f_rows = store.query("SELECT origin, applied FROM frontier ORDER BY origin ASC")?
+    let frontier_list: Vec<cohors_core.Frontier> = []
+    for i in 0..f_rows.len() {
+        frontier_list.push(cohors_core.Frontier {
+            origin: row_str(f_rows, i, 0),
+            applied: row_i64(f_rows, i, 1),
+        })
+    }
+
+    let c_rows = store.query("SELECT origin, seq FROM change_log ORDER BY origin ASC, seq ASC")?
+    let change_ids: Vec<ChangeId> = []
+    for i in 0..c_rows.len() {
+        change_ids.push(ChangeId {
+            origin: row_str(c_rows, i, 0),
+            seq: row_i64(c_rows, i, 1),
+        })
+    }
+
+    let h_rows = store.query(
+        "SELECT entity_id, field, origin, seq, value_json FROM field_heads ORDER BY entity_id ASC, field ASC, origin ASC, seq ASC",
+    )?
+    let field_heads_list: Vec<cohors_core.FieldHead> = []
+    for i in 0..h_rows.len() {
+        field_heads_list.push(cohors_core.FieldHead {
+            entity_id: row_str(h_rows, i, 0),
+            field: row_str(h_rows, i, 1),
+            origin: row_str(h_rows, i, 2),
+            seq: row_i64(h_rows, i, 3),
+            value_json: row_str(h_rows, i, 4),
+        })
+    }
+
+    let t_rows = store.query(
+        "SELECT id, project_id, home_id, workspace_id, number, title, description, status, priority, due_date, parent_task_id, position, created_at, updated_at FROM tasks ORDER BY id ASC",
+    )?
+    let tasks: Vec<cohors_core.TaskRow> = []
+    for i in 0..t_rows.len() {
+        tasks.push(cohors_core.TaskRow {
+            id: row_str(t_rows, i, 0),
+            project_id: row_str(t_rows, i, 1),
+            home_id: row_str(t_rows, i, 2),
+            workspace_id: row_str(t_rows, i, 3),
+            number: row_i64(t_rows, i, 4),
+            title: row_str(t_rows, i, 5),
+            description: row_str(t_rows, i, 6),
+            status: row_str(t_rows, i, 7),
+            priority: row_str(t_rows, i, 8),
+            due_date: row_opt_str(t_rows, i, 9),
+            parent_task_id: row_opt_str(t_rows, i, 10),
+            position: row_f64(t_rows, i, 11),
+            created_at: row_str(t_rows, i, 12),
+            updated_at: row_str(t_rows, i, 13),
+        })
+    }
+
+    let cm_rows = store.query(
+        """
+        SELECT c.id, c.task_id, c.kind, c.author_name, c.role_name, c.thread_host, c.thread_id,
+               c.body, c.notified_count, c.created_at, c.delivered_at, c.delivered_to, c.delivery_note, c.seq
+          FROM comments c
+          LEFT JOIN change_log l ON l.entity_id = c.id AND l.kind = 'comment_add'
+         ORDER BY coalesce(l.depth, 0) ASC, coalesce(l.origin, '') ASC, coalesce(l.seq, 0) ASC, c.id ASC
+        """,
+    )?
+    let comments: Vec<cohors_core.CommentRow> = []
+    for i in 0..cm_rows.len() {
+        comments.push(cohors_core.CommentRow {
+            id: row_str(cm_rows, i, 0),
+            task_id: row_str(cm_rows, i, 1),
+            kind: row_str(cm_rows, i, 2),
+            author_name: row_str(cm_rows, i, 3),
+            role_name: row_opt_str(cm_rows, i, 4),
+            thread_host: row_opt_str(cm_rows, i, 5),
+            thread_id: row_opt_str(cm_rows, i, 6),
+            body: row_str(cm_rows, i, 7),
+            notified_count: row_i64(cm_rows, i, 8),
+            created_at: row_str(cm_rows, i, 9),
+            delivered_at: row_opt_str(cm_rows, i, 10),
+            delivered_to: row_opt_str(cm_rows, i, 11),
+            delivery_note: row_opt_str(cm_rows, i, 12),
+            seq: row_opt_i64(cm_rows, i, 13),
+        })
+    }
+
+    let att_rows = store.query(
+        "SELECT id, task_id, comment_id, file_name, mime, size_bytes, digest, blob_path, is_image, created_at FROM attachments ORDER BY id ASC",
+    )?
+    let attachments: Vec<cohors_core.AttachmentRow> = []
+    for i in 0..att_rows.len() {
+        // Normalize blob_path to filename/digest only so different temp dirs compare identically.
+        let raw_bp = row_str(att_rows, i, 7)
+        let norm_bp = if raw_bp.len() > 0 { "ready:${row_str(att_rows, i, 6)}" } else { "" }
+        attachments.push(cohors_core.AttachmentRow {
+            id: row_str(att_rows, i, 0),
+            task_id: row_opt_str(att_rows, i, 1),
+            comment_id: row_opt_str(att_rows, i, 2),
+            file_name: row_str(att_rows, i, 3),
+            mime: row_str(att_rows, i, 4),
+            size_bytes: row_i64(att_rows, i, 5),
+            digest: row_str(att_rows, i, 6),
+            blob_path: norm_bp,
+            is_image: row_i64(att_rows, i, 8),
+            created_at: row_str(att_rows, i, 9),
+        })
+    }
+
+    let inb_rows = store.query(
+        """
+        SELECT id, kind, state, owner_id, task_id, task_key, run_id, ask_name, generation,
+               reply_host, reply_thread_id, expected_head_sha, title, summary, payload_json,
+               choices_json, resolution_choice, resolution_note, resolved_by, resolved_at,
+               signal_delivered_at, signal_error, expires_at, created_at
+          FROM inbox_items ORDER BY id ASC
+        """,
+    )?
+    let inbox_items: Vec<cohors_core.InboxItemRow> = []
+    for i in 0..inb_rows.len() {
+        inbox_items.push(cohors_core.InboxItemRow {
+            id: row_str(inb_rows, i, 0),
+            kind: row_str(inb_rows, i, 1),
+            state: row_str(inb_rows, i, 2),
+            owner_id: row_str(inb_rows, i, 3),
+            task_id: row_opt_str(inb_rows, i, 4),
+            task_key: row_opt_str(inb_rows, i, 5),
+            run_id: row_opt_str(inb_rows, i, 6),
+            ask_name: row_opt_str(inb_rows, i, 7),
+            generation: row_i64(inb_rows, i, 8),
+            reply_host: row_opt_str(inb_rows, i, 9),
+            reply_thread_id: row_opt_str(inb_rows, i, 10),
+            expected_head_sha: row_opt_str(inb_rows, i, 11),
+            title: row_str(inb_rows, i, 12),
+            summary: row_str(inb_rows, i, 13),
+            payload_json: row_opt_str(inb_rows, i, 14),
+            choices_json: row_opt_str(inb_rows, i, 15),
+            resolution_choice: row_opt_str(inb_rows, i, 16),
+            resolution_note: row_opt_str(inb_rows, i, 17),
+            resolved_by: row_opt_str(inb_rows, i, 18),
+            resolved_at: row_opt_str(inb_rows, i, 19),
+            signal_delivered_at: row_opt_str(inb_rows, i, 20),
+            signal_error: row_opt_str(inb_rows, i, 21),
+            expires_at: row_opt_str(inb_rows, i, 22),
+            created_at: row_str(inb_rows, i, 23),
+        })
+    }
+
+    let ans_rows = store.query(
+        "SELECT request_id, item_id, state, coalesce(receipt_id, ''), choice FROM answers ORDER BY request_id ASC",
+    )?
+    let answers_summary: Vec<str> = []
+    for i in 0..ans_rows.len() {
+        answers_summary.push(
+            "${row_str(ans_rows, i, 0)}|${row_str(ans_rows, i, 1)}|${row_str(ans_rows, i, 2)}|${row_str(ans_rows, i, 3)}|${row_str(ans_rows, i, 4)}",
+        )
+    }
+
+    let asg_rows = store.query(
+        "SELECT scope, owner_id, epoch FROM assignments ORDER BY scope ASC",
+    )?
+    let assignments_summary: Vec<str> = []
+    for i in 0..asg_rows.len() {
+        assignments_summary.push(
+            "${row_str(asg_rows, i, 0)}|${row_str(asg_rows, i, 1)}|${row_i64(asg_rows, i, 2)}",
+        )
+    }
+
+    let rc_rows = store.query("SELECT comment_id FROM read_comments ORDER BY comment_id ASC")?
+    let read_comments: Vec<str> = []
+    for i in 0..rc_rows.len() {
+        read_comments.push(row_str(rc_rows, i, 0))
+    }
+
+    let conflicts = list_conflicts(mut store)?
+    CanonicalSnapshot {
+        frontier: frontier_list,
+        change_ids,
+        field_heads: field_heads_list,
+        conflicts,
+        tasks,
+        comments,
+        attachments,
+        inbox_items,
+        answers_summary,
+        assignments_summary,
+        read_comments,
+    }
+}

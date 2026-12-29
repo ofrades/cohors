@@ -55,7 +55,12 @@ pub fn init_server_state(
     let init_res: Result<cohors_replica.LocalIdentity, cohors_core.CohorsError> = try {
         match try cohors_replica.local_identity(mut store) {
             .Ok(existing) => existing
-            .Err(_) => {
+            .Err(e) => {
+                if cohors_replica.latest_membership_revision(mut store)? != 0 ||
+                    store.scalar_i64("SELECT count(*) FROM kv_meta WHERE key LIKE 'replica.%'")? != .Some(0) ||
+                    store.scalar_i64("SELECT count(*) FROM change_log")? != .Some(0) {
+                    fail e
+                }
                 let cluster_id = cohors_board_web.mint_random_token()?
                 let (created_id, seed, _sm) = cohors_replica.init_authority_replica(
                     mut store,

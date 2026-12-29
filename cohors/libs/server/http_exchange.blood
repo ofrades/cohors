@@ -360,6 +360,27 @@ pub layer BoardHttpExchange(
         let now_ms = now_ms_u64()
         let rid = req.route_id
 
+        // The socket pins the caller. Recheck the current membership on every
+        // request, including assets and streams, before selecting a handler.
+        if pinned_principal is .Some(p) {
+            let allowed = std.sync.Shared.with_mutex(shared, { mut st =>
+                let .Some(host) = req.header("host") else { return false }
+                if !st.allowed_hosts.contains(host) || AllowedHosts.for_loopback(st.port).contains(host) ||
+                    rid == ROUTE_AUTH_TICKET || p.user_id != st.local_user_id { return false }
+                if req.header("origin") is .Some(origin) {
+                    if origin != "http://$host" { return false }
+                }
+                let .Ok(doc) = try cohors_peers.membership(mut st.store) else { return false }
+                if !cohors_peers.admit(doc, st.local_node_id, st.local_user_id, true) { return false }
+                for m in doc.members {
+                    if m.node_id == p.node_id && m.role == p.role && m.user_id == p.user_id &&
+                        m.revoked.is_none() && (m.role == "web" || m.role == "replica") { return true }
+                }
+                false
+            })
+            if !allowed { return .Reply(error_response(403u16, "forbidden", "tailnet access denied")) }
+        }
+
         // --- Ticket redemption ---
         if rid == ROUTE_AUTH_TICKET {
             let .Some(tok) = query_param(req.query(), "t") else {

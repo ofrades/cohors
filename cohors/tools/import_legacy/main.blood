@@ -801,6 +801,7 @@ pub fn import_over_bootstrap_sock(
             author_name: hn.author_name.clone(),
             message: hn.message.clone(),
             created_at: hn.created_at.clone(),
+            delivery_note: hn.delivery_note.clone(),
         })
         bootstrap_record(bootstrap_sock, RecordSpec { kind: "handoff_notice_add", entity_id: hn.id.clone(), payload_json: add_p, request_id: "imp-hn-${hn.id}" })?
         if hn.delivered_at is .Some(dat) {

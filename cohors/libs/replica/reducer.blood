@@ -166,6 +166,7 @@ pub struct HandoffNoticeAddPayload {
     pub author_name: str
     pub message: str
     pub created_at: str
+    pub delivery_note: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -1208,7 +1209,7 @@ pub fn apply_change_to_projection(
             """
             INSERT OR REPLACE INTO handoff_notices(
                 id, task_id, event, author_name, message, created_at, delivered_at, delivered_to, delivery_note
-            ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL)
+            ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?)
             """,
             [
                 bsqlite.OwnedVal.text(entity_id),
@@ -1217,6 +1218,10 @@ pub fn apply_change_to_projection(
                 bsqlite.OwnedVal.text(p.author_name),
                 bsqlite.OwnedVal.text(p.message),
                 bsqlite.OwnedVal.text(p.created_at),
+                match p.delivery_note {
+                    .Some(s) => bsqlite.OwnedVal.text(s)
+                    .None => bsqlite.OwnedVal.Null
+                },
             ],
         )?
         return changed

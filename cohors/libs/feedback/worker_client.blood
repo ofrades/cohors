@@ -122,43 +122,37 @@ pub fn lp_concat(parts: Vec<str>) -> Vec<u8> {
     out.into_vec()
 }
 
+/// Signed fields of a private collector request (PLAN §6).
+@derive(Eq, Show)
+pub struct RequestSignInput {
+    pub key_id: str
+    pub origin: str
+    pub method: str
+    pub target: str
+    pub time_s: str
+    pub nonce: str
+    pub operation: str
+    pub body_sha_hex: str
+}
+
 /// Exact signing base for a private collector request (PLAN §6).
-pub fn request_base(
-    key_id: str,
-    origin: str,
-    method: str,
-    target: str,
-    time_s: str,
-    nonce: str,
-    operation: str,
-    body_sha_hex: str,
-) -> Vec<u8> {
+pub fn request_base(input: RequestSignInput) -> Vec<u8> {
     lp_concat([
         "cohors-req-v1",
-        key_id.clone(),
-        origin.clone(),
-        method.clone(),
-        target.clone(),
-        time_s.clone(),
-        nonce.clone(),
-        operation.clone(),
-        body_sha_hex.clone(),
+        input.key_id.clone(),
+        input.origin.clone(),
+        input.method.clone(),
+        input.target.clone(),
+        input.time_s.clone(),
+        input.nonce.clone(),
+        input.operation.clone(),
+        input.body_sha_hex.clone(),
     ])
 }
 
 /// Lowercase hex HMAC-SHA-256 tag for a collector request.
-pub fn request_tag_hex(
-    key: [u8; 32],
-    key_id: str,
-    origin: str,
-    method: str,
-    target: str,
-    time_s: str,
-    nonce: str,
-    operation: str,
-    body_sha_hex: str,
-) -> str {
-    let base = request_base(key_id, origin, method, target, time_s, nonce, operation, body_sha_hex)
+pub fn request_tag_hex(key: [u8; 32], input: RequestSignInput) -> str {
+    let base = request_base(input)
     hmac_hex(key, base.view_of())
 }
 
@@ -556,14 +550,16 @@ pub fn execute_signed_request(
     let time_s = "$now_s"
     let req_mac = request_tag_hex(
         config.request_key,
-        config.key_id,
-        origin,
-        method,
-        target,
-        time_s,
-        nonce,
-        operation_id,
-        body_sha,
+        RequestSignInput {
+            key_id: config.key_id.clone(),
+            origin: origin.clone(),
+            method: method.clone(),
+            target: target.clone(),
+            time_s: time_s.clone(),
+            nonce: nonce.clone(),
+            operation: operation_id.clone(),
+            body_sha_hex: body_sha,
+        },
     )
 
     let full_url = "$origin$target"
@@ -944,14 +940,14 @@ pub layer WorkerClient.Stub(move stub: StubWorkerClient): WorkerClient {
             if st.ack_receipts.lookup(operation_id) is .Some(prev) {
                 return .Ok(prev)
             }
-            let found = false
-            for i in 0..st.entries.len() {
+            let found = for i in 0..st.entries.len() {
                 if st.entries[i].msg.id == msg_id {
                     st.entries[i].acked = true
                     st.entries[i].task_key = task_key.clone()
-                    found = true
-                    break
+                    break true
                 }
+            } else {
+                false
             }
             if !found {
                 return .Err(cohors_core.CohorsError.not_found("feedback_message", msg_id.clone()))
@@ -982,13 +978,13 @@ pub layer WorkerClient.Stub(move stub: StubWorkerClient): WorkerClient {
             if st.answer_receipts.lookup(operation_id) is .Some(prev) {
                 return .Ok(prev)
             }
-            let found = false
-            for i in 0..st.entries.len() {
+            let found = for i in 0..st.entries.len() {
                 if st.entries[i].msg.id == msg_id {
                     st.entries[i].answered_at = .Some(st.default_answered_at.clone())
-                    found = true
-                    break
+                    break true
                 }
+            } else {
+                false
             }
             if !found {
                 return .Err(cohors_core.CohorsError.not_found("feedback_message", msg_id.clone()))

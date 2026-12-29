@@ -1,0 +1,889 @@
+namespace cohors_feedback
+
+// Comprehensive test suite for `cohors_feedback`:
+// - 3-phase pull ordering, idempotent dedup, legacy Inbox-ID migration, effect crash recovery
+// - 0600 local original persistence, 0700 dir, expiry purge, 0600 key-file enforcement, env rules
+// - Strict 5-key triage parser, PII/control/bidi rejection, doorbell/link neutralization,
+//   nonce prompt framing, Claude & Pi NDJSON no-tools verification, stripped child env
+// - Daily quota cap in bsqlite kv_meta + UTC day rollover
+// - reply_task resolving AppMessage via cohors_rex_inbox, local-only reply text, stable operation ID retry
+// - Collector ownership guard (`assignments(scope = 'collector')`) & retention warning in feedback_status
+// - WorkerClient.Blood & PLAN §6 security checks + exact synthetic vectors from worker/wire-vectors.json
+
+// --- Test fixtures ---
+
+priv fn make_test_caller(node: str) -> cohors_domain.CallerContext {
+    cohors_domain.CallerContext {
+        is_owner: true,
+        actor_node: node.clone(),
+        host_id: node.clone(),
+        thread_id: .None,
+    }
+}
+
+priv fn open_feedback_store(dir: str, node: str) -> cohors_store.Store
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { cohors_core.CohorsError } {
+    let db_path = std.path.join(dir, "cohors.db")
+    let store = cohors_store.Store.open(db_path)?
+    errdefer cohors_store.Store.close(move store)
+    let _ = cohors_replica.init_authority_replica(mut store, "cluster-fb", node, "rex")?
+    let caller = make_test_caller(node)
+    let _ = cohors_domain.create_project(
+        mut store,
+        caller,
+        cohors_domain.CreateProjectInput { name: "App A", prefix: "PRJA" },
+        "init:prja",
+    )?
+    let _ = cohors_domain.create_project(
+        mut store,
+        caller,
+        cohors_domain.CreateProjectInput { name: "App B", prefix: "PRJB" },
+        "init:prjb",
+    )?
+    // Pin collector assignment to `node` (desktop).
+    let _ = cohors_replica.record(
+        mut store,
+        cohors_replica.Mutation {
+            kind: "assignment_set",
+            entity_id: "collector",
+            payload_json: "{\"owner_id\":\"$node\",\"epoch\":1}",
+        },
+        cohors_replica.Observed.empty(),
+        caller.to_actor("rex"),
+        "init:assign-collector",
+    )?
+    store
+}
+
+priv fn sample_config(max_per_pull: u64 = 5, max_per_day: u64 = 20) -> FeedbackConfig {
+    let map = Map.new<str, str>()
+    map.insert("app_a", "PRJA")
+    map.insert("app_b", "PRJB")
+    FeedbackConfig {
+        origin: "https://inbox.example",
+        key_id: "k1",
+        app_map: map,
+        triage_max_per_pull: max_per_pull,
+        triage_max_per_day: max_per_day,
+        triage_cfg: .Some(TriageConfig {}),
+    }
+}
+
+priv fn sample_msg(
+    id: str,
+    app: str,
+    text: str,
+    expires_at: str = "2027-03-28T00:00:00.000Z",
+) -> WorkerMessage {
+    WorkerMessage {
+        id: id.clone(),
+        app: app.clone(),
+        text: text.clone(),
+        page: "/play?email=secret@example.com&token=xyz#top",
+        app_version: "1.2.3",
+        language: "en",
+        reply_email: .Some("reader@example.com"),
+        created_at: "2026-12-28T10:00:00.000Z",
+        expires_at: expires_at.clone(),
+    }
+}
+
+priv fn valid_triage_json(summary: str, dup: Option<str> = .None) -> str {
+    let dup_json = match dup {
+        .Some(k) => "\"$k\""
+        .None => "null"
+    }
+    "{\"kind\":\"error\",\"page\":\"/play\",\"summary\":\"$summary\",\"urgency\":\"high\",\"possible_duplicate_key\":$dup_json}"
+}
+
+// --- 1. Synthetic protocol vectors from Package 02 (`worker/wire-vectors.json`) ---
+
+test "PLAN §6 synthetic wire vectors from Package 02 match byte-for-byte" {
+    let .Some(k1) = parse_key_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f") else {
+        assert false
+        return
+    }
+    let .Some(k2) = parse_key_hex("202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f") else {
+        assert false
+        return
+    }
+    let .Some(resp_key) = parse_key_hex("404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f") else {
+        assert false
+        return
+    }
+
+    // Vector 1: POST /ack with k1
+    let body = "{\"task_key\":\"PRJA-12\"}"
+    let body_sha = sha256_str_hex(body)
+    assert body_sha == "b5c493a70739550927398186444d07d759b4efcc8b724661d34f79582b18e1a0"
+    let mac1 = request_tag_hex(
+        k1,
+        RequestSignInput {
+            key_id: "k1",
+            origin: "https://inbox.example",
+            method: "POST",
+            target: "/v1/collector/messages/msg_000000001_aaaaaaaaaaaaaaaaaaaa/ack",
+            time_s: "1766900000",
+            nonce: "00112233445566778899aabbccddeeff",
+            operation: "op-0123456789abcdef",
+            body_sha_hex: body_sha.clone(),
+        },
+    )
+    assert mac1 == "d8a88697f05974845fedc25ee0da8560312bb27c49d4bae2d7e951a676aecf48"
+
+    // Vector 2: key rotation k2
+    let mac2 = request_tag_hex(
+        k2,
+        RequestSignInput {
+            key_id: "k2",
+            origin: "https://inbox.example",
+            method: "POST",
+            target: "/v1/collector/messages/msg_000000001_aaaaaaaaaaaaaaaaaaaa/ack",
+            time_s: "1766900000",
+            nonce: "00112233445566778899aabbccddeeff",
+            operation: "op-0123456789abcdef",
+            body_sha_hex: body_sha.clone(),
+        },
+    )
+    assert mac2 == "1b75b7baa4be5a8563d558e022b5bb77219b28a1f2ebccf77fc288ed46ff18de"
+
+    // Vector 3: GET /v1/collector/messages?limit=50
+    let empty_sha = sha256_str_hex("")
+    assert empty_sha == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let read_mac = request_tag_hex(
+        k1,
+        RequestSignInput {
+            key_id: "k1",
+            origin: "https://inbox.example",
+            method: "GET",
+            target: "/v1/collector/messages?limit=50",
+            time_s: "1766900000",
+            nonce: "ffeeddccbbaa99887766554433221100",
+            operation: "op-fedcba9876543210",
+            body_sha_hex: empty_sha,
+        },
+    )
+    assert read_mac == "412e52f6bee11e53c1cd5802c07a48f54cb8feab18e583774bc8b1466656cdaf"
+
+    // Vector 4: Response MAC
+    let resp_body = "{\"id\":\"msg_000000001_aaaaaaaaaaaaaaaaaaaa\",\"status\":\"collected\",\"collected_at\":\"2025-12-28T10:00:00.000Z\",\"task_key\":\"PRJA-12\"}"
+    let resp_sha = sha256_str_hex(resp_body)
+    assert resp_sha == "6bf38d609f4b35b86609ee75cf0716c8e9b46c6cebd163e4a3c815ee8a1eb5f6"
+    let resp_mac = response_tag_hex(resp_key, mac1, 200u16, resp_sha)
+    assert resp_mac == "ccd99bf0c2effef430a526278c5b63a43f8351667880af184e7677028bb5f9d9"
+
+    // Vector 5: Operation digest
+    let digest = operation_digest(
+        "POST",
+        "/v1/collector/messages/msg_000000001_aaaaaaaaaaaaaaaaaaaa/ack",
+        body_sha,
+    )
+    assert digest == "5cfed84c8efdb769feb49c298f05599dde7c36f734494d091bafc3ff01e37f48"
+}
+
+// --- 2. WorkerClient.Blood & protocol hardening tests ---
+
+test "WorkerClient rejects HTTP, wrong host, bad clock, missing keys, redirects, unsigned and altered responses" {
+    let .Some(k1) = parse_key_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f") else {
+        assert false
+        return
+    }
+    let .Some(k2) = parse_key_hex("202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f") else {
+        assert false
+        return
+    }
+    let .Some(resp_key) = parse_key_hex("404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f") else {
+        assert false
+        return
+    }
+    let zero_key: [u8; 32] = [0u8; 32]
+
+    // 1. Rejects plain HTTP, userinfo, paths, and malformed hosts.
+    assert (try validate_worker_origin("http://inbox.example")).is_err()
+    assert (try validate_worker_origin("http://127.0.0.1:8787")).is_err()
+    assert (try validate_worker_origin("https://user@inbox.example")).is_err()
+    assert (try validate_worker_origin("https://inbox.example/v1")).is_err()
+    assert (try validate_worker_origin("https://inbox.example/")).is_err()
+    assert (try validate_worker_origin("https://bad host")).is_err()
+    assert (try validate_worker_origin("https://inbox.example")).is_ok()
+
+    // 2. Rejects disallowed paths.
+    assert validate_worker_path("GET", "/v1/collector/messages?limit=50")
+    assert validate_worker_path("POST", "/v1/collector/messages/msg_000000001_aaaaaaaaaaaaaaaaaaaa/ack")
+    assert !validate_worker_path("GET", "/v1/messages")
+    assert !validate_worker_path("POST", "/v1/collector/messages/../admin/ack")
+
+    // 3. Rejects bad clock & missing keys before any network call.
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let bad_clock_cfg = WorkerClientConfig {
+            origin: "https://inbox.example",
+            key_id: "k1",
+            request_key: k1,
+            response_key: resp_key,
+            clock_trusted: false,
+            now_epoch_s: .Some(1766900000),
+        }
+        assert (try execute_signed_request(bad_clock_cfg, "GET", "/v1/collector/messages?limit=50", .None, "op-12345678")).is_err()
+
+        let old_clock_cfg = WorkerClientConfig {
+            origin: "https://inbox.example",
+            key_id: "k1",
+            request_key: k1,
+            response_key: resp_key,
+            clock_trusted: true,
+            now_epoch_s: .Some(1000),
+        }
+        assert (try execute_signed_request(old_clock_cfg, "GET", "/v1/collector/messages?limit=50", .None, "op-12345678")).is_err()
+
+        let missing_req_key = WorkerClientConfig {
+            origin: "https://inbox.example",
+            key_id: "k1",
+            request_key: zero_key,
+            response_key: resp_key,
+            now_epoch_s: .Some(1766900000),
+        }
+        assert (try execute_signed_request(missing_req_key, "GET", "/v1/collector/messages?limit=50", .None, "op-12345678")).is_err()
+
+        let missing_resp_key = WorkerClientConfig {
+            origin: "https://inbox.example",
+            key_id: "k1",
+            request_key: k1,
+            response_key: zero_key,
+            now_epoch_s: .Some(1766900000),
+        }
+        assert (try execute_signed_request(missing_resp_key, "GET", "/v1/collector/messages?limit=50", .None, "op-12345678")).is_err()
+    }
+
+    // 4. Rejects 3xx redirect, unsigned response, and tampered response body.
+    let valid_cfg = WorkerClientConfig {
+        origin: "https://inbox.example",
+        key_id: "k1",
+        request_key: k1,
+        response_key: resp_key,
+        now_epoch_s: .Some(1766900000),
+        fixed_nonce: .Some("00112233445566778899aabbccddeeff"),
+    }
+
+    // Redirect (302) rejected.
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/collector/messages/msg_000000001_aaaaaaaaaaaaaaaaaaaa/ack", 302, "")
+        let res = try execute_signed_request(
+            valid_cfg,
+            "POST",
+            "/v1/collector/messages/msg_000000001_aaaaaaaaaaaaaaaaaaaa/ack",
+            .Some("{\"task_key\":\"PRJA-12\"}"),
+            "op-0123456789abcdef",
+        )
+        assert res.is_err()
+    }
+
+    // Unsigned 200 response (no X-Cohors-MAC) rejected.
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let resp_body = "{\"id\":\"msg_000000001_aaaaaaaaaaaaaaaaaaaa\",\"status\":\"collected\",\"collected_at\":\"2025-12-28T10:00:00.000Z\",\"task_key\":\"PRJA-12\"}"
+        http.ClientStubCtrl.on_post("/v1/collector/messages/msg_000000001_aaaaaaaaaaaaaaaaaaaa/ack", 200, resp_body)
+        let res = try execute_signed_request(
+            valid_cfg,
+            "POST",
+            "/v1/collector/messages/msg_000000001_aaaaaaaaaaaaaaaaaaaa/ack",
+            .Some("{\"task_key\":\"PRJA-12\"}"),
+            "op-0123456789abcdef",
+        )
+        assert res.is_err()
+    }
+
+    // Signed 200 response passes with exact wire vector MAC; altered body fails!
+    let resp_body = "{\"id\":\"msg_000000001_aaaaaaaaaaaaaaaaaaaa\",\"status\":\"collected\",\"collected_at\":\"2025-12-28T10:00:00.000Z\",\"task_key\":\"PRJA-12\"}"
+    let good_mac = "ccd99bf0c2effef430a526278c5b63a43f8351667880af184e7677028bb5f9d9"
+    assert (try verify_response_mac(
+        resp_key,
+        "d8a88697f05974845fedc25ee0da8560312bb27c49d4bae2d7e951a676aecf48",
+        200u16,
+        std.bytes.of_str(resp_body).view_of(),
+        [good_mac.clone()],
+    )).is_ok()
+
+    // Altered body with original MAC must fail.
+    let altered_body = "{\"id\":\"msg_000000001_aaaaaaaaaaaaaaaaaaaa\",\"status\":\"collected\",\"collected_at\":\"2025-12-28T10:00:00.000Z\",\"task_key\":\"EVIL-99\"}"
+    assert (try verify_response_mac(
+        resp_key,
+        "d8a88697f05974845fedc25ee0da8560312bb27c49d4bae2d7e951a676aecf48",
+        200u16,
+        std.bytes.of_str(altered_body).view_of(),
+        [good_mac.clone()],
+    )).is_err()
+
+    // Duplicate X-Cohors-MAC header must fail.
+    assert (try verify_response_mac(
+        resp_key,
+        "d8a88697f05974845fedc25ee0da8560312bb27c49d4bae2d7e951a676aecf48",
+        200u16,
+        std.bytes.of_str(resp_body).view_of(),
+        [good_mac.clone(), good_mac.clone()],
+    )).is_err()
+
+    // Wrong request MAC binding (replay of response onto rotated k2 request) must fail.
+    assert (try verify_response_mac(
+        resp_key,
+        "1b75b7baa4be5a8563d558e022b5bb77219b28a1f2ebccf77fc288ed46ff18de",
+        200u16,
+        std.bytes.of_str(resp_body).view_of(),
+        [good_mac.clone()],
+    )).is_err()
+
+    // 5. WorkerClient.Blood fail-closed on private loopback & invalid TLS/DNS (never falls back to HTTP).
+    provide { std.sys.Host } {
+        let http_cfg = WorkerClientConfig {
+            origin: "http://127.0.0.1:8787",
+            key_id: "k1",
+            request_key: k1,
+            response_key: resp_key,
+            now_epoch_s: .Some(1766900000),
+        }
+        provide { WorkerClient.Blood(http_cfg) } {
+            assert (try WorkerClient.fetch_new(10)).is_err()
+        }
+
+        // Private loopback HTTPS address is refused by ClientFetchConfig.default() (allow_private_ips: false).
+        let loopback_https_cfg = WorkerClientConfig {
+            origin: "https://127.0.0.1:8443",
+            key_id: "k2",
+            request_key: k2,
+            response_key: resp_key,
+            now_epoch_s: .Some(1766900000),
+        }
+        provide { WorkerClient.Blood(loopback_https_cfg) } {
+            assert (try WorkerClient.fetch_new(10)).is_err()
+        }
+    }
+}
+
+// --- 3. Strict 5-key triage parser & NDJSON no-tools verifier tests ---
+
+test "strict 5-key triage parser rejects fences, extra keys, control/bidi chars, emails, phones" {
+    let good = valid_triage_json("Button does not respond on mobile.", .Some("PRJA-12"))
+    match parse_triage_output(good, .Some(["PRJA-12"])) {
+        .Ok { value, dropped_duplicate_key } => {
+            assert value.kind == .Error
+            assert value.page == "/play"
+            assert value.urgency == .High
+            assert value.possible_duplicate_key == .Some("PRJA-12")
+            assert dropped_duplicate_key is .None
+        }
+        .Err { .. } => assert false
+    }
+
+    // Unknown duplicate key is dropped cleanly when known_task_keys is supplied.
+    match parse_triage_output(valid_triage_json("Missing help page.", .Some("PRJA-999")), .Some(["PRJA-1"])) {
+        .Ok { value, dropped_duplicate_key } => {
+            assert value.possible_duplicate_key is .None
+            assert dropped_duplicate_key == .Some("PRJA-999")
+        }
+        .Err { .. } => assert false
+    }
+
+    let base = "{\"kind\":\"idea\",\"page\":\"/home\",\"summary\":\"Issue on 2026-12-28.\",\"urgency\":\"low\",\"possible_duplicate_key\":null}"
+    assert parse_triage_output(base, .None) is .Ok { .. }
+
+    // Rejects markdown fences & prose.
+    assert parse_triage_output("```json\n$base\n```", .None) is .Err { .. }
+    assert parse_triage_output("Sure! $base", .None) is .Err { .. }
+
+    // Rejects extra keys and missing keys.
+    let extra = "{\"kind\":\"idea\",\"page\":\"/\",\"summary\":\"Ok\",\"urgency\":\"low\",\"possible_duplicate_key\":null,\"status\":\"done\"}"
+    assert parse_triage_output(extra, .None) is .Err { .. }
+    let missing = "{\"kind\":\"idea\",\"page\":\"/\",\"summary\":\"Ok\",\"possible_duplicate_key\":null}"
+    assert parse_triage_output(missing, .None) is .Err { .. }
+
+    // Rejects bad enums and bad duplicate key syntax.
+    let bad_kind = "{\"kind\":\"admin\",\"page\":\"/\",\"summary\":\"Ok\",\"urgency\":\"low\",\"possible_duplicate_key\":null}"
+    assert parse_triage_output(bad_kind, .None) is .Err { .. }
+    let bad_dup = "{\"kind\":\"idea\",\"page\":\"/\",\"summary\":\"Ok\",\"urgency\":\"low\",\"possible_duplicate_key\":\"PRJA-1; ls\"}"
+    assert parse_triage_output(bad_dup, .None) is .Err { .. }
+
+    // Rejects control chars, bidi overrides, emails, and phone numbers.
+    let esc_json = "{\"kind\":\"spam\",\"page\":\"/home\",\"summary\":\"hi\\u001b[31mred\",\"urgency\":\"low\",\"possible_duplicate_key\":null}"
+    assert parse_triage_output(esc_json, .None) is .Err { .. }
+    let nl_page = "{\"kind\":\"spam\",\"page\":\"/a\\nb\",\"summary\":\"ok\",\"urgency\":\"low\",\"possible_duplicate_key\":null}"
+    assert parse_triage_output(nl_page, .None) is .Err { .. }
+    let bidi = "{\"kind\":\"spam\",\"page\":\"/home\",\"summary\":\"spoof\u{202e}exe.txt\",\"urgency\":\"low\",\"possible_duplicate_key\":null}"
+    assert parse_triage_output(bidi, .None) is .Err { .. }
+    let email_sum = "{\"kind\":\"spam\",\"page\":\"/home\",\"summary\":\"Write to user@example.com\",\"urgency\":\"low\",\"possible_duplicate_key\":null}"
+    assert parse_triage_output(email_sum, .None) is .Err { .. }
+    let email_page = "{\"kind\":\"spam\",\"page\":\"/users/user@example.com\",\"summary\":\"Ok\",\"urgency\":\"low\",\"possible_duplicate_key\":null}"
+    assert parse_triage_output(email_page, .None) is .Err { .. }
+    let phone_sum = "{\"kind\":\"spam\",\"page\":\"/home\",\"summary\":\"Call +1 555 010 9999\",\"urgency\":\"low\",\"possible_duplicate_key\":null}"
+    assert parse_triage_output(phone_sum, .None) is .Err { .. }
+
+    assert contains_email("a@b.co")
+    assert !contains_phone_number("2026-12-28")
+    assert contains_phone_number("+1 555 010 9999")
+
+    // Neutralizes @coordinator, @dux, javascript: schemes, and markdown links/images.
+    let injection = "{\"kind\":\"other\",\"page\":\"[home](https://evil.example)\",\"summary\":\"Please @coordinator and @dux click [here](javascript:alert(1)) ![x](https://track.example/p)\",\"urgency\":\"normal\",\"possible_duplicate_key\":null}"
+    match parse_triage_output(injection, .None) {
+        .Ok { value, .. } => {
+            assert value.page == "home"
+            assert !value.summary.contains("@coordinator")
+            assert !value.summary.contains("@dux")
+            assert !value.summary.contains("javascript:")
+            assert !value.summary.contains("https://track.example")
+            assert !value.summary.contains("](")
+        }
+        .Err { .. } => assert false
+    }
+
+    // strip_page_query removes query strings, fragments, emails, and phones.
+    assert strip_page_query("/play?email=person@example.com&token=secret#frag") == "/play"
+    assert strip_page_query("/contact/person@example.com/+15550109999") == "/contact/[email]/[phone]"
+    assert strip_page_query("?only=query") == "/"
+}
+
+test "NDJSON verifiers prove tools=[] and abort on non-empty tools, tool_use, or subagents" {
+    let clean_claude = std.text.join([
+        "{\"type\":\"system\",\"subtype\":\"init\",\"model\":\"claude-haiku-5-5\",\"tools\":[],\"mcp_servers\":[]}",
+        "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"{}\"}]}}",
+        "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"{\\\"kind\\\":\\\"idea\\\"}\"}",
+    ], "\n")
+    let verified = extract_claude_no_tools_text(clean_claude)?
+    assert verified.tools_count == 0
+    assert verified.mcp_servers_count == 0
+    assert verified.text == "{\"kind\":\"idea\"}"
+
+    // Non-empty tools in system/init must abort.
+    let with_tools = std.text.join([
+        "{\"type\":\"system\",\"subtype\":\"init\",\"tools\":[\"Bash\"],\"mcp_servers\":[]}",
+        "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"{}\"}",
+    ], "\n")
+    assert (try extract_claude_no_tools_text(with_tools)).is_err()
+
+    // Non-empty mcp_servers must abort.
+    let with_mcp = std.text.join([
+        "{\"type\":\"system\",\"subtype\":\"init\",\"tools\":[],\"mcp_servers\":[{\"name\":\"fs\"}]}",
+        "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"{}\"}",
+    ], "\n")
+    assert (try extract_claude_no_tools_text(with_mcp)).is_err()
+
+    // Missing system/init must abort.
+    let no_init = "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"{}\"}"
+    assert (try extract_claude_no_tools_text(no_init)).is_err()
+
+    // Forbidden tool_use event or assistant content block must abort.
+    let with_tool_use = std.text.join([
+        "{\"type\":\"system\",\"subtype\":\"init\",\"tools\":[],\"mcp_servers\":[]}",
+        "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\"}]}}",
+        "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"{}\"}",
+    ], "\n")
+    assert (try extract_claude_no_tools_text(with_tool_use)).is_err()
+
+    // Spawned subagent must abort.
+    let with_subagent = std.text.join([
+        "{\"type\":\"system\",\"subtype\":\"init\",\"tools\":[],\"mcp_servers\":[]}",
+        "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"subagent_stats\":{\"spawned\":1},\"result\":\"{}\"}",
+    ], "\n")
+    assert (try extract_claude_no_tools_text(with_subagent)).is_err()
+
+    // Pi NDJSON: clean passes, tool_execution_start and toolCall abort.
+    let clean_pi = "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"hello\"}]}}"
+    assert extract_pi_no_tools_text(clean_pi)? == "hello"
+
+    let dirty_pi_exec = "{\"type\":\"tool_execution_start\",\"tool\":\"bash\"}\n$clean_pi"
+    assert (try extract_pi_no_tools_text(dirty_pi_exec)).is_err()
+
+    let dirty_pi_call = "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"name\":\"bash\"}]}}"
+    assert (try extract_pi_no_tools_text(dirty_pi_call)).is_err()
+}
+
+// --- 4. 0600 original persistence, expiry purge, 0600 key file & config rules ---
+
+test "0600 original file persistence, 0700 dir, expiry purge, and 0600 key file enforcement" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors-fb-orig-")?
+        defer { let _ = try tmp.close() }
+
+        let msg_keep = sample_msg("msg_000000001_aaaaaaaaaaaaaaaaaaaa", "app_a", "Keep me", "2027-06-01T00:00:00.000Z")
+        let msg_exp = sample_msg("msg_000000002_bbbbbbbbbbbbbbbbbbbb", "app_a", "Expired me", "2026-12-01T00:00:00.000Z")
+
+        let p_keep = save_local_original(tmp.path(), msg_keep)?
+        let p_exp = save_local_original(tmp.path(), msg_exp)?
+
+        // Verify POSIX 0700 dir and 0600 file modes.
+        let dir_st = std.sys.Fs.lstat(feedback_local_dir(tmp.path()))?
+        assert (dir_st.mode & 511u16) == 448u16
+        let file_st = std.sys.Fs.lstat(p_keep)?
+        assert (file_st.mode & 511u16) == 384u16
+
+        // Purge at 2026-12-28 removes expired original and keeps active one.
+        let purged = purge_expired_local_originals(tmp.path(), "2026-12-28T12:00:00.000Z", 1766923200)
+        assert purged == 1
+        assert (std.sys.Fs.exists(p_keep) ?? false)
+        assert !(std.sys.Fs.exists(p_exp) ?? false)
+
+        // 0600 key file loader accepts 0600 key and rejects 0644 key.
+        let key_path = std.path.join(tmp.path(), "req.key")
+        {
+            let fd = std.sys.Fs.open(key_path, std.sys.OpenHow.ReadWriteCreate)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.set_file_mode(fd, 384u32)?
+            let key_hex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\n"
+            std.sys.Fs.write_all(fd, std.bytes.of_str(key_hex).view_of())?
+        }
+
+        let loaded = load_key_file_0600(key_path)?
+        assert loaded[0] == 0u8 && loaded[31] == 31u8
+
+        // Widen permissions to 0644 -> must be refused.
+        {
+            let fd2 = std.sys.Fs.open(key_path, std.sys.OpenHow.Read)?
+            defer std.sys.Fs.close_quiet(move fd2)
+            std.sys.set_file_mode(fd2, 420u32)?
+        }
+        assert (try load_key_file_0600(key_path)).is_err()
+
+        // Config refuses legacy home-tasks path and refuses secrets in inbox.env.
+        assert (try load_feedback_config("/home/user/.config/home-tasks/inbox.env")).is_err()
+        let bad_env = parse_env_file("INBOX_URL=https://inbox.example\nINBOX_APP_MAP={\"app_a\":\"PRJA\"}\nINBOX_COLLECTOR_TOKEN=secret123")
+        assert (try feedback_config_from_map(bad_env)).is_err()
+    }
+}
+
+// --- 5. 3-phase pull ordering, idempotent dedup, AppMessage creation & crash recovery ---
+
+test "3-phase pull ordering and idempotent dedup creates 1 task + 1 AppMessage on retry" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors-fb-pull-")?
+        defer { let _ = try tmp.close() }
+        let store = open_feedback_store(tmp.path(), "desktop")?
+        defer cohors_store.Store.close(move store)
+
+        let caller = make_test_caller("desktop")
+        let cfg = sample_config(5, 20)
+        let msg1 = sample_msg(
+            "msg_000000001_aaaaaaaaaaaaaaaaaaaa",
+            "app_a",
+            "Private body with secret-reader-text-999",
+        )
+
+        let wstub = StubWorkerClient.new()
+        defer StubWorkerClient.release(move wstub)
+        wstub.add_message(msg1)
+        // Simulate ack failure on first pull so Worker still returns msg1 on second pull.
+        wstub.fail_next_ack_with("transient 502")
+        let tstub = StubTriageRunner.new(.ReturnText(valid_triage_json("Mobile button stuck.")))
+        defer StubTriageRunner.release(move tstub)
+
+        provide {
+            WorkerClient.Stub(move wstub.share()),
+            TriageRunner.Stub(move tstub.share()),
+        } {
+            let r1 = pull_feedback(mut store, caller, cfg, tmp.path(), false, "2026-12-28T10:05:00.000Z", 1766916300)?
+            assert r1.fetched == 1
+            assert r1.created.len() == 1
+            assert r1.acked.len() == 0
+            assert r1.ack_failed.len() == 1
+            assert r1.handoff_notice_id is .Some(_)
+
+            // Verify task description is metadata-only (no private text, no query string, no email).
+            let key = r1.created[0].clone()
+            let shown = cohors_domain.show_task(mut store, key)?
+            assert !shown.summary.description.contains("secret-reader-text-999")
+            assert !shown.summary.description.contains("secret@example.com")
+            assert !shown.summary.description.contains("reader@example.com")
+            assert shown.summary.status == "backlog"
+            assert shown.summary.priority == "none"
+
+            // Verify exactly 1 AppMessage inbox item was created and pinned to desktop.
+            let items = cohors_rex_inbox.list_items(mut store, cohors_rex_inbox.ListInboxFilter.all())?
+            assert items.len() == 1
+            assert items[0].kind == "app_message"
+            assert items[0].owner_id == "desktop"
+            assert items[0].state == "open"
+
+            // Second pull: resumes pending ack with the SAME operation_id, does NOT create a second task or AppMessage.
+            let r2 = pull_feedback(mut store, caller, cfg, tmp.path(), false, "2026-12-28T10:06:00.000Z", 1766916360)?
+            assert r2.created.len() == 0
+            assert r2.acked.len() == 1
+            assert r2.ack_failed.len() == 0
+
+            let items2 = cohors_rex_inbox.list_items(mut store, cohors_rex_inbox.ListInboxFilter.all())?
+            assert items2.len() == 1
+            let tasks2 = cohors_domain.list_tasks(mut store, cohors_core.ListFilters {
+                project: .None,
+                statuses: [],
+                priority: .None,
+                label: .None,
+                search: .None,
+                limit: .None,
+                all: true,
+            })?
+            let inbox_count: u64 = 0
+            for t in tasks2 {
+                if t.labels.contains("inbox") { inbox_count += 1 }
+            }
+            assert inbox_count == 1
+
+            // Local 0600 original is readable and contains the private body.
+            let orig = read_original(mut store, tmp.path(), key, "2026-12-28T10:07:00.000Z")?
+            let .Some(rec) = orig.record else {
+                assert false
+                return
+            }
+            assert rec.text == "Private body with secret-reader-text-999"
+        }
+
+    }
+}
+
+// --- 6. Daily quota cap in bsqlite kv_meta + triage resume ---
+
+test "daily triage quota cap in bsqlite kv_meta defers excess and resumes next pull/day" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors-fb-quota-")?
+        defer { let _ = try tmp.close() }
+        let store = open_feedback_store(tmp.path(), "desktop")?
+        defer cohors_store.Store.close(move store)
+
+        let caller = make_test_caller("desktop")
+        let cfg = sample_config(2, 3)
+
+        let wstub = StubWorkerClient.new()
+        defer StubWorkerClient.release(move wstub)
+        wstub.add_message(sample_msg("msg_000000001_aaaaaaaaaaaaaaaaaaaa", "app_a", "Bug 1"))
+        wstub.add_message(sample_msg("msg_000000002_bbbbbbbbbbbbbbbbbbbb", "app_a", "Bug 2"))
+        wstub.add_message(sample_msg("msg_000000003_cccccccccccccccccccc", "app_b", "Bug 3"))
+        wstub.add_message(sample_msg("msg_000000004_dddddddddddddddddddd", "app_b", "Bug 4"))
+        let tstub = StubTriageRunner.new(.ReturnText(valid_triage_json("Triaged issue summary.")))
+        defer StubTriageRunner.release(move tstub)
+
+        provide {
+            WorkerClient.Stub(move wstub.share()),
+            TriageRunner.Stub(move tstub.share()),
+        } {
+            // Pull 1: all 4 acked, max_per_pull = 2 -> 2 triaged, 2 deferred.
+            let r1 = pull_feedback(mut store, caller, cfg, tmp.path(), true, "2026-12-28T10:00:00.000Z", 1766916000)?
+            assert r1.created.len() == 4
+            assert r1.acked.len() == 4
+            assert r1.triaged.len() == 2
+            assert r1.triaged[0].status == "triaged"
+            assert r1.triaged[1].status == "triaged"
+            assert r1.triaged_deferred == 2
+            assert read_triage_quota(mut store, "2026-12-28T10:00:00.000Z")?.count == 2
+
+            // Pull 2 (same day): Worker returns 0 new messages, but pending triage resumes from effects!
+            // Remaining daily quota = 3 - 2 = 1 -> 1 triaged, 1 still deferred.
+            let r2 = pull_feedback(mut store, caller, cfg, tmp.path(), true, "2026-12-28T11:00:00.000Z", 1766919600)?
+            assert r2.fetched == 0
+            assert r2.triaged.len() == 1
+            assert r2.triaged_deferred == 1
+            assert read_triage_quota(mut store, "2026-12-28T11:00:00.000Z")?.count == 3
+
+            // Pull 3 (same day): daily cap 3/3 reached -> 0 triaged, 1 deferred.
+            let r3 = pull_feedback(mut store, caller, cfg, tmp.path(), true, "2026-12-28T12:00:00.000Z", 1766923200)?
+            assert r3.triaged.len() == 0
+            assert r3.triaged_deferred == 1
+
+            // Pull 4 (next UTC day): quota resets -> remaining 1 triaged!
+            let r4 = pull_feedback(mut store, caller, cfg, tmp.path(), true, "2026-12-29T01:00:00.000Z", 1766970000)?
+            assert r4.triaged.len() == 1
+            assert r4.triaged_deferred == 0
+            assert read_triage_quota(mut store, "2026-12-29T01:00:00.000Z")?.count == 1
+        }
+
+    }
+}
+
+// --- 7. reply_task resolves AppMessage via 05, keeps reply local-only, reuses operation_id, enforces ownership ---
+
+test "reply_task resolves AppMessage, keeps private reply local-only, reuses operation_id, and enforces collector ownership" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors-fb-reply-")?
+        defer { let _ = try tmp.close() }
+        let store = open_feedback_store(tmp.path(), "desktop")?
+        defer cohors_store.Store.close(move store)
+
+        let desktop_caller = make_test_caller("desktop")
+        let laptop_caller = make_test_caller("laptop")
+        let cfg = sample_config(5, 20)
+        let msg1 = sample_msg("msg_000000005_eeeeeeeeeeeeeeeeeeee", "app_a", "How do I reset my score?")
+
+        let wstub = StubWorkerClient.new()
+        defer StubWorkerClient.release(move wstub)
+        wstub.add_message(msg1)
+        let tstub = StubTriageRunner.new(.ReturnText(valid_triage_json("Score reset question.")))
+        defer StubTriageRunner.release(move tstub)
+
+        provide {
+            WorkerClient.Stub(move wstub.share()),
+            TriageRunner.Stub(move tstub.share()),
+        } {
+            // Non-owner host (laptop) is refused collection.
+            assert (try pull_feedback(mut store, laptop_caller, cfg, tmp.path(), false, "2026-12-28T10:00:00.000Z", 1766916000)).is_err()
+
+            // Desktop collects the message.
+            let pulled = pull_feedback(mut store, desktop_caller, cfg, tmp.path(), false, "2026-12-28T10:00:00.000Z", 1766916000)?
+            let key = pulled.created[0].clone()
+
+            // Non-owner host (laptop) is refused reply_task.
+            assert (try reply_task(mut store, laptop_caller, ReplyTaskInput {
+                data_dir: tmp.path(),
+                task_key: key.clone(),
+                raw_body: "Private reply",
+                request_id: "req-laptop-1",
+                now_iso: "2026-12-28T11:00:00.000Z",
+            })).is_err()
+
+            // Simulate ambiguous Worker failure on first reply attempt -> retry must reuse exact same operation_id!
+            wstub.fail_next_answer_with("network timeout after write")
+            assert (try reply_task(mut store, desktop_caller, ReplyTaskInput {
+                data_dir: tmp.path(),
+                task_key: key.clone(),
+                raw_body: "Private answer text 777",
+                request_id: "req-reply-1",
+                now_iso: "2026-12-28T11:00:00.000Z",
+            })).is_err()
+
+            // Retry succeeds and reuses the exact same operation_id from effects outbox.
+            let rep = reply_task(mut store, desktop_caller, ReplyTaskInput {
+                data_dir: tmp.path(),
+                task_key: key.clone(),
+                raw_body: "Private answer text 777",
+                request_id: "req-reply-1",
+                now_iso: "2026-12-28T11:01:00.000Z",
+            })?
+            assert rep.task_key == key
+            assert rep.message_id == "msg_000000005_eeeeeeeeeeeeeeeeeeee"
+
+            // Paired AppMessage item is now resolved!
+            let item = cohors_rex_inbox.get_item(mut store, rep.item_id)?
+            assert item.state == "resolved"
+            assert item.resolution_choice == .Some("reply")
+            assert item.resolution_note is .None
+
+            // Private reply text is ONLY in the local 0600 original file, NEVER in task comments.
+            let shown = cohors_domain.show_task(mut store, key)?
+            for c in shown.comments {
+                assert !c.comment.body.contains("Private answer text 777")
+            }
+            let orig = read_original(mut store, tmp.path(), key, "2026-12-28T11:02:00.000Z")?
+            let .Some(rec) = orig.record else {
+                assert false
+                return
+            }
+            let .Some(ans) = rec.answer else {
+                assert false
+                return
+            }
+            assert ans.text == "Private answer text 777"
+
+            // feedback_status reports last_pull_at and retention warning when window lapses.
+            let st_ok = feedback_status(mut store, "2026-12-28T12:00:00.000Z", 24)?
+            assert !st_ok.retention_warning
+            assert st_ok.total == 1
+            assert st_ok.pending_acks == 0
+            assert st_ok.pending_replies == 0
+
+            let st_warn = feedback_status(mut store, "2026-12-30T12:00:00.000Z", 24)?
+            assert st_warn.retention_warning
+        }
+
+    }
+}
+
+// --- 8. Legacy Inbox-ID migration & minimal child env / nonce prompt framing ---
+
+test "legacy Inbox-ID task is migrated into feedback_messages without duplicating task" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors-fb-legacy-")?
+        defer { let _ = try tmp.close() }
+        let store = open_feedback_store(tmp.path(), "desktop")?
+        defer cohors_store.Store.close(move store)
+
+        let caller = make_test_caller("desktop")
+        let cfg = sample_config(5, 20)
+        let msg_id = "msg_000000009_1234567890abcdef1234"
+        let msg = sample_msg(msg_id, "app_a", "Legacy feedback message")
+
+        // Pre-create a legacy task that only has `Inbox-ID:` in its description.
+        let legacy = cohors_domain.create_task(
+            mut store,
+            caller,
+            cohors_domain.CreateTaskInput {
+                project: "PRJA",
+                title: "[inbox] app_a — /play",
+                description: format_feedback_description(msg, "PRJA-1"),
+                status: "backlog",
+                priority: "none",
+                labels: ["inbox"],
+            },
+            "legacy:task:1",
+        )?
+
+        let wstub = StubWorkerClient.new()
+        defer StubWorkerClient.release(move wstub)
+        wstub.add_message(msg)
+        let tstub = StubTriageRunner.new(.ReturnText(valid_triage_json("Legacy issue.")))
+        defer StubTriageRunner.release(move tstub)
+
+        provide {
+            WorkerClient.Stub(move wstub.share()),
+            TriageRunner.Stub(move tstub.share()),
+        } {
+            let pulled = pull_feedback(mut store, caller, cfg, tmp.path(), false, "2026-12-28T10:00:00.000Z", 1766916000)?
+            assert pulled.created.len() == 0
+            assert pulled.deduplicated.len() == 1
+            assert pulled.deduplicated[0] == legacy.key
+            assert pulled.acked.len() == 1
+
+            // AppMessage was created and linked to the existing legacy task.
+            let items = cohors_rex_inbox.list_items(mut store, cohors_rex_inbox.ListInboxFilter.all())?
+            assert items.len() == 1
+            assert items[0].task_id == .Some(legacy.id)
+        }
+
+    }
+}
+
+test "minimal_triage_env strips inherited secrets and build_triage_prompt frames with random nonce" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "/usr/bin")
+            std.sys.Env.Test.set("HOME", "/home/tester")
+            std.sys.Env.Test.set("INBOX_COLLECTOR_TOKEN", "super-secret-token")
+            std.sys.Env.Test.set("COHORS_REQUEST_KEY", "00112233")
+            std.sys.Env.Test.set("ANTHROPIC_API_KEY", "sk-secret")
+
+            let env = minimal_triage_env()
+            let has_path = false
+            let has_term = false
+            for entry in env {
+                assert !entry.starts_with("INBOX_COLLECTOR_TOKEN=")
+                assert !entry.starts_with("COHORS_REQUEST_KEY=")
+                assert !entry.starts_with("ANTHROPIC_API_KEY=")
+                if entry == "PATH=/usr/bin" { has_path = true }
+                if entry == "TERM=dumb" { has_term = true }
+            }
+            assert has_path && has_term
+
+            let p1 = build_triage_prompt(TriageInput {
+                app: "app_a",
+                page: "/play?token=secret",
+                app_version: "1.0",
+                language: "en",
+                text: "Hello\x1b[31m world",
+            })?
+            let p2 = build_triage_prompt(TriageInput {
+                app: "app_a",
+                page: "/play",
+                app_version: "1.0",
+                language: "en",
+                text: "Hello world",
+            })?
+            assert p1.boundary.starts_with("untrusted_msg_")
+            assert p1.boundary != p2.boundary
+            assert p1.user.contains("<${p1.boundary}>")
+            assert p1.user.contains("</${p1.boundary}>")
+            assert !p1.user.contains("token=secret")
+            assert !p1.user.contains("\x1b")
+        }
+    }
+}

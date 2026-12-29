@@ -441,6 +441,10 @@ pub fn contains_phone_number(value: str) -> bool {
     let n = bs.len()
     let i: u64 = 0
     while i < n {
+        if i + 10 <= n && is_iso_date_slice(bs.view_of(), i, i + 10) {
+            i += 10
+            continue
+        }
         if bs[i] == '+' || is_ascii_digit(bs[i]) {
             if match_phone_at(bs.view_of(), i) is .Some(_) {
                 return true
@@ -458,6 +462,11 @@ pub fn redact_phones(value: str) -> str {
     let out = std.bytes.Bytes.with_capacity(n)
     let i: u64 = 0
     while i < n {
+        if i + 10 <= n && is_iso_date_slice(bs.view_of(), i, i + 10) {
+            out.push_bytes(bs.view_of()[i..(i + 10)])
+            i += 10
+            continue
+        }
         if bs[i] == '+' || is_ascii_digit(bs[i]) {
             if match_phone_at(bs.view_of(), i) is .Some(end) {
                 out.push_str("[phone]")

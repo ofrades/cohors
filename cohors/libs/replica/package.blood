@@ -1,0 +1,12 @@
+/// Signed replication, causal conflict handling, blob staging and recovery.
+/// Owns `change_log`, `field_heads`, `frontier`, `held_changes`, `membership_log`,
+/// `members` and `blobs` on top of a borrowed `cohors_store.Store`.
+Package {
+    name: "cohors_replica"
+    caps: [.Clock, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "cohors_core", caps: [] }
+        Dep { name: "cohors_store", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

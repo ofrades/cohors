@@ -1,0 +1,468 @@
+namespace cohors_replica
+
+// Cryptographic primitives and canonical binary framing for signed changes
+// and membership revisions. All signatures are verified with Blood std.crypto
+// (unaudited defense in depth over Tailscale) BEFORE decoding payloads.
+
+/// Domain separator for signed change envelopes.
+const CHANGE_DOMAIN: str = "cohors-change-v1"
+
+/// Domain separator for signed membership documents.
+const MEMBERSHIP_DOMAIN: str = "cohors-membership-v1"
+
+/// Private file permission mode (0600).
+const PRIVATE_FILE_MODE: u32 = 384
+
+/// Private directory permission mode (0700).
+const PRIVATE_DIR_MODE: u32 = 448
+
+/// Generates a random 128-bit installation origin formatted as 32 lowercase hex chars.
+pub fn generate_origin() -> str needs { std.sys.Random } fails { cohors_core.CohorsError } {
+    let raw = try { std.sys.Random.bytes(16)? } catch { e =>
+        fail cohors_core.CohorsError.storage("cannot generate random origin: $e")
+    }
+    hex_encode(raw.view_of())
+}
+
+/// Generates a fresh Ed25519 keypair: `(seed_32, public_key_32)`.
+pub fn generate_keypair() -> (Vec<u8>, Vec<u8>) needs { std.sys.Random } fails { cohors_core.CohorsError } {
+    let seed = try { std.crypto.ed25519_keygen()? } catch { e =>
+        fail cohors_core.CohorsError.storage("cannot generate Ed25519 key: $e")
+    }
+    let pub_arr = std.crypto.ed25519_public(seed)
+    (array32_to_vec(seed), array32_to_vec(pub_arr))
+}
+
+/// Computes lowercase hex SHA-256 of `data`.
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    hex_encode(array32_to_vec(digest).view_of())
+}
+
+/// Encodes `bytes` as lowercase hex.
+pub fn hex_encode(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..bytes.len() {
+        let b = bytes[i].to_u64()
+        let hi = (b / 16) % 16
+        let lo = b % 16
+        out.push(digits[hi..hi + 1])
+        out.push(digits[lo..lo + 1])
+    }
+    out
+}
+
+/// Validates that `s` is a 64-char lowercase hex SHA-256 digest.
+pub fn is_valid_sha256_hex(s: str) -> bool {
+    if s.len() != 64 {
+        return false
+    }
+    for i in 0..64 {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Converts a 32-byte slice to `[u8; 32]`.
+pub fn slice_to_array32(bytes: [u8]) -> [u8; 32] fails { cohors_core.CohorsError } {
+    if bytes.len() != 32 {
+        fail cohors_core.CohorsError.invalid_input("expected 32 bytes, got ${bytes.len()}")
+    }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        out[i] = bytes[i]
+    }
+    out
+}
+
+/// Converts `[u8; 32]` to `Vec<u8>`.
+pub fn array32_to_vec(arr: [u8; 32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(32)
+    for i in 0..32 {
+        out.push(arr[i])
+    }
+    out
+}
+
+/// Converts `[u8; 64]` to `Vec<u8>`.
+pub fn array64_to_vec(arr: [u8; 64]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(64)
+    for i in 0..64 {
+        out.push(arr[i])
+    }
+    out
+}
+
+/// Signs `message` with a 32-byte Ed25519 seed.
+pub fn sign_bytes(seed: [u8], message: [u8]) -> Vec<u8> fails { cohors_core.CohorsError } {
+    let seed_arr = slice_to_array32(seed)?
+    let sig = std.crypto.ed25519_sign_bytes(seed_arr, message)
+    array64_to_vec(sig)
+}
+
+/// Verifies an Ed25519 signature over `message` using a 32-byte public key.
+pub fn verify_bytes(public_key: [u8], message: [u8], signature: [u8]) -> bool {
+    if public_key.len() != 32 || signature.len() != 64 {
+        return false
+    }
+    let pk: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        pk[i] = public_key[i]
+    }
+    std.crypto.ed25519_verify_bytes(pk, message, signature) == std.crypto.SignatureCheck.Valid
+}
+
+/// Saves a 32-byte private key seed to `key_path` with mode `0600` atomically.
+pub fn save_private_key(key_path: str, seed: [u8]) needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    if seed.len() != 32 {
+        fail cohors_core.CohorsError.invalid_input("private key must be 32 bytes")
+    }
+    let parent = std.path.parent(key_path) ?? "."
+    let _ = try { std.sys.Fs.make_dir_all(parent)? } catch { e =>
+        fail cohors_store.io_fail("cannot create $parent", e)
+    }
+    let file = try { std.sys.AtomicFile.create(key_path, PRIVATE_FILE_MODE)? } catch { e =>
+        fail cohors_store.io_fail("cannot create $key_path", e)
+    }
+    match try file.write_all(seed) {
+        .Err(e) => {
+            std.sys.AtomicFile.abort(move file)
+            fail cohors_store.io_fail("cannot write $key_path", e)
+        }
+        .Ok(_) => ()
+    }
+    try { std.sys.AtomicFile.commit_durable(move file, std.os.SyncMode.Stable)? } catch { e =>
+        fail cohors_store.io_fail("cannot commit $key_path", e)
+    }
+}
+
+/// Loads the 32-byte private key seed from `key_path`.
+pub fn load_private_key(key_path: str) -> Vec<u8> needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    let bytes = try { std.sys.Fs.read(key_path)? } catch { e =>
+        fail cohors_store.io_fail("cannot read $key_path", e)
+    }
+    if bytes.len() != 32 {
+        fail cohors_core.CohorsError.storage("corrupt key file $key_path: expected 32 bytes, got ${bytes.len()}")
+    }
+    bytes
+}
+
+/// Path to the local replica Ed25519 private key file beside `store.path`.
+pub fn key_path_of(db_path: str) -> str {
+    let dir = std.path.parent(db_path) ?? "."
+    std.path.join(dir, "replica.key")
+}
+
+/// Path to the private data directory holding `store.path`.
+pub fn data_dir_of(db_path: str) -> str {
+    std.path.parent(db_path) ?? "."
+}
+
+// --- Canonical length-prefixed binary encoding ---
+
+/// Writes a length-prefixed UTF-8 string (u32 BE len + bytes).
+priv fn push_lp_str(mut buf: std.bytes.Bytes, s: str) {
+    let raw = std.bytes.of_str(s)
+    buf.push_u32_be(raw.len().to_u32())
+    buf.push_bytes(raw.view_of())
+}
+
+/// Writes length-prefixed raw bytes (u32 BE len + bytes).
+priv fn push_lp_bytes(mut buf: std.bytes.Bytes, b: [u8]) {
+    buf.push_u32_be(b.len().to_u32())
+    buf.push_bytes(b)
+}
+
+/// Writes a signed 64-bit integer as big-endian unsigned 64 bits.
+priv fn push_i64_be(mut buf: std.bytes.Bytes, v: i64) {
+    buf.push_u64_be(v.to_u64())
+}
+
+/// Cursor for bounded binary decoding.
+priv struct BinReader {
+    data: Vec<u8>
+    pos: u64
+}
+
+priv fn BinReader.remaining(r: BinReader) -> u64 {
+    r.data.len() - r.pos
+}
+
+priv fn BinReader.read_u32_be(mut r: BinReader) -> u64 fails { cohors_core.CohorsError } {
+    if r.remaining() < 4 {
+        fail cohors_core.CohorsError.invalid_input("truncated u32 in binary envelope")
+    }
+    let b0 = r.data[r.pos].to_u64()
+    let b1 = r.data[r.pos + 1].to_u64()
+    let b2 = r.data[r.pos + 2].to_u64()
+    let b3 = r.data[r.pos + 3].to_u64()
+    r.pos += 4
+    (b0 * 16_777_216) + (b1 * 65_536) + (b2 * 256) + b3
+}
+
+priv fn BinReader.read_i64_be(mut r: BinReader) -> i64 fails { cohors_core.CohorsError } {
+    if r.remaining() < 8 {
+        fail cohors_core.CohorsError.invalid_input("truncated i64 in binary envelope")
+    }
+    let acc: u64 = 0
+    for i in 0..8 {
+        acc = (acc * 256) + r.data[r.pos + i].to_u64()
+    }
+    r.pos += 8
+    acc.to_i64()
+}
+
+priv fn BinReader.read_lp_bytes(mut r: BinReader, max_len: u64) -> Vec<u8> fails { cohors_core.CohorsError } {
+    let n = r.read_u32_be()?
+    if n > max_len || n > r.remaining() {
+        fail cohors_core.CohorsError.invalid_input("length-prefixed field out of bounds: $n")
+    }
+    let out = r.data.slice(r.pos, r.pos + n)
+    r.pos += n
+    out
+}
+
+priv fn BinReader.read_lp_str(mut r: BinReader, max_len: u64) -> str fails { cohors_core.CohorsError } {
+    let raw = r.read_lp_bytes(max_len)?
+    try { std.text.from_utf8(raw)? } catch { _ =>
+        fail cohors_core.CohorsError.invalid_input("invalid UTF-8 in binary envelope")
+    }
+}
+
+/// Validates and canonically sorts dependency vector entries by `origin`.
+/// Rejects empty origins, non-positive counters, duplicate origins, and oversized vectors.
+pub fn canonicalize_deps(deps: Vec<cohors_core.Frontier>) -> Vec<cohors_core.Frontier> fails { cohors_core.CohorsError } {
+    if deps.len() > MAX_DEPS {
+        fail cohors_core.CohorsError.invalid_input("dependency vector exceeds limit")
+    }
+    let out: Vec<cohors_core.Frontier> = []
+    for d in deps {
+        if d.origin.len() == 0 {
+            fail cohors_core.CohorsError.invalid_input("dependency has empty origin")
+        }
+        if d.applied < 1 {
+            fail cohors_core.CohorsError.invalid_input("dependency counter must be positive: ${d.applied}")
+        }
+        out.push(d.clone())
+    }
+    out.sort_by { a, b => cmp_str_bytes(a.origin, b.origin) }
+    for i in 1..out.len() {
+        if out[i - 1].origin == out[i].origin {
+            fail cohors_core.CohorsError.invalid_input("duplicate origin in dependency vector: ${out[i].origin}")
+        }
+    }
+    out
+}
+
+/// Lexicographic byte comparison of two strings.
+pub fn cmp_str_bytes(a: str, b: str) -> Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x < y { return .Less }
+        if x > y { return .Greater }
+    }
+    if a.len() < b.len() { return .Less }
+    if a.len() > b.len() { return .Greater }
+    .Equal
+}
+
+/// Encodes the canonical signed payload of a change (every column except signature,
+/// including `cluster_id`, sorted vector entries, and exact `payload` bytes).
+pub fn encode_change_signed_bytes(
+    version: i64,
+    cluster_id: str,
+    origin: str,
+    seq: i64,
+    revision: i64,
+    deps: Vec<cohors_core.Frontier>,
+    depth: i64,
+    kind: str,
+    entity_id: str,
+    payload: [u8],
+) -> Vec<u8> fails { cohors_core.CohorsError } {
+    if version != ENVELOPE_VERSION {
+        fail cohors_core.CohorsError.invalid_input("unsupported envelope version: $version")
+    }
+    if cluster_id.len() == 0 || origin.len() == 0 || kind.len() == 0 || entity_id.len() == 0 {
+        fail cohors_core.CohorsError.invalid_input("change header fields must be non-empty")
+    }
+    if seq < 1 || revision < 1 || depth < 0 {
+        fail cohors_core.CohorsError.invalid_input("invalid change counters: seq=$seq rev=$revision depth=$depth")
+    }
+    let sorted_deps = canonicalize_deps(deps)?
+    let buf = std.bytes.Bytes.new()
+    push_lp_str(mut buf, CHANGE_DOMAIN)
+    push_i64_be(mut buf, version)
+    push_lp_str(mut buf, cluster_id)
+    push_lp_str(mut buf, origin)
+    push_i64_be(mut buf, seq)
+    push_i64_be(mut buf, revision)
+    buf.push_u32_be(sorted_deps.len().to_u32())
+    for d in sorted_deps {
+        push_lp_str(mut buf, d.origin)
+        push_i64_be(mut buf, d.applied)
+    }
+    push_i64_be(mut buf, depth)
+    push_lp_str(mut buf, kind)
+    push_lp_str(mut buf, entity_id)
+    push_lp_bytes(mut buf, payload)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Encodes a complete signed envelope (`signed_bytes` + length-prefixed 64-byte signature).
+pub fn encode_signed_envelope(signed_bytes: [u8], signature: [u8]) -> Vec<u8> fails { cohors_core.CohorsError } {
+    if signature.len() != 64 {
+        fail cohors_core.CohorsError.invalid_input("signature must be 64 bytes")
+    }
+    let total = signed_bytes.len() + 4 + 64
+    if total > MAX_EVENT_BYTES {
+        fail cohors_core.CohorsError.invalid_input("signed envelope exceeds maximum size ($total > $MAX_EVENT_BYTES)")
+    }
+    let buf = std.bytes.Bytes.with_capacity(total)
+    buf.push_bytes(signed_bytes)
+    push_lp_bytes(mut buf, signature)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Decodes a bounded signed envelope without parsing `payload` as JSON.
+/// Rejects oversized input, trailing bytes, unknown versions, unsorted/duplicate deps,
+/// and invalid counters.
+pub fn decode_signed_envelope(envelope: [u8]) -> DecodedEnvelope fails { cohors_core.CohorsError } {
+    if envelope.len() == 0 {
+        fail cohors_core.CohorsError.invalid_input("empty envelope")
+    }
+    if envelope.len() > MAX_EVENT_BYTES {
+        fail cohors_core.CohorsError.invalid_input("envelope exceeds maximum size (${envelope.len()} > $MAX_EVENT_BYTES)")
+    }
+    let copy: Vec<u8> = Vec.with_capacity(envelope.len())
+    for i in 0..envelope.len() {
+        copy.push(envelope[i])
+    }
+    let r = BinReader { data: copy, pos: 0 }
+    let domain = r.read_lp_str(64)?
+    if domain != CHANGE_DOMAIN {
+        fail cohors_core.CohorsError.invalid_input("unknown envelope domain: $domain")
+    }
+    let version = r.read_i64_be()?
+    if version != ENVELOPE_VERSION {
+        fail cohors_core.CohorsError.invalid_input("unsupported envelope version: $version")
+    }
+    let cluster_id = r.read_lp_str(256)?
+    let origin = r.read_lp_str(256)?
+    let seq = r.read_i64_be()?
+    let revision = r.read_i64_be()?
+    if cluster_id.len() == 0 || origin.len() == 0 {
+        fail cohors_core.CohorsError.invalid_input("empty cluster_id or origin in envelope")
+    }
+    if seq < 1 || revision < 1 {
+        fail cohors_core.CohorsError.invalid_input("non-positive seq or revision in envelope")
+    }
+    let dep_count = r.read_u32_be()?
+    if dep_count > MAX_DEPS {
+        fail cohors_core.CohorsError.invalid_input("too many dependencies in envelope: $dep_count")
+    }
+    let deps: Vec<cohors_core.Frontier> = Vec.with_capacity(dep_count)
+    for i in 0..dep_count {
+        let d_origin = r.read_lp_str(256)?
+        let d_seq = r.read_i64_be()?
+        if d_origin.len() == 0 || d_seq < 1 {
+            fail cohors_core.CohorsError.invalid_input("malformed dependency entry in envelope")
+        }
+        if d_origin == origin && d_seq >= seq {
+            fail cohors_core.CohorsError.invalid_input("self-dependency >= seq in envelope")
+        }
+        if i > 0 {
+            let ord = cmp_str_bytes(deps[i - 1].origin, d_origin)
+            if ord != .Less {
+                fail cohors_core.CohorsError.invalid_input("dependency vector not strictly sorted")
+            }
+        }
+        deps.push(cohors_core.Frontier { origin: d_origin, applied: d_seq })
+    }
+    let depth = r.read_i64_be()?
+    if depth < 0 {
+        fail cohors_core.CohorsError.invalid_input("negative depth in envelope")
+    }
+    let kind = r.read_lp_str(128)?
+    let entity_id = r.read_lp_str(512)?
+    if kind.len() == 0 || entity_id.len() == 0 {
+        fail cohors_core.CohorsError.invalid_input("empty kind or entity_id in envelope")
+    }
+    let payload = r.read_lp_bytes(MAX_EVENT_BYTES)?
+    let signed_end = r.pos
+    let signature = r.read_lp_bytes(64)?
+    if signature.len() != 64 {
+        fail cohors_core.CohorsError.invalid_input("invalid signature length: ${signature.len()}")
+    }
+    if r.remaining() != 0 {
+        fail cohors_core.CohorsError.invalid_input("trailing bytes after envelope signature")
+    }
+    let signed_bytes = r.data.slice(0, signed_end)
+    DecodedEnvelope {
+        version,
+        cluster_id,
+        origin,
+        seq,
+        revision,
+        deps,
+        depth,
+        kind,
+        entity_id,
+        payload,
+        signature,
+        signed_bytes,
+    }
+}
+
+/// Encodes the canonical signed bytes of a membership revision.
+pub fn encode_membership_signed_bytes(revision: i64, document: [u8]) -> Vec<u8> fails { cohors_core.CohorsError } {
+    if revision < 1 {
+        fail cohors_core.CohorsError.invalid_input("membership revision must be positive: $revision")
+    }
+    let buf = std.bytes.Bytes.new()
+    push_lp_str(mut buf, MEMBERSHIP_DOMAIN)
+    push_i64_be(mut buf, revision)
+    push_lp_bytes(mut buf, document)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Signs a `MembershipDocument` with the authority's 32-byte Ed25519 seed.
+pub fn sign_membership(doc: MembershipDocument, authority_seed: [u8]) -> SignedMembership fails { cohors_core.CohorsError } {
+    let json_text = std.json.encode(doc)
+    let doc_bytes = std.bytes.of_str(json_text)
+    let signed = encode_membership_signed_bytes(doc.revision, doc_bytes.view_of())?
+    let signature = sign_bytes(authority_seed, signed.view_of())?
+    SignedMembership {
+        revision: doc.revision,
+        document: doc_bytes,
+        signature,
+    }
+}
+
+/// Verifies a `SignedMembership` against `authority_public_key` BEFORE decoding its JSON document.
+pub fn verify_and_decode_membership(
+    sm: SignedMembership,
+    authority_public_key: [u8],
+) -> MembershipDocument fails { cohors_core.CohorsError } {
+    let signed = encode_membership_signed_bytes(sm.revision, sm.document.view_of())?
+    if !verify_bytes(authority_public_key, signed.view_of(), sm.signature.view_of()) {
+        fail cohors_core.CohorsError.guard_denied("invalid membership signature for revision ${sm.revision}")
+    }
+    let text = try { std.text.from_utf8(sm.document)? } catch { _ =>
+        fail cohors_core.CohorsError.invalid_input("membership document is not UTF-8")
+    }
+    let doc = try { std.json.decode<MembershipDocument>(text)? } catch { e =>
+        fail cohors_core.CohorsError.invalid_input("malformed membership document: $e")
+    }
+    if doc.revision != sm.revision {
+        fail cohors_core.CohorsError.invalid_input("membership revision mismatch: header=${sm.revision}, doc=${doc.revision}")
+    }
+    doc
+}

@@ -1,0 +1,244 @@
+namespace cohors_replica
+
+// Public types for the replication service, signed envelopes, conflicts,
+// membership, blobs, hooks, recovery and canonical projection snapshots.
+
+/// Envelope format version currently understood by this build.
+pub const ENVELOPE_VERSION: i64 = 1
+
+/// Maximum number of operations returned in one `missing()` page.
+pub const MAX_PAGE_OPS: u64 = 128
+
+/// Maximum total encoded envelope bytes returned in one `missing()` page (512 KiB).
+pub const MAX_PAGE_BYTES: u64 = 524_288
+
+/// Maximum encoded size of a single signed change envelope (512 KiB).
+pub const MAX_EVENT_BYTES: u64 = 524_288
+
+/// Maximum accepted blob size (64 MiB).
+pub const MAX_BLOB_BYTES: u64 = 67_108_864
+
+/// Maximum number of dependency entries in one change vector.
+pub const MAX_DEPS: u64 = 4096
+
+/// Identity of a single signed change in the global log.
+@derive(std.Json, Eq, Show)
+pub struct ChangeId {
+    pub origin: str
+    pub seq: i64
+}
+
+/// Who is requesting a local mutation.
+@derive(std.Json, Eq, Show)
+pub struct Actor {
+    pub node_id: str
+    pub user_id: str
+    pub is_owner: bool
+    pub thread_id: Option<str>
+}
+
+/// One field head the caller saw when rendering a form, for stale-form detection.
+@derive(std.Json, Eq, Show)
+pub struct ObservedFieldHead {
+    pub field: str
+    pub origin: str
+    pub seq: i64
+}
+
+/// Causal context observed by the caller of `record()`.
+@derive(std.Json, Eq, Show)
+pub struct Observed {
+    /// Optional explicit frontier observed by the caller; merged with local frontier.
+    pub frontier: Vec<cohors_core.Frontier>
+    /// Optional explicit field heads observed by a form; stale local replacements are rejected.
+    pub field_heads: Vec<ObservedFieldHead>
+}
+
+pub fn Observed.empty() -> Observed {
+    Observed { frontier: [], field_heads: [] }
+}
+
+/// A local mutation submitted to `record()`.
+@derive(std.Json, Eq, Show)
+pub struct Mutation {
+    pub kind: str
+    pub entity_id: str
+    pub payload_json: str
+}
+
+/// Returned by `record()` only after `COMMIT`.
+@derive(std.Json, Eq, Show)
+pub struct RecordResult {
+    pub id: ChangeId
+    pub entity_id: str
+    pub changed_entities: Vec<str>
+    pub deduplicated: bool
+}
+
+/// Bounds for `missing()`. Values above the protocol caps are clamped.
+@derive(Copy, std.Json, Eq, Show)
+pub struct SyncLimits {
+    pub max_ops: u64
+    pub max_bytes: u64
+}
+
+pub fn SyncLimits.default() -> SyncLimits {
+    SyncLimits { max_ops: MAX_PAGE_OPS, max_bytes: MAX_PAGE_BYTES }
+}
+
+/// One bounded page of exact signed envelopes returned by `missing()`.
+@derive(std.Json, Eq, Show)
+pub struct SyncPage {
+    pub envelopes: Vec<Vec<u8>>
+    pub total_bytes: u64
+    pub has_more: bool
+}
+
+/// Outcome of `ingest()`.
+@derive(std.Json, Eq, Show)
+pub struct IngestResult {
+    pub applied: u64
+    pub duplicates: u64
+    pub held: u64
+    pub quarantined: u64
+    pub frontier: Vec<cohors_core.Frontier>
+    pub changed_entities: Vec<str>
+}
+
+/// One surviving alternative of a conflicted field.
+@derive(std.Json, Eq, Show)
+pub struct ConflictHead {
+    pub origin: str
+    pub seq: i64
+    pub author_node: str
+    pub value_json: str
+}
+
+/// An unresolved conflict on one entity field (or lifecycle, cycle, child-write, fork).
+@derive(std.Json, Eq, Show)
+pub struct FieldConflict {
+    pub kind: str
+    pub entity_id: str
+    pub field: str
+    pub heads: Vec<ConflictHead>
+    pub reason: str
+}
+
+/// One entry in `held_changes` (gap, unmet dependency, missing parent, or quarantined fork).
+@derive(std.Json, Eq, Show)
+pub struct HeldChangeRow {
+    pub origin: str
+    pub seq: i64
+    pub digest: str
+    pub reason: str
+}
+
+/// One member inside a signed membership revision.
+@derive(std.Json, Eq, Show)
+pub struct MemberEntry {
+    pub node_id: str
+    pub user_id: str
+    pub role: str
+    pub origin: Option<str>
+    pub public_key: Option<Vec<u8>>
+    pub joined: i64
+    pub revoked: Option<i64>
+    pub revoked_last_seq: Option<i64>
+    pub revoked_prefix_digest: Option<str>
+}
+
+/// The full monotonic membership state for a cluster.
+@derive(std.Json, Eq, Show)
+pub struct MembershipDocument {
+    pub revision: i64
+    pub cluster_id: str
+    pub authority_node_id: str
+    pub authority_public_key: Vec<u8>
+    pub members: Vec<MemberEntry>
+}
+
+/// A signed membership revision as stored in `membership_log` and exchanged with peers.
+@derive(std.Json, Eq, Show)
+pub struct SignedMembership {
+    pub revision: i64
+    pub document: Vec<u8>
+    pub signature: Vec<u8>
+}
+
+/// Local identity of this replica installation.
+@derive(std.Json, Eq, Show)
+pub struct LocalIdentity {
+    pub cluster_id: str
+    pub node_id: str
+    pub origin: str
+    pub public_key: Vec<u8>
+    pub recovery_mode: bool
+}
+
+/// Status of one blob tracked in `blobs`.
+@derive(std.Json, Eq, Show)
+pub struct BlobStatus {
+    pub digest: str
+    pub size_bytes: i64
+    pub bytes_received: i64
+    pub state: str
+    pub error: Option<str>
+}
+
+/// Context passed to 04 / 05 transaction hooks inside `BEGIN IMMEDIATE`.
+@derive(Eq, Show)
+pub struct ApplyContext {
+    pub origin: str
+    pub seq: i64
+    pub kind: str
+    pub entity_id: str
+    pub payload_json: str
+    pub is_local: bool
+    pub is_replay: bool
+    pub local_origin: str
+    pub local_node_id: str
+}
+
+/// Report returned by `reconcile_recovery()`.
+@derive(std.Json, Eq, Show)
+pub struct RecoveryReport {
+    pub retired_origin: str
+    pub new_origin: str
+    pub ingested: u64
+    pub quarantined_forks: Vec<HeldChangeRow>
+    pub pending_gaps: Vec<HeldChangeRow>
+    pub ready_to_complete: bool
+}
+
+/// Decoded signed change envelope (before payload JSON parsing).
+@derive(Eq, Show)
+pub struct DecodedEnvelope {
+    pub version: i64
+    pub cluster_id: str
+    pub origin: str
+    pub seq: i64
+    pub revision: i64
+    pub deps: Vec<cohors_core.Frontier>
+    pub depth: i64
+    pub kind: str
+    pub entity_id: str
+    pub payload: Vec<u8>
+    pub signature: Vec<u8>
+    pub signed_bytes: Vec<u8>
+}
+
+/// Canonical projection snapshot for cross-replica convergence comparisons.
+@derive(std.Json, Eq, Show)
+pub struct CanonicalSnapshot {
+    pub frontier: Vec<cohors_core.Frontier>
+    pub change_ids: Vec<ChangeId>
+    pub field_heads: Vec<cohors_core.FieldHead>
+    pub conflicts: Vec<FieldConflict>
+    pub tasks: Vec<cohors_core.TaskRow>
+    pub comments: Vec<cohors_core.CommentRow>
+    pub attachments: Vec<cohors_core.AttachmentRow>
+    pub inbox_items: Vec<cohors_core.InboxItemRow>
+    pub answers_summary: Vec<str>
+    pub assignments_summary: Vec<str>
+    pub read_comments: Vec<str>
+}

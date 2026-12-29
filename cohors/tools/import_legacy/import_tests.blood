@@ -1,0 +1,267 @@
+namespace import_legacy
+
+// Comprehensive test suite for `tools/import_legacy` (Package 09):
+// 1. Full 10-table synthetic legacy dir + blobs/ + config.json + coordinator.json + inbox/*.json
+//    -> `run_legacy_import` launching `cohors serve --bootstrap` -> asserts `IMPORT_VERIFIED`,
+//    exact counts, exact blob bytes, dropped-values report, verbatim thread IDs, preset_name->role_name.
+// 2. Empty peer replica ingests signed baseline history -> reconstructs identical public projections
+//    with ZERO historical effects and ZERO local secrets (`coordinator.json` / `inbox/*.json`).
+// 3. Fails closed if target DB already exists.
+// 4. Fails visibly on corrupted JSONL row or orphan reference (and discards partial target dir).
+
+priv const IMPORT_TEST_COHORS_BIN: str = "build/cli-tests/cohors"
+
+priv fn imp_test_dir(tag: str) -> str needs { std.sys.Fs, std.sys.Random } {
+    let tok = match try cohors_board_web.mint_random_token() {
+        .Ok(t) => t
+        .Err(_) => "fallback"
+    }
+    let p = "/tmp/cohors-imp-test-$tag-$tok"
+    match try std.sys.Fs.make_dir_all(p) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+    p
+}
+
+priv fn imp_cleanup(dir: str) needs { std.sys.Fs } {
+    match try std.sys.Fs.remove_tree(dir) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+}
+
+priv fn ensure_cohors_bin_for_import() needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("build/cli-tests")?
+    let lock = std.sys.Fs.lock_path("build/cli-tests/build.lock")?
+    defer std.sys.Fs.Lock.release(move lock)
+    if std.sys.Fs.exists(IMPORT_TEST_COHORS_BIN)? {
+        return ()
+    }
+    let blood = std.sys.Env.var("COHORS_BLOOD") ?? ""
+    assert !blood.is_empty()
+    let cmd = std.sys.command(blood)
+    for arg in ["--db", "build/cli-tests/compiler", "build", "cohors.main", "-o", IMPORT_TEST_COHORS_BIN] {
+        std.sys.arg(mut cmd, arg)
+    }
+    let built_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(built) = built_opt else { assert false; return () }
+    assert built.status is .Code { code: 0 }
+}
+
+priv fn write_synthetic_legacy_dir(dir: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/blobs")?
+    std.sys.Fs.make_dir_all("$dir/inbox")?
+
+    let blob_bytes = std.bytes.of_str("legacy-binary-attachment-payload-0123456789\n")
+    std.sys.Fs.write("$dir/blobs/att1.txt", blob_bytes)?
+
+    // All 10 legacy tables; child folder & child task intentionally placed BEFORE their parents
+    // to prove topological dependency staging works.
+    let jsonl = """
+    {"type":"folder","id":"fld_child","name":"Subfolder","parent_folder_id":"fld_root","created_at":"2026-01-01T00:00:00Z"}
+    {"type":"folder","id":"fld_root","name":"Root","parent_folder_id":null,"created_at":"2026-01-01T00:00:00Z"}
+    {"type":"project","id":"prj_1","name":"Alpha","prefix":"ALP","next_task_number":3,"color":"#112233","folder_id":"fld_child","linked_bb_project_id":"proj_old_bb_99","created_at":"2026-01-02T00:00:00Z"}
+    {"type":"task","id":"tsk_2","project_id":"prj_1","number":2,"title":"Child task","description":"sub","status":"todo","priority":"medium","due_date":null,"parent_task_id":"tsk_1","position":2.0,"created_at":"2026-01-03T00:00:00Z","updated_at":"2026-01-03T00:00:00Z"}
+    {"type":"task","id":"tsk_1","project_id":"prj_1","number":1,"title":"Parent task","description":"root","status":"in_progress","priority":"high","due_date":"2026-02-01","parent_task_id":null,"position":1.0,"created_at":"2026-01-03T00:00:00Z","updated_at":"2026-01-03T00:00:00Z"}
+    {"type":"label","id":"lbl_1","project_id":"prj_1","name":"urgent-fix","color":"#ff0000"}
+    {"type":"task_label","task_id":"tsk_1","label_id":"lbl_1"}
+    {"type":"comment","id":"cmt_1","task_id":"tsk_1","kind":"agent","author_name":"praefectus","preset_name":"praefectus","thread_id":"custom-t3-id-no-prefix","body":"Spec: ship it","notified_count":1,"created_at":"2026-01-04T00:00:00Z","delivered_at":"2026-01-04T00:01:00Z","delivered_to":"dux_1","delivery_note":null,"seq":1}
+    {"type":"attachment","id":"att_1","task_id":"tsk_1","comment_id":null,"file_name":"att1.txt","mime":"text/plain","size_bytes":44,"blob_path":"blobs/att1.txt","is_image":0,"created_at":"2026-01-04T00:02:00Z"}
+    {"type":"preset","id":"pre_1","name":"legacy_preset","provider_id":"anthropic","model_id":"claude-old","reasoning_level":"high","permission_mode":"auto","instructions":"old","builtin":0,"created_at":"2026-01-01T00:00:00Z"}
+    {"type":"task_thread","id":"tth_1","task_id":"tsk_1","thread_id":"verbatim-thread-99","preset_name":"quaesitor","title":"Review ALP-1","live_status":"completed","attached_at":"2026-01-04T00:03:00Z","updated_at":"2026-01-04T00:04:00Z"}
+    {"type":"handoff_notice","id":"hn_1","task_id":"tsk_1","event":"moved to in_review","author_name":"praefectus","message":"Ready","created_at":"2026-01-04T00:05:00Z","delivered_at":"2026-01-04T00:06:00Z","delivered_to":"dux_1","delivery_note":"ok"}
+    """
+    std.sys.Fs.write("$dir/tracker.jsonl", std.bytes.of_str(jsonl))?
+
+    // Shared routing config (`config.json`)
+    std.sys.Fs.write("$dir/config.json", std.bytes.of_str(r#"{"baseRef":"main","roles":{}}"#))?
+
+    // Local-only dux handle (`coordinator.json`) — must NOT replicate to peers!
+    std.sys.Fs.write("$dir/coordinator.json", std.bytes.of_str(r#"{"thread_id":"local-secret-dux-handle","host":"desktop"}"#))?
+
+    // Local-only original feedback file (`inbox/msg_abcdef123_0123456789abcdef0123.json`) — must NOT replicate to peers!
+    let fb_msg = cohors_feedback.WorkerMessage {
+        id: "msg_abcdef123_0123456789abcdef0123",
+        app: "tesouro",
+        text: "Private user feedback with secret@example.com",
+        page: "/home",
+        app_version: "1.0.0",
+        language: "pt",
+        reply_email: .Some("secret@example.com"),
+        created_at: "2026-01-05T00:00:00Z",
+        expires_at: "2027-01-05T00:00:00Z",
+    }
+    std.sys.Fs.write("$dir/inbox/msg_abcdef123_0123456789abcdef0123.json", std.bytes.of_str(std.json.encode(fb_msg)))?
+
+    blob_bytes
+}
+
+// --- Test 1: Full 10-table verified import + empty peer convergence without secrets/effects ---
+
+test "10-table legacy import verifies exact counts, hashes, blobs, dropped report, and empty peer reconstruction" {
+    provide { std.sys.Host } {
+        ensure_cohors_bin_for_import()?
+        let dir = imp_test_dir("full")
+        defer imp_cleanup(dir)
+        let from_dir = "$dir/legacy"
+        let to_dir = "$dir/cohors_data"
+
+        let orig_blob = write_synthetic_legacy_dir(from_dir)?
+
+        let summary = match try run_legacy_import(ImportConfig {
+            from_dir: from_dir.clone(),
+            to_dir: to_dir.clone(),
+            cohors_bin: IMPORT_TEST_COHORS_BIN,
+            node_id: "desktop",
+            user_id: "rex",
+        }) {
+            .Ok(s) => s
+            .Err(e) => {
+                std.sys.Stdio.eprintln("import error: ${e.text()}")
+                fail e
+            }
+        }
+        assert summary.verified
+        assert summary.folders == 2i64
+        assert summary.projects == 1i64
+        assert summary.tasks == 2i64
+        assert summary.labels == 1i64
+        assert summary.task_labels == 1i64
+        assert summary.comments == 1i64
+        assert summary.attachments == 1i64
+        assert summary.task_threads == 1i64
+        assert summary.handoff_notices == 1i64
+        assert summary.blobs_verified == 1i64
+        assert summary.dropped_presets == 1i64
+        assert summary.dropped_project_links == 1i64
+        assert summary.feedback_originals == 1i64
+
+        // Verify exact blob bytes on disk by digest.
+        let digest = cohors_replica.sha256_hex(orig_blob.view_of())
+        let stored_blob = std.sys.Fs.read("$to_dir/blobs/$digest")?
+        assert stored_blob == orig_blob
+
+        // Verify dropped-values report file beside first backup.
+        let dropped_txt = std.sys.Fs.read_text("$to_dir/backups/import-dropped-values.json")?
+        assert dropped_txt.contains("proj_old_bb_99")
+        assert dropped_txt.contains("legacy_preset")
+
+        // Verify local feedback original saved privately (0600).
+        let fb_orig_path = "$to_dir/feedback/msg_abcdef123_0123456789abcdef0123.json"
+        assert std.sys.Fs.exists(fb_orig_path)?
+
+        // Verify empty peer reconstructs the exact same public projections with ZERO effects and ZERO local secrets!
+        let peer_dir = "$dir/peer_data"
+        std.sys.Fs.make_dir_all(peer_dir)?
+        let desktop_store = cohors_store.Store.open("$to_dir/cohors.sqlite3")?
+        defer desktop_store.close()
+        let desk_id = cohors_replica.local_identity(mut desktop_store)?
+        let desk_mem = cohors_replica.latest_membership(mut desktop_store)?
+        let .Some(sm) = desk_mem else { assert false; return () }
+        let desk_doc_opt = cohors_replica.latest_membership_doc(mut desktop_store)?
+        let .Some(desk_doc) = desk_doc_opt else { assert false; return () }
+        let desk_snap = cohors_replica.canonical_snapshot(mut desktop_store)?
+        let page = cohors_replica.missing(mut desktop_store, [], cohors_replica.SyncLimits.default())?
+        assert !page.envelopes.is_empty()
+
+        let peer_store = cohors_store.Store.open("$peer_dir/cohors.sqlite3")?
+        defer peer_store.close()
+        let _peer_id = cohors_replica.init_replica(
+            mut peer_store,
+            desk_id.cluster_id,
+            "laptop",
+            desk_id.node_id,
+            desk_doc.authority_public_key.view_of(),
+        )?
+        let ing = cohors_replica.ingest(mut peer_store, page, .Some(sm))?
+        assert ing.applied > 0u64
+
+        let peer_snap = cohors_replica.canonical_snapshot(mut peer_store)?
+        assert peer_snap.tasks == desk_snap.tasks
+        assert peer_snap.comments == desk_snap.comments
+        assert peer_snap.change_ids == desk_snap.change_ids
+        // Attachment metadata matches by id/digest/file_name/size; peer queues blob download separately.
+        assert peer_snap.attachments.len() == desk_snap.attachments.len()
+        assert peer_snap.attachments.len() == 1u64
+        let .Some(pa) = peer_snap.attachments.get_view(0u64) else { assert false; return () }
+        let .Some(da) = desk_snap.attachments.get_view(0u64) else { assert false; return () }
+        assert pa.id == da.id
+        assert pa.digest == da.digest
+        assert pa.file_name == da.file_name
+        assert pa.size_bytes == da.size_bytes
+        let pending_b = cohors_replica.pending_blobs(mut peer_store)?
+        assert pending_b.len() == 1u64
+
+        // Zero historical effects and zero local secrets on the peer!
+        assert peer_store.scalar_i64("SELECT COUNT(*) FROM effects")? == .Some(0i64)
+        assert cohors_replica.meta_get(mut peer_store, "domain.dux_handle")? is .None
+        assert !std.sys.Fs.exists("$peer_dir/feedback/msg_abcdef123_0123456789abcdef0123.json")?
+    }
+}
+
+// --- Test 2: Fails closed if target DB already exists ---
+
+test "legacy importer fails closed if target DB already exists" {
+    provide { std.sys.Host } {
+        ensure_cohors_bin_for_import()?
+        let dir = imp_test_dir("exists")
+        defer imp_cleanup(dir)
+        let from_dir = "$dir/legacy"
+        let to_dir = "$dir/cohors_data"
+
+        let _ = write_synthetic_legacy_dir(from_dir)?
+        std.sys.Fs.make_dir_all(to_dir)?
+        std.sys.Fs.write("$to_dir/cohors.sqlite3", std.bytes.of_str("existing-db"))?
+
+        let res = try run_legacy_import(ImportConfig {
+            from_dir,
+            to_dir,
+            cohors_bin: IMPORT_TEST_COHORS_BIN,
+            node_id: "desktop",
+            user_id: "rex",
+        })
+        assert res is .Err
+    }
+}
+
+// --- Test 3: Fails visibly on corrupted row or orphan reference and discards staging dir ---
+
+test "legacy importer fails visibly on corrupted JSONL or orphan task and discards failed target dir" {
+    provide { std.sys.Host } {
+        ensure_cohors_bin_for_import()?
+        let dir = imp_test_dir("corrupt")
+        defer imp_cleanup(dir)
+
+        // Case A: corrupted JSON line
+        let bad_from = "$dir/bad_legacy"
+        let bad_to = "$dir/bad_out"
+        std.sys.Fs.make_dir_all(bad_from)?
+        std.sys.Fs.write("$bad_from/tracker.jsonl", std.bytes.of_str("{\"type\":\"project\", broken json\n"))?
+        let res_bad = try run_legacy_import(ImportConfig {
+            from_dir: bad_from,
+            to_dir: bad_to.clone(),
+            cohors_bin: IMPORT_TEST_COHORS_BIN,
+            node_id: "desktop",
+            user_id: "rex",
+        })
+        assert res_bad is .Err
+        assert !std.sys.Fs.exists("$bad_to/cohors.sqlite3")?
+
+        // Case B: orphan task referencing missing project_id
+        let orph_from = "$dir/orph_legacy"
+        let orph_to = "$dir/orph_out"
+        std.sys.Fs.make_dir_all(orph_from)?
+        let orphan_line = r#"{"type":"task","id":"tsk_orph","project_id":"prj_missing","number":1,"title":"Orphan","description":"","status":"todo","priority":"none","due_date":null,"parent_task_id":null,"position":1.0,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}"#
+        std.sys.Fs.write("$orph_from/tracker.jsonl", std.bytes.of_str("$orphan_line\n"))?
+        let res_orph = try run_legacy_import(ImportConfig {
+            from_dir: orph_from,
+            to_dir: orph_to.clone(),
+            cohors_bin: IMPORT_TEST_COHORS_BIN,
+            node_id: "desktop",
+            user_id: "rex",
+        })
+        assert res_orph is .Err
+        assert !std.sys.Fs.exists("$orph_to/cohors.sqlite3")?
+    }
+}

@@ -157,7 +157,7 @@ priv fn tail_args(args: Vec<str>, from: u64) -> Vec<str> {
     out
 }
 
-// --- Environment & Runtime Paths (zero legacy HOME_TASKS_* env vars) ---
+// --- Environment & Runtime Paths ---
 
 pub fn is_isolated_profile() -> bool needs { std.sys.Env } {
     if std.sys.Env.var("COHORS_RUNTIME_DIR") is .Some(v) {

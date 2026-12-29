@@ -856,3 +856,54 @@ test "watchdog & dux: local-only run inspection, dux_status_with_probe, ungroupe
         assert fl.contains("infra")
     }
 }
+
+test "automatic review delivery preserves backlog and retries across startup" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors-review")?
+        defer close_tmp(move tmp)
+        let s = setup_single_node(tmp.path())?
+        defer cohors_store.Store.close(move s)
+        let ident = cohors_replica.local_identity(mut s)?
+        let _ = create_project(mut s, desktop_owner(), CreateProjectInput { name: "Home", prefix: "HOM" }, "p1")?
+        let _ = dux_login(mut s, "fake-review", "t3", .None, .None)?
+        for name in ["old", "new"] {
+            let t = create_task(mut s, desktop_owner(), CreateTaskInput { project: "HOM", title: name.clone() }, "task-$name")?
+            let _ = add_comment(mut s, desktop_owner(), t.key, AddCommentInput { body: "Contract:\nRigor: low" }, "comment-$name")?
+            let _ = update_task(mut s, desktop_owner(), t.key, UpdateTaskInput { status: .Some("in_review") }, "review-$name")?
+            initialize_review_delivery(mut s, ident.origin)?
+        }
+        assert next_review_delivery(mut s, "laptop")? is .None
+        let .Some(job) = next_review_delivery(mut s, "desktop")? else {
+            assert false
+            return
+        }
+        assert job.message.contains("HOM-2")
+        finish_review_delivery(mut s, desktop_owner(), job, .Some("offline"))?
+        initialize_review_delivery(mut s, ident.origin)?
+        let .Some(retry) = next_review_delivery(mut s, "desktop")? else {
+            assert false
+            return
+        }
+        assert retry.id == job.id
+        finish_review_delivery(mut s, desktop_owner(), retry, .None)?
+        assert next_review_delivery(mut s, "desktop")? is .None
+        assert s.scalar_i64("SELECT count(*) FROM handoff_notices WHERE delivered_at IS NULL")? == .Some(1)
+        assert s.scalar_i64("SELECT count(*) FROM comments WHERE delivered_at IS NOT NULL")? == .Some(0)
+    }
+}
+
+test "automatic review delivery fake CLI" {
+    provide { std.sys.Host } {
+        // Only the isolated runner opts in. Never fall through to a user's T3.
+        if env_nonempty("COHORS_REVIEW_FAKE") is .Some(fake) {
+            assert find_t3_binary() == .Some(fake)
+            let job = ReviewDelivery { id: "fake", thread_id: "fake-review", message: "test message" }
+            let error = send_review_delivery(job)
+            match env_nonempty("COHORS_REVIEW_MODE") {
+                .Some("mismatch") => assert (error ?? "").contains("COHORS_T3")
+                .Some("failure") => assert (error ?? "").contains("send")
+                _ => assert error is .None
+            }
+        }
+    }
+}

@@ -734,6 +734,16 @@ test "ctl.sock round-trip: inbox.ask triggers DesktopNotifier.Fake + SSE bw-op a
             let fake_conn = http.ConnId { slot: 1u32, gen: 1u32 }
             assert http.SseHub.subscribe(fake_conn, "sid:live-tab")
 
+            let login = std.sys.Unix.connect(ctl_sock)?
+            defer std.sys.Net.close_quiet(move login)
+            ipc_send_raw(login, "dux.login", r#"{"thread_id":"fake-dux"}"#)?
+            ipc.poll_once(shared, true, 1u64)
+            ipc.poll_once(shared, true, 2u64)
+            let registration = ipc_recv_raw(login)?
+            assert registration.ok
+            let handle = std.json.decode<cohors_domain.DuxHandle>(registration.data_json)?
+            assert handle.host == "t3"
+
             // 1. Send `inbox.ask` over real 0600 AF_UNIX ctl.sock -> triggers DesktopNotifier.Fake + SSE bw-op!
             let c1 = std.sys.Unix.connect(ctl_sock)?
             defer std.sys.Net.close_quiet(move c1)

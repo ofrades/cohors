@@ -951,7 +951,7 @@ priv fn dispatch_extended_ipc_op(
         }
         let res: Result<str, cohors_core.CohorsError> = std.sync.Shared.with_mutex(shared, { mut st =>
             try {
-                let host = parsed.host ?? st.host_id.clone()
+                let host = parsed.host ?? "t3"
                 let handle = cohors_domain.dux_login(mut st.store, parsed.thread_id, host, parsed.link, parsed.title)?
                 std.json.encode(handle)
             }

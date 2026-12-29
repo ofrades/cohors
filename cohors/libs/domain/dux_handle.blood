@@ -222,13 +222,14 @@ pub fn probe_t3_thread_live(thread_id: str) -> (bool, Option<str>)
         return (false, .Some("t3 not found on PATH"))
     }
     let cmd = std.sys.command(bin)
+    cmd.timeout_ns = 3_000_000_000u64
     cmd.args.push("thread")
     cmd.args.push("show")
     cmd.args.push(thread_id.clone())
     cmd.args.push("--json")
     let out = try { std.sys.Process.run(cmd)? } catch {
         std.sys.IoError { .. } => return (false, .Some("failed to run t3 thread show"))
-        std.sys.Nonzero { .. } => return (false, .Some("dux thread not found: $thread_id"))
+        std.sys.Nonzero { output } => return (false, .Some(t3_failure(output, "show")))
     }
     let text = out.stdout
     if text.contains("\"settled\":true") || text.contains("\"settled\": true") {
@@ -248,13 +249,14 @@ pub fn send_t3_thread_message(thread_id: str, message: str)
         fail cohors_core.CohorsError.external("t3 not found on PATH")
     }
     let cmd = std.sys.command(bin)
+    cmd.timeout_ns = 3_000_000_000u64
     cmd.args.push("thread")
     cmd.args.push("send")
     cmd.args.push(thread_id.clone())
     cmd.args.push(message.clone())
     let _ = try { std.sys.Process.run(cmd)? } catch {
         std.sys.IoError { .. } => fail cohors_core.CohorsError.external("failed to spawn t3 thread send")
-        std.sys.Nonzero { .. } => fail cohors_core.CohorsError.external("t3 thread send returned non-zero status")
+        std.sys.Nonzero { output } => fail cohors_core.CohorsError.external(t3_failure(output, "send"))
     }
 }
 
@@ -557,23 +559,7 @@ pub fn dux_catch_up_with_sender(
             .Some(dux_tid) => {
                 match send(dux_tid, msg) {
                     .Ok(_) => {
-                        let payload = cohors_replica.HandoffNoticeDeliverPayload {
-                            owner_id: caller.actor_node.clone(),
-                            delivered_at: now.clone(),
-                            delivered_to: dux_tid.clone(),
-                            delivery_note: .None,
-                        }
-                        let _ = cohors_replica.record(
-                            mut store,
-                            cohors_replica.Mutation {
-                                kind: "handoff_notice_deliver",
-                                entity_id: hid.clone(),
-                                payload_json: std.json.encode(payload),
-                            },
-                            cohors_replica.Observed.empty(),
-                            caller.to_actor("rex"),
-                            "${request_id_prefix}:hnd_$i",
-                        )?
+                        record_handoff_delivery(mut store, caller, hid, dux_tid, now, "${request_id_prefix}:hnd_$i")?
                         delivered += 1
                         results.push(DeliveryEntry {
                             id: hid,
@@ -686,4 +672,103 @@ pub fn group_workflow_threads() -> GroupResult
     // Full JSON extraction of threads is handled when a live T3 MCP endpoint responds;
     // return cleanly when none need grouping.
     GroupResult { available: true, grouped: [], error: .None }
+}
+
+
+priv fn t3_failure(output: std.sys.Output, operation: str) -> str {
+    if output.stderr.contains("ServerOwnsDatabaseError") || output.stdout.contains("ServerOwnsDatabaseError") {
+        return "T3 CLI/server mismatch (ServerOwnsDatabaseError). Set COHORS_T3 to the CLI matching the running T3 server."
+    }
+    "t3 thread $operation failed. Check COHORS_T3 and the registered thread."
+}
+
+priv fn record_handoff_delivery(mut store: cohors_store.Store, caller: CallerContext,
+    hid: str, dux_tid: str, now: str, request_id: str)
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    let payload = cohors_replica.HandoffNoticeDeliverPayload {
+        owner_id: caller.actor_node.clone(),
+        delivered_at: now.clone(),
+        delivered_to: dux_tid.clone(),
+        delivery_note: .None,
+    }
+    let _ = cohors_replica.record(
+        mut store,
+        cohors_replica.Mutation {
+            kind: "handoff_notice_deliver",
+            entity_id: hid.clone(),
+            payload_json: std.json.encode(payload),
+        },
+        cohors_replica.Observed.empty(),
+        caller.to_actor("rex"),
+        request_id,
+    )?
+}
+
+/// Establish the upgrade boundary once per local replica, before accepting writes.
+pub fn initialize_review_delivery(mut store: cohors_store.Store, origin: str)
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    let _ = store.exec_params(
+        """
+        INSERT OR IGNORE INTO kv_meta(key, value, updated_at)
+        SELECT 'dux.review.start.' || ?, CAST(coalesce(max(seq), 0) AS TEXT), ?
+        FROM change_log WHERE origin = ?
+        """,
+        [bsqlite.OwnedVal.text(origin), bsqlite.OwnedVal.text(now_rfc3339()), bsqlite.OwnedVal.text(origin)],
+    )?
+}
+
+pub struct ReviewDelivery {
+    pub id: str
+    pub thread_id: str
+    pub message: str
+}
+
+/// One job per serialized daemon tick. Manual catch-up remains available for older rows.
+pub fn next_review_delivery(mut store: cohors_store.Store, host_id: str) -> Option<ReviewDelivery>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let .Some(h) = read_dux_handle(mut store)? else { return .None }
+    if h.host != "t3" { return .None }
+    let ident = cohors_replica.local_identity(mut store)?
+    let rows = store.query_params(
+        """
+        SELECT h.id, h.message FROM change_log c
+        JOIN kv_meta k ON k.key = 'dux.review.start.' || c.origin
+        JOIN handoff_notices h ON h.id = c.entity_id
+        JOIN tasks t ON t.id = h.task_id
+        WHERE c.origin = ? AND c.seq > CAST(k.value AS INTEGER)
+          AND c.kind = 'handoff_notice_add' AND t.home_id = ?
+          AND h.event = 'moved to in_review' AND h.delivered_at IS NULL
+        ORDER BY h.delivery_note IS NOT NULL, c.seq LIMIT 1
+        """,
+        [bsqlite.OwnedVal.text(ident.origin), bsqlite.OwnedVal.text(host_id)],
+    )?
+    if rows.len() == 0 { return .None }
+    .Some(ReviewDelivery { id: col_str(rows, 0, 0), thread_id: h.thread_id, message: col_str(rows, 0, 1) })
+}
+
+pub fn send_review_delivery(job: ReviewDelivery) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let (live, reason) = probe_t3_thread_live(job.thread_id)
+    if !live { return .Some(reason ?? "dux thread is not live") }
+    match try send_t3_thread_message(job.thread_id, job.message) {
+        .Ok(_) => .None
+        .Err(e) => .Some(e.text())
+    }
+}
+
+pub fn finish_review_delivery(mut store: cohors_store.Store, caller: CallerContext,
+    job: ReviewDelivery, error: Option<str>)
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    if error is .Some(note) {
+        let _ = store.exec_params(
+            "UPDATE handoff_notices SET delivery_note = ? WHERE id = ? AND delivered_at IS NULL",
+            [bsqlite.OwnedVal.text(clip_note(note)), bsqlite.OwnedVal.text(job.id)],
+        )?
+        return
+    }
+    record_handoff_delivery(mut store, caller, job.id, job.thread_id, now_rfc3339(), "review:${job.id}")?
 }

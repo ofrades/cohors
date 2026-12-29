@@ -82,6 +82,10 @@ pub fn init_server_state(
         }
     }
 
+    if (try cohors_domain.initialize_review_delivery(mut store, ident.origin)) is .Err(e) {
+        store.close()
+        fail e
+    }
     let sip_key = store.sip_key()
     let hub = cohors_board_web.BoardUiHub.new(sip_key)
     let sessions = SessionStore.new(sip_key)
@@ -344,6 +348,19 @@ priv fn run_daemon_tick(
     // 5. Every 5s: `dux.tick_runs` + pending inbox answers & reply deliveries (when clock is trusted).
     if clock_trusted && now_ms >= sched.last_dux_ms + DUX_TICK_INTERVAL_MS {
         sched.last_dux_ms = now_ms
+        let pending = std.sync.Shared.with_mutex(shared, { mut st =>
+            try cohors_domain.next_review_delivery(mut st.store, st.host_id)
+        })
+        if pending is .Ok(.Some(job)) {
+            // CLI work must never hold the store mutex.
+            let error = cohors_domain.send_review_delivery(job)
+            std.sync.Shared.with_mutex(shared, { mut st =>
+                let caller = make_caller(st, IpcCallerMeta {})
+                if (try cohors_domain.finish_review_delivery(mut st.store, caller, job, error)) is .Ok(_) {
+                    st.commit_epoch += 1u64
+                }
+            })
+        }
         let now_iso = cohors_domain.now_rfc3339()
         let frames: Vec<(str, str, str)> = std.sync.Shared.with_mutex(shared, { mut st =>
             let principal = cohors_board_web.Principal.local(st.local_node_id, st.local_user_id)

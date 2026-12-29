@@ -1,0 +1,726 @@
+namespace cohors_notify
+
+// Unit and integration tests for cohors_notify.
+// Never touches the host session bus or pops live desktop toasts.
+
+priv fn sample_item(kind: str, task_key: Option<str>, title: str, summary: str) -> cohors_core.InboxItemRow {
+    cohors_core.InboxItemRow {
+        id: "item-01",
+        kind: kind.clone(),
+        state: "open",
+        owner_id: "owner-1",
+        task_id: .Some("task-01"),
+        task_key: task_key.clone(),
+        run_id: .None,
+        ask_name: .None,
+        generation: 1i64,
+        reply_host: .None,
+        reply_thread_id: .None,
+        expected_head_sha: .None,
+        title: title.clone(),
+        summary: summary.clone(),
+        payload_json: .None,
+        choices_json: .None,
+        resolution_choice: .None,
+        resolution_note: .None,
+        resolved_by: .None,
+        resolved_at: .None,
+        signal_delivered_at: .None,
+        signal_error: .None,
+        expires_at: .None,
+        created_at: "2026-12-29T12:00:00Z",
+    }
+}
+
+// --- 1. Wire round-trip tests ---
+
+test "wire round-trip: Hello request and reply" {
+    let req_bytes = encode_hello(1u32)
+    let req = decode_message(req_bytes.view_of())?
+    assert req.msg_type == MSG_METHOD_CALL
+    assert req.serial == 1u32
+    assert req.dest == "org.freedesktop.DBus"
+    assert req.path == "/org/freedesktop/DBus"
+    assert req.iface == "org.freedesktop.DBus"
+    assert req.member == "Hello"
+    assert req.body.is_empty()
+
+    let reply_body = std.bytes.Bytes.new()
+    reply_body.push_u32_le(5u32)
+    reply_body.push_str(":1.99")
+    reply_body.push_byte(0u8)
+    let reply_bytes = encode_method_return(10u32, 1u32, "s", reply_body.view_of())
+    let reply = decode_message(reply_bytes.view_of())?
+    assert reply.msg_type == MSG_METHOD_RETURN
+    assert reply.reply_serial == 1u32
+    assert decode_hello_reply(reply)? == ":1.99"
+
+    let err_bytes = encode_error_reply(11u32, 1u32, "org.freedesktop.DBus.Error.AccessDenied", "denied")
+    let err_msg = decode_message(err_bytes.view_of())?
+    assert err_msg.msg_type == MSG_ERROR
+    assert err_msg.error_name == "org.freedesktop.DBus.Error.AccessDenied"
+    let err_res = try decode_hello_reply(err_msg)
+    assert err_res.is_err()
+}
+
+test "wire round-trip: AddMatch and CloseNotification" {
+    let rule = "type='signal',interface='org.freedesktop.Notifications'"
+    let add_bytes = encode_add_match(2u32, rule)
+    let add_msg = decode_message(add_bytes.view_of())?
+    assert add_msg.msg_type == MSG_METHOD_CALL
+    assert add_msg.serial == 2u32
+    assert add_msg.member == "AddMatch"
+    assert add_msg.signature == "s"
+    assert decode_add_match_body(add_msg.body.view_of())? == rule
+
+    let close_bytes = encode_close_notification(3u32, 4242u32)
+    let close_msg = decode_message(close_bytes.view_of())?
+    assert close_msg.msg_type == MSG_METHOD_CALL
+    assert close_msg.serial == 3u32
+    assert close_msg.dest == "org.freedesktop.Notifications"
+    assert close_msg.path == "/org/freedesktop/Notifications"
+    assert close_msg.iface == "org.freedesktop.Notifications"
+    assert close_msg.member == "CloseNotification"
+    assert close_msg.signature == "u"
+    assert decode_close_notification_body(close_msg.body.view_of())? == 4242u32
+}
+
+test "wire round-trip: Notify with multiple actions and 8-byte aligned a{sv} hints" {
+    // Choose string/key lengths that land on awkward mod-8 offsets (1, 3, 5, 7)
+    // to prove every a{sv} dict entry and the array itself align to 8-byte boundaries.
+    let payload = NotifyPayload {
+        app_name: "Cohors",
+        replaces_id: 9u32,
+        app_icon: "dialog-info",
+        summary: "Merge PR #42",
+        body: "Ready for approval on branch hom-39",
+        actions: ["default", "Open", "ack", "Dismiss", "snooze", "Later"],
+        hints: [
+            NotifyHint { key: "a", value: .Byte { value: 2u8 } },
+            NotifyHint { key: "desktop-entry", value: .Str { value: "cohors" } },
+            NotifyHint { key: "resident", value: .Bool { value: true } },
+            NotifyHint { key: "transient", value: .Bool { value: false } },
+            NotifyHint { key: "x-count", value: .Uint32 { value: 123456u32 } },
+            NotifyHint { key: "x-delta", value: .Int32 { value: -7i32 } },
+        ],
+        expire_timeout: 8000i32,
+    }
+
+    let frame = encode_notify(7u32, payload)
+    assert frame_length(frame.view_of())? == .Some(frame.len())
+
+    let msg = decode_message(frame.view_of())?
+    assert msg.msg_type == MSG_METHOD_CALL
+    assert msg.serial == 7u32
+    assert msg.dest == "org.freedesktop.Notifications"
+    assert msg.path == "/org/freedesktop/Notifications"
+    assert msg.iface == "org.freedesktop.Notifications"
+    assert msg.member == "Notify"
+    assert msg.signature == "susssasa{sv}i"
+
+    let decoded = decode_notify_body(msg.body.view_of())?
+    assert decoded == payload
+
+    // Verify empty hints dictionary also aligns properly before expire_timeout
+    let empty_hints_payload = NotifyPayload {
+        app_name: "Cohors",
+        replaces_id: 0u32,
+        app_icon: "",
+        summary: "Hi",
+        body: "No hints",
+        actions: ["default", "Open"],
+        hints: [],
+        expire_timeout: 0i32,
+    }
+    let body2 = encode_notify_body(empty_hints_payload)
+    let decoded2 = decode_notify_body(body2.view_of())?
+    assert decoded2 == empty_hints_payload
+}
+
+test "wire round-trip: ActionInvoked and NotificationClosed signals" {
+    let act_frame = encode_action_invoked_signal(20u32, 88u32, "default")
+    let act_msg = decode_message(act_frame.view_of())?
+    assert act_msg.msg_type == MSG_SIGNAL
+    assert act_msg.iface == "org.freedesktop.Notifications"
+    assert act_msg.member == "ActionInvoked"
+    let act_sig = decode_notification_signal(act_msg)?
+    assert act_sig == .Some(.ActionInvoked { notif_id: 88u32, action_key: "default" })
+
+    let closed_frame = encode_notification_closed_signal(21u32, 88u32, 2u32)
+    let closed_msg = decode_message(closed_frame.view_of())?
+    assert closed_msg.msg_type == MSG_SIGNAL
+    assert closed_msg.member == "NotificationClosed"
+    let closed_sig = decode_notification_signal(closed_msg)?
+    assert closed_sig == .Some(.NotificationClosed { notif_id: 88u32, reason: 2u32 })
+
+    // Non-notification signal returns .None cleanly
+    let empty_body: Vec<u8> = []
+    let other_frame = build_signal(
+        22u32,
+        MessageTarget {
+            dest: "",
+            path: "/org/freedesktop/DBus",
+            iface: "org.freedesktop.DBus",
+            member: "NameAcquired",
+            body_sig: "",
+        },
+        empty_body.view_of(),
+    )
+    let other_msg = decode_message(other_frame.view_of())?
+    assert decode_notification_signal(other_msg)? == .None
+}
+
+test "wire decoder rejects truncated and corrupt frames cleanly without trapping" {
+    // Empty and short headers
+    let empty: Vec<u8> = []
+    assert frame_length(empty.view_of())? == .None
+    assert (try decode_message(empty.view_of())).is_err()
+
+    // Every single prefix of a full Notify message must fail decode_message without trapping
+    let payload = NotifyPayload {
+        app_name: "Cohors",
+        replaces_id: 0u32,
+        app_icon: "",
+        summary: "Summary",
+        body: "Body text",
+        actions: ["default", "Open", "ack", "Dismiss"],
+        hints: [
+            NotifyHint { key: "desktop-entry", value: .Str { value: "cohors" } },
+            NotifyHint { key: "urgency", value: .Byte { value: 2u8 } },
+            NotifyHint { key: "resident", value: .Bool { value: false } },
+        ],
+        expire_timeout: 5000i32,
+    }
+    let full_frame = encode_notify(1u32, payload)
+    let fv = full_frame.view_of()
+    for cut in 0..full_frame.len() {
+        let res = try decode_message(fv[0..cut])
+        assert res.is_err()
+    }
+
+    // Every single prefix of a Notify body must fail decode_notify_body without trapping
+    let full_body = encode_notify_body(payload)
+    let bv = full_body.view_of()
+    for cut in 0..full_body.len() {
+        let res = try decode_notify_body(bv[0..cut])
+        assert res.is_err()
+    }
+
+    // Wrong endianness ('B')
+    let bad_endian: Vec<u8> = full_frame.clone()
+    let bad_b = std.bytes.Bytes.new()
+    bad_b.push_byte('B')
+    bad_b.push_bytes(bad_endian.view_of()[1..bad_endian.len()])
+    assert (try frame_length(bad_b.view_of())).is_err()
+    assert (try decode_message(bad_b.view_of())).is_err()
+
+    // Huge length fields (0xFFFFFFFF) must fail cleanly without overflow or OOM
+    let huge = std.bytes.Bytes.new()
+    huge.push_byte('l')
+    huge.push_byte(MSG_METHOD_CALL)
+    huge.push_byte(0u8)
+    huge.push_byte(1u8)
+    huge.push_u32_le(4294967295u32) // body_len = u32::MAX
+    huge.push_u32_le(1u32)
+    huge.push_u32_le(4294967295u32) // fields_len = u32::MAX
+    assert (try frame_length(huge.view_of())).is_err()
+    assert (try decode_message(huge.view_of())).is_err()
+
+    // Invalid UTF-8 in D-Bus string
+    let bad_utf8 = std.bytes.Bytes.new()
+    bad_utf8.push_u32_le(2u32)
+    bad_utf8.push_byte(0xFFu8)
+    bad_utf8.push_byte(0xFEu8)
+    bad_utf8.push_byte(0u8)
+    assert (try read_dbus_str(bad_utf8.view_of(), 0u64, bad_utf8.len())).is_err()
+
+    // Missing NUL terminator
+    let no_nul = std.bytes.Bytes.new()
+    no_nul.push_u32_le(2u32)
+    no_nul.push_str("hi")
+    no_nul.push_byte('!')
+    assert (try read_dbus_str(no_nul.view_of(), 0u64, no_nul.len())).is_err()
+}
+
+// --- 2. Address & URL parser tests ---
+
+test "parse_session_bus_path and hex_encode_ascii" {
+    assert parse_session_bus_path("unix:path=/run/user/1000/bus")? == "/run/user/1000/bus"
+    assert parse_session_bus_path("unix:path=/tmp/x.sock,guid=abc123")? == "/tmp/x.sock"
+    assert parse_session_bus_path("unix:abstract=/tmp/skip;unix:path=/run/user/1000/bus,guid=1")? == "/run/user/1000/bus"
+    assert parse_session_bus_path("unix:path=/tmp/my%20bus.sock")? == "/tmp/my bus.sock"
+
+    assert (try parse_session_bus_path("")).is_err()
+    assert (try parse_session_bus_path("tcp:host=127.0.0.1,port=1234")).is_err()
+    assert (try parse_session_bus_path("unix:abstract=/tmp/only-abstract")).is_err()
+
+    assert hex_encode_ascii("1000") == "31303030"
+    assert hex_encode_ascii("0") == "30"
+}
+
+test "inbox_item_url validates inputs and builds stable route" {
+    assert inbox_item_url("http://127.0.0.1:4321", "item-42")? == "http://127.0.0.1:4321/inbox/item-42"
+    assert inbox_item_url("http://127.0.0.1:4321/", "item-42")? == "http://127.0.0.1:4321/inbox/item-42"
+    assert (try inbox_item_url("", "item-42")).is_err()
+    assert (try inbox_item_url("http://127.0.0.1:4321", "")).is_err()
+    assert (try inbox_item_url("http://127.0.0.1:4321", "bad/id")).is_err()
+    assert (try inbox_item_url("http://127.0.0.1:4321", "bad id")).is_err()
+}
+
+// --- 3. Omarchy / Quickshell guardrails tests ---
+
+test "format_item_notification enforces guardrails for all 4 InboxItemKinds" {
+    // 1. Decision: Critical (2), sticky (0), default-only
+    let dec = format_item_notification(sample_item("decision", .Some("HOM-39"), "Pick storage", "Choose layout"))?
+    assert dec.kind == .Decision
+    assert dec.urgency == URGENCY_CRITICAL
+    assert dec.expire_ms == 0i32
+    assert dec.title == "[HOM-39] Pick storage"
+    assert dec.actions == [NotifyAction { key: "default", label: "Open" }]
+
+    // 2. MergeApproval: Critical (2), sticky (0), default-only (no accidental 1-click merge)
+    let merge = format_item_notification(sample_item("merge_approval", .Some("HOM-40"), "Merge branch", "All gates green"))?
+    assert merge.kind == .MergeApproval
+    assert merge.urgency == URGENCY_CRITICAL
+    assert merge.expire_ms == 0i32
+    assert merge.actions == [NotifyAction { key: "default", label: "Open" }]
+
+    // 3. Fyi: Normal (1), 8000ms, default + ack -> Dismiss
+    let fyi = format_item_notification(sample_item("fyi", .None, "Build finished", "All 42 tests passed"))?
+    assert fyi.kind == .Fyi
+    assert fyi.urgency == URGENCY_NORMAL
+    assert fyi.expire_ms == 8000i32
+    assert fyi.title == "Build finished"
+    assert fyi.actions == [
+        NotifyAction { key: "default", label: "Open" },
+        NotifyAction { key: "ack", label: "Dismiss" },
+    ]
+
+    // 4. AppMessage: Normal (1), 8000ms, default-only
+    let app = format_item_notification(sample_item("app_message", .None, "Agent note", "Needs review"))?
+    assert app.kind == .AppMessage
+    assert app.urgency == URGENCY_NORMAL
+    assert app.expire_ms == 8000i32
+    assert app.actions == [NotifyAction { key: "default", label: "Open" }]
+
+    // Hints check on build_notify_payload
+    let payload = build_notify_payload(dec)
+    assert payload.app_name == "Cohors"
+    assert payload.actions == ["default", "Open"]
+    assert payload.hints == [
+        NotifyHint { key: "desktop-entry", value: .Str { value: "cohors" } },
+        NotifyHint { key: "urgency", value: .Byte { value: 2u8 } },
+        NotifyHint { key: "resident", value: .Bool { value: false } },
+        NotifyHint { key: "transient", value: .Bool { value: false } },
+    ]
+}
+
+test "sanitize_actions drops settings (case-insensitive) and caps extra actions to 3" {
+    let extras: Vec<NotifyAction> = [
+        NotifyAction { key: "settings", label: "Prefs" },
+        NotifyAction { key: "SETTINGS", label: "Config" },
+        NotifyAction { key: "open_cfg", label: "Settings" },
+        NotifyAction { key: "a1", label: "One" },
+        NotifyAction { key: "a1", label: "Duplicate" },
+        NotifyAction { key: "a2", label: "Two" },
+        NotifyAction { key: "a3", label: "Three" },
+        NotifyAction { key: "a4", label: "Four (should be capped)" },
+    ]
+    let clean = sanitize_actions(extras)
+    assert clean == [
+        NotifyAction { key: "default", label: "Open" },
+        NotifyAction { key: "a1", label: "One" },
+        NotifyAction { key: "a2", label: "Two" },
+        NotifyAction { key: "a3", label: "Three" },
+    ]
+}
+
+// --- 4. DesktopNotifier.Fake end-to-end mapping test ---
+
+test "DesktopNotifier.Fake maps send -> ActionInvoked -> Closed eviction" {
+    let fake = FakeNotifier.new()
+    defer FakeNotifier.release(move fake)
+    let handle = fake.share()
+
+    provide { DesktopNotifier.Fake(move handle) } {
+        let req1 = format_item_notification(sample_item("fyi", .Some("HOM-39"), "Done", "Ready"))?
+        let id1 = DesktopNotifier.send(req1)?
+        assert id1 == 1u32
+        assert fake.active_item(id1) == .Some("item-01")
+        assert fake.sent_requests().len() == 1u64
+
+        // ActionInvoked maps notif_id -> item_id and keeps entry active until closed
+        fake.push_action(id1, "ack")
+        let ev1 = DesktopNotifier.poll_event(0i32)?
+        assert ev1 == .Some(.ActionInvoked { item_id: "item-01", action_key: "ack" })
+        assert fake.active_item(id1) == .Some("item-01")
+
+        // NotificationClosed (reason 2 = dismissed / DND) evicts the mapping cleanly
+        fake.push_closed(id1, 2u32)
+        let ev2 = DesktopNotifier.poll_event(0i32)?
+        assert ev2 == .Some(.Closed { item_id: "item-01", reason: 2u32 })
+        assert fake.active_item(id1) == .None
+
+        // Late signals for an evicted notification ID are ignored
+        fake.push_action(id1, "default")
+        assert DesktopNotifier.poll_event(0i32)? == .None
+
+        // Explicit close() evicts mapping and records closed ID
+        let req2 = format_item_notification(sample_item("decision", .None, "Approve?", "Choose"))?
+        let id2 = DesktopNotifier.send(req2)?
+        assert id2 == 2u32
+        DesktopNotifier.close(id2)?
+        assert fake.active_item(id2) == .None
+        assert fake.closed_ids() == [2u32]
+    }
+}
+
+// --- 5. Headless / missing bus graceful error test ---
+
+priv layer HeadlessEnv: std.sys.Env {
+    fn var(_name: str) -> Option<str> { .None }
+    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "headless" }
+}
+
+test "DesktopNotifier.Dbus returns CohorsError.External cleanly when DBUS_SESSION_BUS_ADDRESS is unset" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        HeadlessEnv,
+        DesktopNotifier.Dbus,
+    } {
+        let req = format_item_notification(sample_item("fyi", .None, "Headless", "No bus"))?
+        let res = try DesktopNotifier.send(req)
+        match res {
+            .Err(.External { .. }) => (),
+            _ => assert false,
+        }
+        let poll_res = try DesktopNotifier.poll_event(0i32)
+        match poll_res {
+            .Err(.External { .. }) => (),
+            _ => assert false,
+        }
+    }
+}
+
+// --- 6. Socketpair mock D-Bus server test (real AF_UNIX, zero host bus) ---
+
+priv fn server_send(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { cohors_core.CohorsError } {
+    try {
+        std.sys.Net.send(fd, data)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let msg = std.sys.IoKind.message(kind)
+            fail cohors_core.CohorsError.external("mock server send: $msg")
+        }
+    }
+}
+
+priv fn server_recv(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> u64 needs { std.sys.Net } fails { cohors_core.CohorsError } {
+    try {
+        std.sys.Net.recv(fd, mut rx)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let msg = std.sys.IoKind.message(kind)
+            fail cohors_core.CohorsError.external("mock server recv: $msg")
+        }
+    }
+}
+
+priv fn server_read_line(
+    fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+) -> str needs { std.sys.Net } fails { cohors_core.CohorsError } {
+    loop {
+        let v = rx.view_of()
+        let found: Option<u64> = for i in 0..v.len() {
+            if v[i] == '\n' { break .Some(i) }
+        } else {
+            .None
+        }
+        if found is .Some(nl) {
+            let line = try {
+                std.text.from_utf8_slice(v[0..nl])?
+            } catch {
+                std.Malformed { .. } => fail cohors_core.CohorsError.external("bad utf8"),
+            }
+            let remain = std.bytes.Bytes.new()
+            if nl + 1u64 < v.len() {
+                remain.push_bytes(v[(nl + 1u64)..v.len()])
+            }
+            rx = move remain
+            return line
+        }
+        let n = server_recv(fd, mut rx)?
+        if n == 0u64 { fail cohors_core.CohorsError.external("mock server eof") }
+        continue
+    }
+}
+
+priv fn server_read_msg(
+    fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+) -> WireMessage needs { std.sys.Net } fails { cohors_core.CohorsError } {
+    loop {
+        if frame_length(rx.view_of())? is .Some(total) {
+            let v = rx.view_of()
+            let msg = decode_message(v[0..total])?
+            let remain = std.bytes.Bytes.new()
+            if total < v.len() {
+                remain.push_bytes(v[total..v.len()])
+            }
+            rx = move remain
+            return msg
+        }
+        let n = server_recv(fd, mut rx)?
+        if n == 0u64 { fail cohors_core.CohorsError.external("mock server eof") }
+        continue
+    }
+}
+
+priv fn run_mock_dbus_server(move fd: std.os.Fd) needs { std.sys.Net } fails { cohors_core.CohorsError } {
+    defer std.sys.Net.close_quiet(move fd)
+    let rx = std.bytes.Bytes.new()
+
+    // 1. Verify leading NUL byte + SASL EXTERNAL <hex("1000")>
+    let auth_line = server_read_line(fd, mut rx)?
+    assert auth_line.len() > 1u64
+    assert auth_line.byte(0u64) == 0u8
+    let auth_cmd: view str = auth_line[1..auth_line.len()]
+    assert auth_cmd.trim() == "AUTH EXTERNAL 31303030"
+    let ok_resp = std.bytes.of_str("OK 0123456789abcdef0123456789abcdef\r\n")
+    server_send(fd, ok_resp.view_of())?
+
+    // 2. Verify BEGIN
+    let begin_line = server_read_line(fd, mut rx)?
+    assert begin_line.trim() == "BEGIN"
+
+    // 3. Handle Hello -> reply ":1.42"
+    let hello = server_read_msg(fd, mut rx)?
+    assert hello.msg_type == MSG_METHOD_CALL
+    assert hello.member == "Hello"
+    let hello_body = std.bytes.Bytes.new()
+    hello_body.push_u32_le(5u32)
+    hello_body.push_str(":1.42")
+    hello_body.push_byte(0u8)
+    let hello_reply = encode_method_return(100u32, hello.serial, "s", hello_body.view_of())
+    server_send(fd, hello_reply.view_of())?
+
+    // 4. Handle AddMatch
+    let add_match = server_read_msg(fd, mut rx)?
+    assert add_match.msg_type == MSG_METHOD_CALL
+    assert add_match.member == "AddMatch"
+    let rule = decode_add_match_body(add_match.body.view_of())?
+    assert rule.contains("org.freedesktop.Notifications")
+    let empty: Vec<u8> = []
+    let match_reply = encode_method_return(101u32, add_match.serial, "", empty.view_of())
+    server_send(fd, match_reply.view_of())?
+
+    // 5. Handle Notify -> verify payload, reply notif_id = 77
+    let notify_msg = server_read_msg(fd, mut rx)?
+    assert notify_msg.msg_type == MSG_METHOD_CALL
+    assert notify_msg.iface == "org.freedesktop.Notifications"
+    assert notify_msg.member == "Notify"
+    let payload = decode_notify_body(notify_msg.body.view_of())?
+    assert payload.app_name == "Cohors"
+    assert payload.summary == "[HOM-39] Approve merge"
+    assert payload.actions == ["default", "Open"]
+    assert payload.hints.len() == 4u64
+    assert payload.expire_timeout == 0i32
+
+    let notify_reply_body = std.bytes.Bytes.new()
+    notify_reply_body.push_u32_le(77u32)
+    let notify_reply = encode_method_return(102u32, notify_msg.serial, "u", notify_reply_body.view_of())
+    server_send(fd, notify_reply.view_of())?
+
+    // 6. Emit ActionInvoked(77, "default") followed by NotificationClosed(77, 2)
+    let sig_act = encode_action_invoked_signal(103u32, 77u32, "default")
+    server_send(fd, sig_act.view_of())?
+    let sig_closed = encode_notification_closed_signal(104u32, 77u32, 2u32)
+    server_send(fd, sig_closed.view_of())?
+
+    // 7. Handle CloseNotification(77)
+    let close_msg = server_read_msg(fd, mut rx)?
+    assert close_msg.msg_type == MSG_METHOD_CALL
+    assert close_msg.member == "CloseNotification"
+    assert decode_close_notification_body(close_msg.body.view_of())? == 77u32
+    let close_reply = encode_method_return(105u32, close_msg.serial, "", empty.view_of())
+    server_send(fd, close_reply.view_of())?
+}
+
+priv fn close_fd_channel(move ch: std.sync.Channel<std.os.Fd>) needs { std.sys.Net } {
+    std.sync.Channel.close_drain(move ch) { move fd => std.sys.Net.close_quiet(move fd) }
+}
+
+priv fn send_fd_to_channel(
+    ch: std.sync.Channel<std.os.Fd>,
+    move fd: std.os.Fd,
+) needs { std.sys.Net } fails { cohors_core.CohorsError } {
+    match std.sync.Channel.send(ch, move fd) {
+        .Ok(_) => ()
+        .Err(.Full { item }) => {
+            std.sys.Net.close_quiet(move item)
+            fail cohors_core.CohorsError.external("fd channel full")
+        }
+        .Err(.Closed { item }) => {
+            std.sys.Net.close_quiet(move item)
+            fail cohors_core.CohorsError.external("fd channel closed")
+        }
+    }
+}
+
+priv fn recv_fd_from_channel(ch: std.sync.Channel<std.os.Fd>) -> std.os.Fd fails { cohors_core.CohorsError } {
+    try {
+        std.sync.Channel.recv(ch)?
+    } catch {
+        std.sync.ChannelClosed { .. } => fail cohors_core.CohorsError.external("fd channel closed"),
+    }
+}
+
+test "socketpair mock D-Bus server: SASL EXTERNAL + Hello + AddMatch + Notify + ActionInvoked + NotificationClosed" {
+    provide {
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.tasks.PoolTasks,
+    } {
+        let (client_fd, server_fd) = std.sys.Unix.pair()?
+        let fd_ch = std.sync.Channel.new<std.os.Fd>(1u64)
+        defer close_fd_channel(move fd_ch)
+        match try send_fd_to_channel(fd_ch, move server_fd) {
+            .Ok(_) => ()
+            .Err(e) => {
+                std.sys.Net.close_quiet(move client_fd)
+                fail e
+            }
+        }
+
+        scope {
+            let server_task = fork {
+                let fd = recv_fd_from_channel(fd_ch)?
+                run_mock_dbus_server(move fd)?
+            }
+
+            let client_res = try {
+                let conn = DbusConn.connect_fd(move client_fd, "1000")?
+                assert conn.unique_name() == ":1.42"
+
+                provide { DesktopNotifier.FromConn(move conn) } {
+                    let item = sample_item("merge_approval", .Some("HOM-39"), "Approve merge", "All checks green")
+                    let req = format_item_notification(item)?
+                    let notif_id = DesktopNotifier.send(req)?
+                    assert notif_id == 77u32
+
+                    let ev1 = DesktopNotifier.poll_event(2000i32)?
+                    assert ev1 == .Some(.ActionInvoked { item_id: "item-01", action_key: "default" })
+
+                    let ev2 = DesktopNotifier.poll_event(2000i32)?
+                    assert ev2 == .Some(.Closed { item_id: "item-01", reason: 2u32 })
+
+                    // No more events -> non-blocking poll returns .None cleanly
+                    let ev3 = DesktopNotifier.poll_event(10i32)?
+                    assert ev3 == .None
+
+                    DesktopNotifier.close(77u32)?
+                }
+            }
+
+            let server_res = std.tasks.Task.join(move server_task)
+            client_res?
+            server_res?
+        }
+    }
+}
+
+priv fn run_interleaved_and_eof_server(move fd: std.os.Fd) needs { std.sys.Net } fails { cohors_core.CohorsError } {
+    defer std.sys.Net.close_quiet(move fd)
+    let rx = std.bytes.Bytes.new()
+
+    let _ = server_read_line(fd, mut rx)?
+    let ok_resp = std.bytes.of_str("OK feedface0123456789abcdef01234567\r\n")
+    server_send(fd, ok_resp.view_of())?
+    let _ = server_read_line(fd, mut rx)?
+
+    let hello = server_read_msg(fd, mut rx)?
+    let hello_body = std.bytes.Bytes.new()
+    hello_body.push_u32_le(5u32)
+    hello_body.push_str(":1.55")
+    hello_body.push_byte(0u8)
+    server_send(fd, encode_method_return(10u32, hello.serial, "s", hello_body.view_of()).view_of())?
+
+    let add_match = server_read_msg(fd, mut rx)?
+    let empty: Vec<u8> = []
+    server_send(fd, encode_method_return(11u32, add_match.serial, "", empty.view_of()).view_of())?
+
+    // First Notify -> id 10
+    let n1 = server_read_msg(fd, mut rx)?
+    let b1 = std.bytes.Bytes.new()
+    b1.push_u32_le(10u32)
+    server_send(fd, encode_method_return(12u32, n1.serial, "u", b1.view_of()).view_of())?
+
+    // Second Notify -> emit ActionInvoked(10, "ack") BEFORE replying to n2!
+    let n2 = server_read_msg(fd, mut rx)?
+    server_send(fd, encode_action_invoked_signal(13u32, 10u32, "ack").view_of())?
+    let b2 = std.bytes.Bytes.new()
+    b2.push_u32_le(11u32)
+    server_send(fd, encode_method_return(14u32, n2.serial, "u", b2.view_of()).view_of())?
+    // Close socket cleanly to trigger EOF on next client poll
+}
+
+test "socketpair mock D-Bus server: interleaved signal preserved and peer EOF reported cleanly" {
+    provide {
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.tasks.PoolTasks,
+    } {
+        let (client_fd, server_fd) = std.sys.Unix.pair()?
+        let fd_ch = std.sync.Channel.new<std.os.Fd>(1u64)
+        defer close_fd_channel(move fd_ch)
+        match try send_fd_to_channel(fd_ch, move server_fd) {
+            .Ok(_) => ()
+            .Err(e) => {
+                std.sys.Net.close_quiet(move client_fd)
+                fail e
+            }
+        }
+
+        scope {
+            let server_task = fork {
+                let fd = recv_fd_from_channel(fd_ch)?
+                run_interleaved_and_eof_server(move fd)?
+            }
+
+            let client_res = try {
+                let conn = DbusConn.connect_fd(move client_fd, "1000")?
+                provide { DesktopNotifier.FromConn(move conn) } {
+                    let id1 = DesktopNotifier.send(format_item_notification(sample_item("fyi", .None, "One", "First"))?)?
+                    assert id1 == 10u32
+                    let id2 = DesktopNotifier.send(format_item_notification(sample_item("fyi", .None, "Two", "Second"))?)?
+                    assert id2 == 11u32
+
+                    // The ActionInvoked signal that arrived before id2's METHOD_RETURN must not be lost
+                    let ev = DesktopNotifier.poll_event(2000i32)?
+                    assert ev == .Some(.ActionInvoked { item_id: "item-01", action_key: "ack" })
+
+                    // Server closes socket -> next poll reports EOF cleanly as CohorsError.External
+                    let eof_res = try DesktopNotifier.poll_event(2000i32)
+                    match eof_res {
+                        .Err(e) => assert is_bus_eof_error(e),
+                        .Ok(_) => assert false,
+                    }
+                }
+            }
+
+            let server_res = std.tasks.Task.join(move server_task)
+            client_res?
+            server_res?
+        }
+    }
+}

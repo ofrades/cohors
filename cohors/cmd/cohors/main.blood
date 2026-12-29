@@ -375,7 +375,7 @@ pub fn help_text() -> str {
       cohors config <onboarding pending|onboarding clear|models> [args...]
       cohors peer <add NODE [--web]|remove NODE|status> [args...]
       cohors conflict <list|resolve ID --heads SET --choice VALUE> [args...]
-      cohors serve [--port 4680] [--peer-port 4682] [--open] [--local-only] [--bootstrap] [--data-dir DIR] [--assets-dir DIR]
+      cohors serve [--port 4680] [--peer-port 4682] [--open] [--local-only] [--authority NODE] [--bootstrap] [--data-dir DIR] [--assets-dir DIR]
       cohors open [KEY]
       cohors init
       cohors backup <PATH>
@@ -1242,10 +1242,60 @@ priv fn handle_conflict(args: Vec<str>, ctl_sock: str, allow_autostart: bool) ->
     err_out("unknown conflict subcommand '$sub' (expected: list, resolve)")
 }
 
+priv fn try_load_worker_client_config() -> Option<cohors_feedback.WorkerClientConfig>
+    needs { std.sys.Env, std.sys.Fs } {
+    let env_path = cohors_feedback.default_config_env_path()
+    let .Ok(fb_cfg) = try cohors_feedback.load_feedback_config(env_path) else { return .None }
+    let .Some(req_file) = fb_cfg.request_key_file else { return .None }
+    let .Some(res_file) = fb_cfg.response_key_file else { return .None }
+    let .Ok(req_key) = try cohors_feedback.load_key_file_0600(req_file) else { return .None }
+    let .Ok(res_key) = try cohors_feedback.load_key_file_0600(res_file) else { return .None }
+    .Some(cohors_feedback.WorkerClientConfig {
+        origin: fb_cfg.origin,
+        key_id: fb_cfg.key_id,
+        request_key: req_key,
+        response_key: res_key,
+    })
+}
+
+priv fn run_serve_with_worker(cfg: cohors_server.DaemonConfig) -> u8
+    needs {
+        std.sys.Host,
+        std.os.Libc,
+        cohors_peers.TailIdentity,
+        cohors_peers.PeerManager,
+    } {
+    if try_load_worker_client_config() is .Some(worker_cfg) {
+        provide {
+            cohors_notify.DesktopNotifier.Dbus,
+            cohors_feedback.WorkerClient.Blood(worker_cfg),
+            cohors_feedback.TriageRunner.Live,
+            cohors_dux.T3Client.Live,
+            cohors_dux.VerifyAndGit.Live,
+            cohors_rex_inbox.ReplyDelivery.Live,
+        } {
+            cohors_server.run_daemon(cfg)
+        }
+    } else {
+        let stub_worker = cohors_feedback.StubWorkerClient.new()
+        defer cohors_feedback.StubWorkerClient.release(move stub_worker)
+        provide {
+            cohors_notify.DesktopNotifier.Dbus,
+            cohors_feedback.WorkerClient.Stub(stub_worker.share()),
+            cohors_feedback.TriageRunner.Live,
+            cohors_dux.T3Client.Live,
+            cohors_dux.VerifyAndGit.Live,
+            cohors_rex_inbox.ReplyDelivery.Live,
+        } {
+            cohors_server.run_daemon(cfg)
+        }
+    }
+}
+
 priv fn handle_serve(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc } {
     let p = match try parse_strict_args(
         args,
-        ["--port", "--peer-port", "--data-dir", "--runtime-dir", "--assets-dir", "--desktop-pin"],
+        ["--port", "--peer-port", "--data-dir", "--runtime-dir", "--assets-dir", "--authority", "--desktop-pin"],
         ["--open", "--local-only", "--bootstrap"],
     ) {
         .Ok(v) => v
@@ -1294,6 +1344,11 @@ priv fn handle_serve(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc } {
         .Some(v) => v.trim() != "1" && v.trim() != "true"
         .None => true
     }
+    let desktop_pin: Option<str> = if flag_opt(p, "--authority") is .Some(a) {
+        .Some(a)
+    } else {
+        flag_opt(p, "--desktop-pin")
+    }
     let cfg = cohors_server.DaemonConfig {
         port,
         data_dir,
@@ -1301,24 +1356,33 @@ priv fn handle_serve(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc } {
         web_assets_dir: assets_dir,
         tailscale,
         peer_port,
-        desktop_pin: flag_opt(p, "--desktop-pin"),
+        desktop_pin,
         enable_dbus,
     }
 
-    let stub_worker = cohors_feedback.StubWorkerClient.new()
-    defer cohors_feedback.StubWorkerClient.release(move stub_worker)
-
-    provide {
-        cohors_peers.TailIdentity.LocalOnly,
-        cohors_peers.PeerManager.None,
-        cohors_notify.DesktopNotifier.Dbus,
-        cohors_feedback.WorkerClient.Stub(stub_worker.share()),
-        cohors_feedback.TriageRunner.Live,
-        cohors_dux.T3Client.Live,
-        cohors_dux.VerifyAndGit.Live,
-        cohors_rex_inbox.ReplyDelivery.Live,
-    } {
-        cohors_server.run_daemon(cfg)
+    if tailscale {
+        let tail_sock = std.sys.Env.var("COHORS_TAILSCALE_SOCKET") ?? "/var/run/tailscale/tailscaled.sock"
+        let tail_user: u64 = match std.sys.Env.var("COHORS_TAILSCALE_USER_ID") {
+            .Some(s) => {
+                let parsed_u: Option<u64> = try std.num.parse_u64(s.trim())
+                parsed_u ?? 0u64
+            }
+            .None => 0u64
+        }
+        let tail_domain = (std.sys.Env.var("COHORS_TAILSCALE_DOMAIN") ?? "").trim()
+        provide {
+            cohors_peers.TailIdentity.Live(tail_sock, tail_user, tail_domain),
+            cohors_peers.PeerManager.Discovery(peer_port),
+        } {
+            run_serve_with_worker(cfg)
+        }
+    } else {
+        provide {
+            cohors_peers.TailIdentity.LocalOnly,
+            cohors_peers.PeerManager.None,
+        } {
+            run_serve_with_worker(cfg)
+        }
     }
 }
 

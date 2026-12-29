@@ -4,7 +4,7 @@ namespace cohors_server
 // `0600` `service.json` discovery file, non-blocking `inbox.wait` waiters, and isolated
 // `0600` bootstrap service mode for empty-directory migration import (Package 09).
 
-pub const IPC_MAX_LINE_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+pub const IPC_MAX_LINE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
 pub const IPC_MAX_CLIENTS: u64 = 32u64
 pub const IPC_BACKLOG: i32 = 16i32
 pub const IPC_CLIENT_IDLE_MS: u64 = 10_000u64

@@ -1,0 +1,711 @@
+namespace cohors_domain
+
+// Attention-ordered overview: tasks joined to live agent threads, grouped by
+// what needs the rex first (`waiting`, `awaiting_dux`, `running`, `up_next`, `backlog`).
+//
+// Only the assigned host probes T3; remote views show replicated state cleanly.
+
+/// Attention group on the overview.
+@derive(Copy, Eq, Show)
+pub enum OverviewGroup {
+    Waiting
+    AwaitingDux
+    Running
+    UpNext
+    Backlog
+}
+
+/// Groups in attention order.
+pub const OVERVIEW_GROUPS: [OverviewGroup; 5] = [
+    .Waiting, .AwaitingDux, .Running, .UpNext, .Backlog,
+]
+
+pub fn OverviewGroup.as_str(g: OverviewGroup) -> str {
+    match g {
+        .Waiting => "waiting"
+        .AwaitingDux => "awaiting_dux"
+        .Running => "running"
+        .UpNext => "up_next"
+        .Backlog => "backlog"
+    }
+}
+
+pub fn OverviewGroup.label(g: OverviewGroup) -> str {
+    match g {
+        .Waiting => "Waiting on you 👑"
+        .AwaitingDux => "With the dux 🦅"
+        .Running => "Running"
+        .UpNext => "Up next"
+        .Backlog => "Backlog"
+    }
+}
+
+/// Label indicating only the rex can unblock a task.
+pub const NEEDS_OWNER_LABEL: str = "needs-rex"
+
+/// Label indicating work is built and waiting for a coordinated release.
+pub const AWAITS_RELEASE_LABEL: str = "awaits-release"
+
+/// How long a delegate may work silently before its task counts as forgotten (3h).
+const DELEGATE_QUIET_SECS: i64 = 3 * 60 * 60
+
+/// Pull request attached to a T3 thread.
+@derive(std.Json, Eq, Show)
+pub struct ThreadPullRequest {
+    pub url: str
+    pub number: Option<i64> = .None
+    pub repository: Option<str> = .None
+    pub state: str = "unknown"
+}
+
+/// One live T3 thread joined into the overview.
+@derive(std.Json, Eq, Show)
+pub struct ThreadInfo {
+    pub id: str
+    pub title: str
+    pub link: Option<str> = .None
+    pub status: str
+    pub settled: bool = false
+    pub snoozed: bool = false
+    pub archived: bool = false
+    pub updated_at: str
+    pub pull_requests: Vec<ThreadPullRequest> = []
+    pub source: str = ""
+    pub source_prefix: Option<str> = .None
+}
+
+/// One T3 project source to query for threads.
+@derive(std.Json, Eq, Show)
+pub struct ThreadSourceConfig {
+    pub label: str
+    pub path: str
+    pub prefix: Option<str> = .None
+}
+
+/// Result of collecting T3 threads across configured sources.
+@derive(std.Json, Eq, Show)
+pub struct ThreadSourceResult {
+    pub available: bool
+    pub threads: Vec<ThreadInfo>
+    pub errors: Vec<str>
+}
+
+/// One pending owner comment shown in `awaiting_dux`.
+@derive(std.Json, Eq, Show)
+pub struct PendingComment {
+    pub id: str
+    pub task_id: str
+    pub task_key: str
+    pub author_name: str
+    pub body: str
+    pub created_at: str
+    pub delivery_note: Option<str> = .None
+}
+
+/// One pending hand-off notice shown in `awaiting_dux`.
+@derive(std.Json, Eq, Show)
+pub struct PendingHandoff {
+    pub id: str
+    pub task_id: str
+    pub task_key: str
+    pub event: str
+    pub author_name: str
+    pub created_at: str
+    pub delivery_note: Option<str> = .None
+}
+
+/// One row inside an overview group.
+@derive(Eq, Show)
+pub struct OverviewItem {
+    pub group: OverviewGroup
+    pub reason: str
+    pub task: Option<cohors_core.TaskSummary>
+    pub threads: Vec<ThreadInfo>
+    pub project: Option<str>
+    pub updated_at: str
+    pub comment: Option<PendingComment>
+    pub handoff: Option<PendingHandoff>
+}
+
+/// Full attention-ordered overview.
+@derive(Eq, Show)
+pub struct Overview {
+    pub waiting: Vec<OverviewItem>
+    pub awaiting_dux: Vec<OverviewItem>
+    pub running: Vec<OverviewItem>
+    pub up_next: Vec<OverviewItem>
+    pub backlog: Vec<OverviewItem>
+    pub threads_available: bool
+    pub thread_errors: Vec<str>
+}
+
+pub fn Overview.items_for(ov: Overview, g: OverviewGroup) -> Vec<OverviewItem> {
+    match g {
+        .Waiting => ov.waiting.clone()
+        .AwaitingDux => ov.awaiting_dux.clone()
+        .Running => ov.running.clone()
+        .UpNext => ov.up_next.clone()
+        .Backlog => ov.backlog.clone()
+    }
+}
+
+/// Extracts unique uppercase `PREFIX-123` task keys appearing in `title`.
+pub fn task_keys_in(title: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let i: u64 = 0
+    while i < title.len() {
+        let b = title.byte(i)
+        let prev_word = i > 0 && is_ascii_word_byte(title.byte(i - 1))
+        if b >= 'A' && b <= 'Z' && !prev_word {
+            let p = i + 1
+            while p < title.len() && p - i < 10 {
+                let c = title.byte(p)
+                if (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+                    p += 1
+                } else {
+                    break
+                }
+            }
+            if p - i >= 2 && p < title.len() && title.byte(p) == '-' {
+                let d_start = p + 1
+                let d_end = d_start
+                while d_end < title.len() && title.byte(d_end) >= '0' && title.byte(d_end) <= '9' {
+                    d_end += 1
+                }
+                let after_ok = d_end >= title.len() || !is_ascii_word_byte(title.byte(d_end))
+                if d_end > d_start && after_ok {
+                    let key_view: view str = title[i..d_end]
+                    let key = key_view.to_owned()
+                    if seen.insert(key.clone()) {
+                        out.push(key)
+                    }
+                    i = d_end
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn is_running_status(s: str) -> bool {
+    s == "running" || s == "starting" || s == "queued"
+}
+
+priv fn is_broken_status(s: str) -> bool {
+    s == "failed" || s == "interrupted"
+}
+
+priv fn is_quiet_thread(t: ThreadInfo) -> bool {
+    if t.archived || t.snoozed {
+        return true
+    }
+    t.settled && !is_running_status(t.status)
+}
+
+priv fn first_pr_with_state(threads: Vec<ThreadInfo>, state: str) -> Option<ThreadPullRequest> {
+    for t in threads {
+        for pr in t.pull_requests {
+            if pr.state == state {
+                return .Some(pr.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn pr_label(pr: ThreadPullRequest) -> str {
+    match pr.number {
+        .Some(n) => "PR #$n"
+        .None => "PR"
+    }
+}
+
+priv fn priority_rank(prio: str) -> u64 {
+    if prio == "urgent" { 0 }
+    else if prio == "high" { 1 }
+    else if prio == "medium" { 2 }
+    else if prio == "low" { 3 }
+    else { 4 }
+}
+
+/// Parses an RFC-3339 timestamp (`YYYY-MM-DDTHH:MM:SSZ`) into Unix epoch seconds.
+/// Returns `0` for malformed inputs.
+pub fn parse_rfc3339_secs(ts: str) -> i64 {
+    if ts.len() < 19 {
+        return 0
+    }
+    let y = parse_digits_slice(ts, 0, 4)
+    let m = parse_digits_slice(ts, 5, 7)
+    let d = parse_digits_slice(ts, 8, 10)
+    let hh = parse_digits_slice(ts, 11, 13)
+    let mm = parse_digits_slice(ts, 14, 16)
+    let ss = parse_digits_slice(ts, 17, 19)
+    if y < 1970 || m < 1 || m > 12 || d < 1 || d > 31 {
+        return 0
+    }
+    let adj_y = if m <= 2 { y - 1 } else { y }
+    let era = if adj_y >= 0 { adj_y } else { adj_y - 399 } / 400
+    let yoe = adj_y - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146097 + doe - 719468
+    days * 86400 + hh * 3600 + mm * 60 + ss
+}
+
+priv fn parse_digits_slice(s: str, a: u64, b: u64) -> i64 {
+    if b > s.len() || a >= b {
+        return 0
+    }
+    let sub: view str = s[a..b]
+    try { std.num.parse_i64(sub.to_owned())? } catch {
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => 0
+    }
+}
+
+/// Classifies one task (or one untracked thread when `task` is `.None`) into an
+/// attention group and reason, or `.None` when it does not need attention.
+pub fn classify(
+    task: Option<cohors_core.TaskSummary>,
+    threads: Vec<ThreadInfo>,
+    threads_available: bool,
+    open_children: u64,
+    now_secs: i64,
+) -> Option<(OverviewGroup, str)> {
+    let live: Vec<ThreadInfo> = []
+    for t in threads {
+        if !is_quiet_thread(t) {
+            live.push(t.clone())
+        }
+    }
+
+    let closed = match task {
+        .Some(t) => t.status == "done" || t.status == "canceled"
+        .None => false
+    }
+
+    if task is .Some(t) {
+        if !closed && t.labels.contains(NEEDS_OWNER_LABEL) {
+            return .Some((.Waiting, "Needs your decision"))
+        }
+    }
+    for t in live {
+        if is_running_status(t.status) {
+            return .Some((.Running, "Agent working"))
+        }
+    }
+    let .Some(t) = task else { return .None }
+    if closed {
+        return .None
+    }
+
+    if t.labels.contains(AWAITS_RELEASE_LABEL) {
+        return .Some((.UpNext, "Built; waits for its release"))
+    }
+
+    for lt in live {
+        if is_broken_status(lt.status) {
+            return .Some((.AwaitingDux, "Thread ${lt.status}"))
+        }
+    }
+    if first_pr_with_state(live, "open") is .Some(pr) {
+        return .Some((.AwaitingDux, "${pr_label(pr)} open"))
+    }
+    if t.status == "in_review" {
+        return .Some((.AwaitingDux, "Ready to review and merge"))
+    }
+    if live.len() > 0 {
+        return .Some((.AwaitingDux, "Agent finished"))
+    }
+    if first_pr_with_state(threads, "merged") is .Some(pr) {
+        return .Some((.AwaitingDux, "${pr_label(pr)} merged; mark done"))
+    }
+
+    if t.status == "in_progress" {
+        if open_children > 0 {
+            return .None
+        }
+        let updated_secs = parse_rfc3339_secs(t.updated_at)
+        if threads_available && threads.len() == 0 && updated_secs > 0 && now_secs - updated_secs < DELEGATE_QUIET_SECS {
+            return .Some((.Running, "With an agent of the dux"))
+        }
+        if threads_available {
+            return .Some((.AwaitingDux, "In progress, no live thread"))
+        }
+        return .Some((.Running, "In progress (no thread data)"))
+    }
+    if t.status == "todo" {
+        return .Some((.UpNext, "Todo"))
+    }
+    if t.status == "backlog" {
+        return .Some((.Backlog, "Backlog"))
+    }
+    .None
+}
+
+priv fn awaiting_comment_reason(note: Option<str>) -> str {
+    let base = "Owner comment awaiting dux"
+    let .Some(n) = note else { return base }
+    if n.len() == 0 || n == "pending" {
+        return base
+    }
+    let clipped = cohors_core.truncate_title(n, 120)
+    "$base ($clipped)"
+}
+
+priv fn awaiting_handoff_reason(note: Option<str>) -> str {
+    let base = "Hand-off notice awaiting dux"
+    let .Some(n) = note else { return base }
+    if n.len() == 0 {
+        return base
+    }
+    let clipped = cohors_core.truncate_title(n, 120)
+    "$base ($clipped)"
+}
+
+/// Raw JSON shape emitted by `t3 thread list --json`.
+@derive(std.Json)
+priv struct RawT3Pr {
+    url: str = ""
+    number: Option<i64> = .None
+    repository: Option<str> = .None
+    state: str = "unknown"
+}
+
+@derive(std.Json)
+priv struct RawT3Thread {
+    threadId: str = ""
+    title: str = ""
+    link: Option<str> = .None
+    status: str = "unknown"
+    settled: bool = false
+    snoozed: bool = false
+    archived: bool = false
+    updatedAt: Option<str> = .None
+    createdAt: Option<str> = .None
+    pullRequests: Vec<RawT3Pr> = []
+}
+
+/// Parses `t3 thread list --json` output into `ThreadInfo` items.
+pub fn parse_t3_threads(json: str, source: ThreadSourceConfig) -> Vec<ThreadInfo>
+    fails { cohors_core.CohorsError } {
+    let rows = try { std.json.decode<Vec<RawT3Thread>>(json)? } catch { e =>
+        fail cohors_core.CohorsError.external("invalid t3 thread list JSON: $e")
+    }
+    let out: Vec<ThreadInfo> = []
+    for row in rows {
+        if row.threadId.len() == 0 {
+            continue
+        }
+        let prs: Vec<ThreadPullRequest> = []
+        for pr in row.pullRequests {
+            if pr.url.len() == 0 { continue }
+            prs.push(ThreadPullRequest {
+                url: pr.url.clone(),
+                number: pr.number,
+                repository: pr.repository.clone(),
+                state: pr.state.clone(),
+            })
+        }
+        out.push(ThreadInfo {
+            id: row.threadId.clone(),
+            title: row.title.clone(),
+            link: row.link.clone(),
+            status: row.status.clone(),
+            settled: row.settled,
+            snoozed: row.snoozed,
+            archived: row.archived,
+            updated_at: row.updatedAt.clone() ?? (row.createdAt.clone() ?? ""),
+            pull_requests: prs,
+            source: source.label.clone(),
+            source_prefix: source.prefix.clone(),
+        })
+    }
+    out
+}
+
+/// Builds the attention-ordered `Overview` from the store's visible tasks,
+/// pending owner comments, pending handoff notices, and `source` threads.
+pub fn build_overview(
+    mut store: cohors_store.Store,
+    project: Option<str>,
+    source: ThreadSourceResult,
+) -> Overview
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
+    let all_tasks = list_tasks(
+        mut store,
+        cohors_core.ListFilters {
+            project: .None,
+            statuses: [],
+            priority: .None,
+            label: .None,
+            search: .None,
+            limit: .None,
+            all: true,
+        },
+    )?
+    let pending_comments = load_pending_owner_comments(mut store)?
+    let pending_handoffs = load_pending_handoffs(mut store)?
+    build_overview_from_parts(all_tasks, source, project, pending_comments, pending_handoffs, now_secs)
+}
+
+priv fn load_pending_owner_comments(mut store: cohors_store.Store) -> Vec<PendingComment>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let rows = store.query(
+        """
+        SELECT id, task_id, author_name, body, created_at, delivery_note
+          FROM comments
+         WHERE kind = 'user' AND delivered_at IS NULL
+         ORDER BY created_at ASC, id ASC
+        """,
+    )?
+    let out: Vec<PendingComment> = []
+    for i in 0..rows.len() {
+        let tid = col_str(rows, i, 1)
+        if !cohors_replica.is_entity_visible(mut store, tid)? {
+            continue
+        }
+        let key = cohors_replica.display_task_key(mut store, tid)?
+        out.push(PendingComment {
+            id: col_str(rows, i, 0),
+            task_id: tid,
+            task_key: key,
+            author_name: col_str(rows, i, 2),
+            body: col_str(rows, i, 3),
+            created_at: col_str(rows, i, 4),
+            delivery_note: col_opt_str(rows, i, 5),
+        })
+    }
+    out
+}
+
+priv fn load_pending_handoffs(mut store: cohors_store.Store) -> Vec<PendingHandoff>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let rows = store.query(
+        """
+        SELECT id, task_id, event, author_name, created_at, delivery_note
+          FROM handoff_notices
+         WHERE delivered_at IS NULL
+         ORDER BY created_at ASC, id ASC
+        """,
+    )?
+    let out: Vec<PendingHandoff> = []
+    for i in 0..rows.len() {
+        let tid = col_str(rows, i, 1)
+        if !cohors_replica.is_entity_visible(mut store, tid)? {
+            continue
+        }
+        let key = cohors_replica.display_task_key(mut store, tid)?
+        out.push(PendingHandoff {
+            id: col_str(rows, i, 0),
+            task_id: tid,
+            task_key: key,
+            event: col_str(rows, i, 2),
+            author_name: col_str(rows, i, 3),
+            created_at: col_str(rows, i, 4),
+            delivery_note: col_opt_str(rows, i, 5),
+        })
+    }
+    out
+}
+
+/// Pure overview builder from already-loaded tasks, threads, and pending items.
+pub fn build_overview_from_parts(
+    tasks: Vec<cohors_core.TaskSummary>,
+    source: ThreadSourceResult,
+    project_filter: Option<str>,
+    comments: Vec<PendingComment>,
+    handoffs: Vec<PendingHandoff>,
+    now_secs: i64,
+) -> Overview {
+    let proj_upper: Option<str> = match project_filter {
+        .Some(p) => .Some(ascii_to_upper(p))
+        .None => .None
+    }
+
+    let by_key: Map<str, cohors_core.TaskSummary> = Map.new()
+    let open_children: Map<str, u64> = Map.new()
+    for t in tasks {
+        by_key.insert(t.key.clone(), t.clone())
+        if t.parent_task_id is .Some(pid) {
+            if t.status != "done" && t.status != "canceled" {
+                let prev = open_children.lookup(pid) ?? 0
+                open_children.insert(pid.clone(), prev + 1)
+            }
+        }
+    }
+
+    let threads_by_task: Map<str, Vec<ThreadInfo>> = Map.new()
+    let untracked: Vec<ThreadInfo> = []
+    for th in source.threads {
+        let keys = task_keys_in(th.title)
+        let matched = false
+        for k in keys {
+            if by_key.contains(k) {
+                let list = threads_by_task.lookup(k) ?? []
+                list.push(th.clone())
+                threads_by_task.insert(k.clone(), list)
+                matched = true
+            }
+        }
+        if !matched {
+            untracked.push(th.clone())
+        }
+    }
+
+    let waiting: Vec<OverviewItem> = []
+    let awaiting_dux: Vec<OverviewItem> = []
+    let running: Vec<OverviewItem> = []
+    let up_next: Vec<OverviewItem> = []
+    let backlog: Vec<OverviewItem> = []
+
+    for t in tasks {
+        if proj_upper is .Some(pf) {
+            if ascii_to_upper(t.project) != pf {
+                continue
+            }
+        }
+        let ths = threads_by_task.lookup(t.key) ?? []
+        ths.sort_by { a, b => cohors_replica.cmp_str_bytes(b.updated_at, a.updated_at) }
+        let children_cnt = open_children.lookup(t.id) ?? 0
+        if classify(.Some(t.clone()), ths, source.available, children_cnt, now_secs) is .Some((grp, reason)) {
+            let latest = t.updated_at.clone()
+            for th in ths {
+                if cohors_replica.cmp_str_bytes(th.updated_at, latest) == .Greater {
+                    latest = th.updated_at.clone()
+                }
+            }
+            let item = OverviewItem {
+                group: grp,
+                reason,
+                task: .Some(t.clone()),
+                threads: ths,
+                project: .Some(t.project.clone()),
+                updated_at: latest,
+                comment: .None,
+                handoff: .None,
+            }
+            push_overview_item(mut waiting, mut awaiting_dux, mut running, mut up_next, mut backlog, grp, item)
+        }
+    }
+
+    for th in untracked {
+        if proj_upper is .Some(pf) {
+            let sp = match th.source_prefix {
+                .Some(s) => ascii_to_upper(s)
+                .None => ""
+            }
+            if sp != pf {
+                continue
+            }
+        }
+        if classify(.None, [th.clone()], source.available, 0, now_secs) is .Some((grp, reason)) {
+            let item = OverviewItem {
+                group: grp,
+                reason,
+                task: .None,
+                threads: [th.clone()],
+                project: th.source_prefix.clone(),
+                updated_at: th.updated_at.clone(),
+                comment: .None,
+                handoff: .None,
+            }
+            push_overview_item(mut waiting, mut awaiting_dux, mut running, mut up_next, mut backlog, grp, item)
+        }
+    }
+
+    for c in comments {
+        let .Some(t) = by_key.lookup(c.task_key) else { continue }
+        if proj_upper is .Some(pf) {
+            if ascii_to_upper(t.project) != pf { continue }
+        }
+        awaiting_dux.push(OverviewItem {
+            group: .AwaitingDux,
+            reason: awaiting_comment_reason(c.delivery_note),
+            task: .Some(t.clone()),
+            threads: [],
+            project: .Some(t.project.clone()),
+            updated_at: c.created_at.clone(),
+            comment: .Some(c.clone()),
+            handoff: .None,
+        })
+    }
+
+    for h in handoffs {
+        let .Some(t) = by_key.lookup(h.task_key) else { continue }
+        if t.status == "done" || t.status == "canceled" {
+            continue
+        }
+        if proj_upper is .Some(pf) {
+            if ascii_to_upper(t.project) != pf { continue }
+        }
+        awaiting_dux.push(OverviewItem {
+            group: .AwaitingDux,
+            reason: awaiting_handoff_reason(h.delivery_note),
+            task: .Some(t.clone()),
+            threads: [],
+            project: .Some(t.project.clone()),
+            updated_at: h.created_at.clone(),
+            comment: .None,
+            handoff: .Some(h.clone()),
+        })
+    }
+
+    sort_by_updated_desc(mut waiting)
+    sort_by_updated_desc(mut awaiting_dux)
+    sort_by_updated_desc(mut running)
+    sort_by_priority_and_number(mut up_next)
+    sort_by_priority_and_number(mut backlog)
+
+    Overview {
+        waiting,
+        awaiting_dux,
+        running,
+        up_next,
+        backlog,
+        threads_available: source.available,
+        thread_errors: source.errors.clone(),
+    }
+}
+
+priv fn push_overview_item(
+    mut waiting: Vec<OverviewItem>,
+    mut awaiting_dux: Vec<OverviewItem>,
+    mut running: Vec<OverviewItem>,
+    mut up_next: Vec<OverviewItem>,
+    mut backlog: Vec<OverviewItem>,
+    grp: OverviewGroup,
+    move item: OverviewItem,
+) {
+    match grp {
+        .Waiting => waiting.push(move item)
+        .AwaitingDux => awaiting_dux.push(move item)
+        .Running => running.push(move item)
+        .UpNext => up_next.push(move item)
+        .Backlog => backlog.push(move item)
+    }
+}
+
+priv fn sort_by_updated_desc(mut items: Vec<OverviewItem>) {
+    items.sort_by { a, b => cohors_replica.cmp_str_bytes(b.updated_at, a.updated_at) }
+}
+
+priv fn sort_by_priority_and_number(mut items: Vec<OverviewItem>) {
+    items.sort_by { a, b =>
+        let pa = match a.task { .Some(t) => priority_rank(t.priority), .None => 4 }
+        let pb = match b.task { .Some(t) => priority_rank(t.priority), .None => 4 }
+        if pa < pb { return .Less }
+        if pa > pb { return .Greater }
+        let na = match a.task { .Some(t) => t.number, .None => 0 }
+        let nb = match b.task { .Some(t) => t.number, .None => 0 }
+        if na < nb { .Less } else if na > nb { .Greater } else { .Equal }
+    }
+}

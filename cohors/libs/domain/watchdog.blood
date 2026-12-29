@@ -1,0 +1,315 @@
+namespace cohors_domain
+
+// Watchdog health monitor (ports `cos/bin/cohors-watch` into pure Blood).
+//
+// Checks only the local host's work:
+// - active `workflow_runs` pinned to this host whose T3 thread died/stalled
+// - `verify` runs when `/tmp/cohors-verify.lock` is not held
+// - overdue `workflow_runs` past `deadline_at`
+// - failed `cohors-*` systemd user units (excluding `cohors-watch*`)
+//
+// Uses two-strike debounce persisted in local-only `kv_meta`:
+// 1st observation -> silent; 2nd consecutive observation -> emits `WatchdogAlert`;
+// 3rd+ consecutive -> silent (already told); cleared observation resets state.
+
+/// Local-only key in `kv_meta` storing `WatchdogState`.
+const META_WATCHDOG_STATE: str = "watchdog.state"
+
+/// Default path of the verify lock file.
+pub const VERIFY_LOCK_PATH: str = "/tmp/cohors-verify.lock"
+
+/// Thread statuses considered dead when an active workflow step waits on them.
+const DEAD_THREAD_STATUSES: [str; 5] = [
+    "failed", "interrupted", "cancelled", "completed", "idle",
+]
+
+/// One observed problem on a single watchdog tick.
+@derive(std.Json, Eq, Show)
+pub struct WatchdogObservation {
+    pub key: str
+    pub message: str
+}
+
+/// One debounced alert emitted after 2 consecutive observations.
+@derive(std.Json, Eq, Show)
+pub struct WatchdogAlert {
+    pub key: str
+    pub message: str
+}
+
+/// Persisted local-only debounce state in `kv_meta`.
+@derive(std.Json, Eq, Show)
+pub struct WatchdogState {
+    pub seen: Vec<str> = []
+    pub told: Vec<str> = []
+}
+
+priv fn is_dead_thread_status(status: str) -> bool {
+    for d in DEAD_THREAD_STATUSES {
+        if d == status {
+            return true
+        }
+    }
+    false
+}
+
+/// Reads persisted `WatchdogState` from local `kv_meta`.
+pub fn load_watchdog_state(mut store: cohors_store.Store) -> WatchdogState
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let .Some(raw) = cohors_replica.meta_get(mut store, META_WATCHDOG_STATE)? else {
+        return WatchdogState { seen: [], told: [] }
+    }
+    try { std.json.decode<WatchdogState>(raw)? } catch { std.json.Bad { .. } => WatchdogState { seen: [], told: [] } }
+}
+
+/// Applies two-strike debounce to `observations` against persisted `kv_meta` state.
+/// - First appearance of `key`: recorded in `seen`, no alert emitted.
+/// - Second consecutive appearance (`key` in previous `seen` and not in previous `told`):
+///   emitted as a `WatchdogAlert` and added to `told`.
+/// - Subsequent consecutive appearances: suppressed (already in `told`).
+/// - Once `key` disappears from `observations`, it is dropped from both `seen` and `told`,
+///   so any future recurrence requires two fresh consecutive observations.
+pub fn apply_watchdog_debounce(
+    mut store: cohors_store.Store,
+    observations: Vec<WatchdogObservation>,
+) -> Vec<WatchdogAlert>
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    store.transaction_immediate<Vec<WatchdogAlert>, cohors_core.CohorsError> { tx =>
+        let old = load_watchdog_state(mut tx)?
+        let old_seen: Set<str> = Set.new()
+        for k in old.seen { let _ = old_seen.insert(k.clone()) }
+        let old_told: Set<str> = Set.new()
+        for k in old.told { let _ = old_told.insert(k.clone()) }
+
+        let current_keys: Set<str> = Set.new()
+        let new_seen: Vec<str> = []
+        let alerts: Vec<WatchdogAlert> = []
+
+        for obs in observations {
+            if !current_keys.insert(obs.key.clone()) {
+                continue
+            }
+            new_seen.push(obs.key.clone())
+            if old_seen.contains(obs.key) && !old_told.contains(obs.key) {
+                alerts.push(WatchdogAlert {
+                    key: obs.key.clone(),
+                    message: obs.message.clone(),
+                })
+            }
+        }
+
+        // Retain `told` only for keys that are still present; add newly alerted keys.
+        let new_told: Vec<str> = []
+        for k in old.told {
+            if current_keys.contains(k) {
+                new_told.push(k.clone())
+            }
+        }
+        for a in alerts {
+            new_told.push(a.key.clone())
+        }
+
+        let next_state = WatchdogState { seen: new_seen, told: new_told }
+        cohors_replica.meta_set(mut tx, META_WATCHDOG_STATE, std.json.encode(next_state))?
+        alerts
+    }?
+}
+
+/// Inspects active `workflow_runs` pinned to `local_host_id` for stalled threads,
+/// missing verify locks, and expired deadlines.
+pub fn inspect_local_workflow_runs(
+    mut store: cohors_store.Store,
+    local_host_id: str,
+    now_iso: str,
+    verify_lock_held: bool,
+    thread_status: (str) -> Option<str> from { thread_status },
+) -> Vec<WatchdogObservation>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let rows = store.query_params(
+        """
+        SELECT run_id, task_key, phase, active_thread_id, deadline_at, updated_at
+          FROM workflow_runs
+         WHERE host_id = ?
+           AND phase NOT IN ('done', 'failed', 'canceled')
+         ORDER BY run_id ASC
+        """,
+        [bsqlite.OwnedVal.text(local_host_id)],
+    )?
+
+    let found: Vec<WatchdogObservation> = []
+    for i in 0..rows.len() {
+        let run_id = col_str(rows, i, 0)
+        let task_key = col_opt_str(rows, i, 1) ?? run_id.clone()
+        let phase = col_str(rows, i, 2)
+        let active_tid = col_opt_str(rows, i, 3)
+        let deadline = col_opt_str(rows, i, 4)
+        let updated_at = col_str(rows, i, 5)
+        let short_run = prefix_slice(run_id, 8)
+        let where_str = "$task_key (run $short_run)"
+
+        // 1. Verify phase without a held verify lock.
+        if phase == "verify" && !verify_lock_held {
+            found.push(WatchdogObservation {
+                key: "$run_id:verify:$updated_at",
+                message: "$where_str says 'verify' is running, but no verify lock is held",
+            })
+        }
+
+        // 2. Active thread stalled / died without handing off.
+        if active_tid is .Some(tid) {
+            if thread_status(tid) is .Some(st) {
+                if is_dead_thread_status(st) {
+                    found.push(WatchdogObservation {
+                        key: "$run_id:$phase:$tid:$st",
+                        message: "$where_str waits for phase '$phase', but thread $tid is $st",
+                    })
+                }
+            }
+        }
+
+        // 3. Past deadline.
+        if deadline is .Some(dl) {
+            if dl.len() > 0 && cohors_replica.cmp_str_bytes(now_iso, dl) == .Greater {
+                found.push(WatchdogObservation {
+                    key: "$run_id:deadline:$dl",
+                    message: "$where_str exceeded deadline $dl while in phase '$phase'",
+                })
+            }
+        }
+    }
+    found
+}
+
+/// Checks whether `VERIFY_LOCK_PATH` is currently held by another process.
+pub fn is_verify_lock_held(lock_path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let exists = try { std.sys.Fs.exists(lock_path)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return false
+    }
+    // Attempt non-blocking exclusive lock via zero-duration timeout.
+    match try std.sys.Fs.lock_path_within(lock_path, std.time.Duration { ns: 0 }) {
+        .Ok(lk) => {
+            std.sys.Fs.Lock.release(move lk)
+            false
+        }
+        .Err(_) => true
+    }
+}
+
+/// Queries `systemctl --user` for failed `cohors-*` units (excluding `cohors-watch*`).
+pub fn inspect_failed_cohors_units() -> Vec<WatchdogObservation>
+    needs { std.sys.Process } {
+    let cmd = std.sys.command("systemctl")
+    cmd.args.push("--user")
+    cmd.args.push("list-units")
+    cmd.args.push("--state=failed")
+    cmd.args.push("--plain")
+    cmd.args.push("--no-legend")
+    cmd.args.push("cohors-*")
+    let out = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => return []
+        std.sys.Nonzero { .. } => return []
+    }
+    let text = out.stdout
+    parse_failed_units_output(text)
+}
+
+/// Pure parser for `systemctl --user list-units --state=failed --plain --no-legend cohors-*`.
+pub fn parse_failed_units_output(stdout: str) -> Vec<WatchdogObservation> {
+    let out: Vec<WatchdogObservation> = []
+    for line in stdout.lines() {
+        let trimmed = line.trim()
+        if trimmed.len() == 0 {
+            continue
+        }
+        let parts = trimmed.split(" ")
+        if parts.len() == 0 {
+            continue
+        }
+        let unit = parts[0].trim()
+        if unit.len() == 0 || unit.starts_with("cohors-watch") {
+            continue
+        }
+        out.push(WatchdogObservation {
+            key: "unit:$unit",
+            message: "$unit failed: journalctl --user -u $unit",
+        })
+    }
+    out
+}
+
+/// Runs one watchdog tick with caller-supplied observations (for deterministic tests).
+pub fn run_watchdog_tick_with_observations(
+    mut store: cohors_store.Store,
+    observations: Vec<WatchdogObservation>,
+) -> Vec<WatchdogAlert>
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    apply_watchdog_debounce(mut store, observations)?
+}
+
+/// Runs one full local watchdog tick on `store`: checks local `workflow_runs`,
+/// `/tmp/cohors-verify.lock`, stalled T3 threads, and failed `cohors-*` user units,
+/// then applies two-strike debounce and returns any newly triggered alerts.
+pub fn run_watchdog_tick(mut store: cohors_store.Store) -> Vec<WatchdogAlert>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process }
+    fails { cohors_core.CohorsError } {
+    let ident = cohors_replica.local_identity(mut store)?
+    let now_iso = now_rfc3339()
+    let lock_held = is_verify_lock_held(VERIFY_LOCK_PATH)
+
+    let obs = inspect_local_workflow_runs(mut store, ident.node_id, now_iso, lock_held) { tid =>
+        probe_t3_thread_status(tid)
+    }?
+    let unit_obs = inspect_failed_cohors_units()
+    for u in unit_obs {
+        obs.push(u.clone())
+    }
+    apply_watchdog_debounce(mut store, obs)?
+}
+
+/// Queries `t3 thread show <tid> --json` and returns the thread's status string, if available.
+priv fn probe_t3_thread_status(thread_id: str) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(bin) = find_t3_binary() else { return .None }
+    let cmd = std.sys.command(bin)
+    cmd.args.push("thread")
+    cmd.args.push("show")
+    cmd.args.push(thread_id.clone())
+    cmd.args.push("--json")
+    let out = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => return .None
+        std.sys.Nonzero { .. } => return .None
+    }
+    let text = out.stdout
+    extract_json_string_field(text, "status")
+}
+
+/// Lightweight extractor for `"<field>": "<value>"` in flat JSON responses.
+priv fn extract_json_string_field(json: str, field: str) -> Option<str> {
+    let needle = "\"$field\""
+    let idx = json.find(needle) ?? std.u64.MAX
+    if idx == std.u64.MAX {
+        return .None
+    }
+    let p = idx + needle.len()
+    while p < json.len() && (json.byte(p) == ' ' || json.byte(p) == '\t' || json.byte(p) == ':') {
+        p += 1
+    }
+    if p >= json.len() || json.byte(p) != '"' {
+        return .None
+    }
+    let start = p + 1
+    let end = start
+    while end < json.len() && json.byte(end) != '"' {
+        end += 1
+    }
+    if end > start {
+        let v: view str = json[start..end]
+        return .Some(v.to_owned())
+    }
+    .None
+}

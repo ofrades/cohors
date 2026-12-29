@@ -1,0 +1,186 @@
+namespace cohors_domain
+
+// Caller identity and agent-shell detection.
+//
+// Owner comments (`kind=user`) are delivered to the dux as the rex's own words,
+// so an agent shell must never post one: agents default to `kind=agent`, are
+// refused `kind=user`, and include their thread id in the default author label.
+
+/// Variables that agent hosts export into tool shells. Any non-empty one marks
+/// the shell as an agent's; the rex's own terminal sets none of them.
+const AGENT_MARKERS: [str; 7] = [
+    "AI_AGENT",
+    "T3CODE_THREAD_ID",
+    "CLAUDECODE",
+    "CODEX_THREAD_ID",
+    "CODEX_SANDBOX",
+    "OPENCODE",
+    "OPENCODE_SESSION_ID",
+]
+
+/// Context passed into every mutating domain operation.
+@derive(std.Json, Eq, Show)
+pub struct CallerContext {
+    pub is_owner: bool
+    pub actor_node: str
+    pub host_id: str
+    pub thread_id: Option<str>
+}
+
+/// Converts a domain `CallerContext` into a `cohors_replica.Actor`.
+pub fn CallerContext.to_actor(c: CallerContext, user_id: str) -> cohors_replica.Actor {
+    cohors_replica.Actor {
+        node_id: c.actor_node.clone(),
+        user_id: user_id.clone(),
+        is_owner: c.is_owner,
+        thread_id: c.thread_id.clone(),
+    }
+}
+
+/// Detected agent host context from the current shell environment.
+@derive(std.Json, Eq, Show)
+pub struct AgentContext {
+    pub agent: str
+    pub thread: Option<str>
+}
+
+/// Resolved comment authorship after enforcing agent-shell rules.
+@derive(Eq, Show)
+pub struct CommentIdentity {
+    pub kind: cohors_core.CommentKind
+    pub author: str
+}
+
+/// Reads an environment variable and returns `.Some(trimmed)` when non-empty.
+priv fn env_nonempty(name: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(val) {
+        let trimmed = val.trim()
+        if trimmed.len() > 0 {
+            return .Some(trimmed)
+        }
+    }
+    .None
+}
+
+/// Returns the first `n` bytes (at a valid UTF-8 char boundary) of `s`.
+pub fn prefix_slice(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(max_bytes)
+    let v: view str = s[..cut]
+    v.to_owned()
+}
+
+/// Detects whether the current shell belongs to an agent host.
+/// `COHORS_OWNER=1` is the rex's escape hatch when a terminal inherited a marker.
+pub fn agent_context() -> Option<AgentContext> needs { std.sys.Env } {
+    if std.sys.Env.var("COHORS_OWNER") is .Some(v) {
+        if v == "1" {
+            return .None
+        }
+    }
+    let found_marker: Option<str> = .None
+    for name in AGENT_MARKERS {
+        if env_nonempty(name) is .Some(_) {
+            found_marker = .Some(name.clone())
+            break
+        }
+    }
+    let .Some(marker) = found_marker else { return .None }
+    let agent = if env_nonempty("AI_AGENT") is .Some(a) {
+        a
+    } else {
+        ascii_to_lower(marker)
+    }
+    let thread: Option<str> = if env_nonempty("T3CODE_THREAD_ID") is .Some(t) {
+        .Some(t)
+    } else if env_nonempty("CODEX_THREAD_ID") is .Some(t) {
+        .Some(t)
+    } else {
+        env_nonempty("OPENCODE_SESSION_ID")
+    }
+    .Some(AgentContext { agent, thread })
+}
+
+/// Returns the current T3 thread ID directly from `T3CODE_THREAD_ID`, ignoring
+/// `COHORS_OWNER=1` (which affects comment identity, not which thread is running).
+pub fn current_thread_id() -> Option<str> needs { std.sys.Env } {
+    env_nonempty("T3CODE_THREAD_ID")
+}
+
+/// Resolves comment `(kind, author)` from optional caller overrides and the shell
+/// environment. Refuses `kind=user` from an agent shell.
+pub fn comment_identity(
+    kind_override: Option<str>,
+    author_override: Option<str>,
+) -> CommentIdentity
+    needs { std.sys.Env }
+    fails { cohors_core.CohorsError } {
+    let parsed_kind: Option<cohors_core.CommentKind> = match kind_override {
+        .Some(k) => .Some(cohors_core.CommentKind.parse(k)?)
+        .None => .None
+    }
+    let ctx = agent_context()
+    match ctx {
+        .None => {
+            let kind = parsed_kind ?? cohors_core.CommentKind.User
+            let author = match author_override {
+                .Some(a) => a.clone()
+                .None => env_nonempty("USER") ?? "owner"
+            }
+            CommentIdentity { kind, author }
+        }
+        .Some(agent_ctx) => {
+            if parsed_kind is .Some(k) {
+                if k == cohors_core.CommentKind.User {
+                    fail cohors_core.CohorsError.guard_denied(
+                        "Agents cannot post kind=user comments: those are delivered to the dux as the rex's own words. Use --kind agent and an --author such as \"PROJ-75 worker (model-name)\".",
+                    )
+                }
+            }
+            let kind = parsed_kind ?? cohors_core.CommentKind.Agent
+            let author = match author_override {
+                .Some(a) => a.clone()
+                .None => {
+                    let short = match agent_ctx.thread {
+                        .Some(tid) => " ${prefix_slice(tid, 8)}"
+                        .None => ""
+                    }
+                    "agent (${agent_ctx.agent}$short)"
+                }
+            }
+            CommentIdentity { kind, author }
+        }
+    }
+}
+
+/// Lowercases ASCII letters in `s`.
+pub fn ascii_to_lower(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let code: u32 = c
+        if code >= 65 && code <= 90 {
+            let lowered = std.text.Char(code + 32)
+            std.text.push_char(mut out, lowered)
+        } else {
+            std.text.push_char(mut out, c)
+        }
+    }
+    out
+}
+
+/// Uppercases ASCII letters in `s`.
+pub fn ascii_to_upper(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let code: u32 = c
+        if code >= 97 && code <= 122 {
+            let uppered = std.text.Char(code - 32)
+            std.text.push_char(mut out, uppered)
+        } else {
+            std.text.push_char(mut out, c)
+        }
+    }
+    out
+}

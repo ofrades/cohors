@@ -1,0 +1,236 @@
+namespace cohors_domain
+
+// Status transition guards, Spec:/Contract: detection, rigor parsing,
+// and conflict/tombstone blocking for workflow transitions.
+//
+// Enforced unconditionally by `update_task` for both CLI and HTTP callers.
+
+/// Result of evaluating status transition guards.
+@derive(Eq, Show)
+pub struct GuardResult {
+    pub allowed: bool
+    pub bypassed: bool
+    pub reason: Option<str>
+}
+
+/// True when any line in `body` starts (after optional horizontal whitespace)
+/// with `prefix` (case-insensitive ASCII, e.g. `"Spec:"` or `"Contract:"`).
+pub fn body_has_line_header(body: str, header: str) -> bool {
+    let needle = ascii_to_lower(header)
+    for line in body.lines() {
+        let trimmed = line.trim_start()
+        if trimmed.len() >= needle.len() {
+            let head: view str = trimmed[..trimmed.floor_char_boundary(needle.len())]
+            if cohors_core.ascii_eq_ignore_case(head.to_owned(), needle) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// True when at least one comment on the task carries a `Spec:` section.
+pub fn has_spec_comment(comments: Vec<cohors_core.TaskComment>) -> bool {
+    for c in comments {
+        if body_has_line_header(c.comment.body, "Spec:") {
+            return true
+        }
+    }
+    false
+}
+
+/// True when at least one comment on the task carries a `Contract:` section.
+pub fn has_contract_comment(comments: Vec<cohors_core.TaskComment>) -> bool {
+    for c in comments {
+        if body_has_line_header(c.comment.body, "Contract:") {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses `rigor[:\s]+(low|medium|high)` (case-insensitive, word-bounded) from `body`.
+pub fn parse_rigor_in_body(body: str) -> Option<str> {
+    let lower = ascii_to_lower(body)
+    let pos: u64 = 0
+    while pos + 5 <= lower.len() {
+        let found = lower.find_from("rigor", pos) ?? std.u64.MAX
+        if found == std.u64.MAX {
+            break
+        }
+        // Check word boundary before "rigor".
+        let before_ok = if found == 0 {
+            true
+        } else {
+            !is_ascii_word_byte(lower.byte(found - 1))
+        }
+        let after = found + 5
+        if before_ok && after < lower.len() {
+            // Must be followed by one or more ':' or whitespace chars.
+            let p = after
+            while p < lower.len() {
+                let b = lower.byte(p)
+                if b == ':' || b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+                    p += 1
+                } else {
+                    break
+                }
+            }
+            if p > after {
+                // Read ASCII word token.
+                let start_tok = p
+                while p < lower.len() && is_ascii_word_byte(lower.byte(p)) {
+                    p += 1
+                }
+                if p > start_tok {
+                    let tok: view str = lower[start_tok..p]
+                    let s = tok.to_owned()
+                    if s == "low" || s == "medium" || s == "high" {
+                        return .Some(s)
+                    }
+                }
+            }
+        }
+        pos = found + 5
+    }
+    .None
+}
+
+/// Extracts rigor from the newest `Spec:` or `Contract:` comment (ordered by
+/// descending `seq`, then `created_at`, then `id`).
+pub fn parse_rigor_from_comments(comments: Vec<cohors_core.TaskComment>) -> Option<str> {
+    let idx = comments.len()
+    while idx > 0 {
+        idx -= 1
+        let c = comments[idx].clone()
+        if body_has_line_header(c.comment.body, "Spec:") || body_has_line_header(c.comment.body, "Contract:") {
+            return parse_rigor_in_body(c.comment.body)
+        }
+    }
+    .None
+}
+
+/// True for ASCII `[A-Za-z0-9_]`.
+pub fn is_ascii_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// Checks whether a task has any unresolved conflict (field, lifecycle, cycle,
+/// or concurrent child write) that blocks workflow transitions.
+pub fn task_has_unresolved_conflicts(
+    mut store: cohors_store.Store,
+    task_id: str,
+) -> Option<str>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let all = cohors_replica.conflicts(mut store)?
+    for c in all {
+        if c.entity_id == task_id {
+            return .Some("unresolved ${c.kind} conflict on ${c.entity_id}.${c.field}: ${c.reason}")
+        }
+    }
+    .None
+}
+
+/// Evaluates all status transition guards for moving `task_id` (`task_key`) to `new_status`.
+///
+/// Rules:
+/// 1. Tombstoned/hidden tasks and tasks with unresolved conflicts are ALWAYS blocked
+///    from workflow transitions (never bypassable).
+/// 2. `in_progress` requires a `Spec:` comment (bypassable with `force: true`).
+/// 3. `in_review` requires a `Contract:` comment (bypassable with `force: true`).
+/// 4. `done` requires `caller.is_owner` OR `caller.thread_id == registered dux.thread_id`
+///    (NEVER bypassable, even with `force: true`).
+pub fn check_status_guard(
+    mut store: cohors_store.Store,
+    task_id: str,
+    task_key: str,
+    new_status: str,
+    comments: Vec<cohors_core.TaskComment>,
+    caller: CallerContext,
+    force: bool,
+) -> GuardResult
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    // Guard 0: hidden/tombstoned or disputed task cannot transition.
+    if !cohors_replica.is_entity_visible(mut store, task_id)? {
+        return GuardResult {
+            allowed: false,
+            bypassed: false,
+            reason: .Some("Cannot move $task_key to $new_status: task is tombstoned/hidden. Restore it first."),
+        }
+    }
+    if task_has_unresolved_conflicts(mut store, task_id)? is .Some(conflict_reason) {
+        return GuardResult {
+            allowed: false,
+            bypassed: false,
+            reason: .Some("Cannot move $task_key to $new_status: $conflict_reason. Resolve conflicts first."),
+        }
+    }
+
+    // Guard 1: in_progress requires a Spec: comment.
+    if new_status == "in_progress" {
+        if !has_spec_comment(comments) {
+            let msg = "Cannot move $task_key to in_progress: no Spec comment found. The dux must write a Spec (scope, done predicate, rigor, constraints) first."
+            if force {
+                return GuardResult { allowed: true, bypassed: true, reason: .Some(msg) }
+            }
+            return GuardResult { allowed: false, bypassed: false, reason: .Some(msg) }
+        }
+    }
+
+    // Guard 2: in_review requires a Contract: comment.
+    if new_status == "in_review" {
+        if !has_contract_comment(comments) {
+            let msg = "Cannot move $task_key to in_review: no Contract comment found. The praefectus must write a Contract (scope, done predicate, rigor, files, verify, branch) first."
+            if force {
+                return GuardResult { allowed: true, bypassed: true, reason: .Some(msg) }
+            }
+            return GuardResult { allowed: false, bypassed: false, reason: .Some(msg) }
+        }
+    }
+
+    // Guard 3: done requires the caller to be the rex (owner) or the registered dux.
+    // NEVER bypassable with --force.
+    if new_status == "done" && !caller.is_owner {
+        let handle = read_dux_handle(mut store)?
+        match handle {
+            .None => {
+                return GuardResult {
+                    allowed: false,
+                    bypassed: false,
+                    reason: .Some(
+                        "Cannot move $task_key to done: no dux is registered. Only the dux 🦅 or the rex 👑 can set done.",
+                    ),
+                }
+            }
+            .Some(h) => {
+                let caller_matches = match caller.thread_id {
+                    .Some(tid) => tid == h.thread_id
+                    .None => false
+                }
+                if !caller_matches {
+                    let caller_short = match caller.thread_id {
+                        .Some(tid) => prefix_slice(tid, 8)
+                        .None => "unknown"
+                    }
+                    let dux_short = prefix_slice(h.thread_id, 8)
+                    return GuardResult {
+                        allowed: false,
+                        bypassed: false,
+                        reason: .Some(
+                            "Cannot move $task_key to done: caller thread $caller_short is not the registered dux ($dux_short). Only the dux 🦅 or the rex 👑 can set done.",
+                        ),
+                    }
+                }
+            }
+        }
+    }
+
+    GuardResult { allowed: true, bypassed: false, reason: .None }
+}
+
+/// Formats the system comment recorded when `--force` bypasses a Spec:/Contract: guard.
+pub fn format_guard_bypass_comment(task_key: str, new_status: str, reason: str) -> str {
+    "[guard bypass] Forced $task_key -> $new_status: $reason"
+}

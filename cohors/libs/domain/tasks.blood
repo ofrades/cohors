@@ -1,0 +1,1734 @@
+namespace cohors_domain
+
+// Core tracker CRUD: projects, labels, workspaces, tasks, comments (with
+// origin-qualified `seq`, `#N` citations bound to permanent IDs, `@coordinator` /
+// `@dux` doorbell), digest-staged attachments, host-routed handoffs, conflicts,
+// tombstones, and per-comment read receipts.
+//
+// Every shared mutation goes through `cohors_replica.record`.
+
+/// Input for creating a project.
+@derive(std.Json, Eq, Show)
+pub struct CreateProjectInput {
+    pub name: str
+    pub prefix: str
+    pub color: str = "#6366f1"
+    pub folder_id: Option<str> = .None
+}
+
+/// Input for creating a label inside a project.
+@derive(std.Json, Eq, Show)
+pub struct CreateLabelInput {
+    pub project: str
+    pub name: str
+    pub color: str = "#64748b"
+}
+
+/// Input for creating a task.
+@derive(std.Json, Eq, Show)
+pub struct CreateTaskInput {
+    pub project: str
+    pub title: str
+    pub description: str = ""
+    pub status: str = "todo"
+    pub priority: str = "none"
+    pub due_date: Option<str> = .None
+    pub parent: Option<str> = .None
+    pub labels: Vec<str> = []
+    /// Logical workspace ID; defaults to `"ws:<home_id>:<PREFIX>"` if absent.
+    pub workspace_id: Option<str> = .None
+    /// Home machine ID; defaults to `caller.host_id` if absent.
+    pub home_id: Option<str> = .None
+    /// Optional repo identifier attached to the workspace row.
+    pub repo_id: Option<str> = .None
+}
+
+/// Input for updating a task.
+@derive(std.Json, Eq, Show)
+pub struct UpdateTaskInput {
+    pub title: Option<str> = .None
+    pub description: Option<str> = .None
+    pub status: Option<str> = .None
+    pub priority: Option<str> = .None
+    pub due_date: Option<str> = .None
+    pub clear_due_date: bool = false
+    pub parent: Option<str> = .None
+    pub clear_parent: bool = false
+    pub position: Option<f64> = .None
+    pub add_labels: Vec<str> = []
+    pub remove_labels: Vec<str> = []
+    pub force: bool = false
+    pub observed: cohors_replica.Observed = cohors_replica.Observed.empty()
+}
+
+/// Input for adding a comment to a task.
+@derive(std.Json, Eq, Show)
+pub struct AddCommentInput {
+    pub body: str
+    pub kind: Option<str> = .None
+    pub author: Option<str> = .None
+    pub role_name: Option<str> = .None
+    /// When true, also consults shell env vars (`agent_context`) for identity.
+    pub check_env_identity: bool = false
+}
+
+/// Input for attaching a file to a task or comment.
+@derive(Eq, Show)
+pub struct AttachFileInput {
+    pub task_key: Option<str> = .None
+    pub comment_id: Option<str> = .None
+    pub file_name: str
+    pub mime: Option<str> = .None
+    pub bytes: Vec<u8>
+}
+
+/// Per-status task counts for one project or the whole board.
+@derive(Copy, std.Json, Eq, Show)
+pub struct StatusCounts {
+    pub backlog: i64 = 0
+    pub todo: i64 = 0
+    pub in_progress: i64 = 0
+    pub in_review: i64 = 0
+    pub done: i64 = 0
+    pub canceled: i64 = 0
+}
+
+/// Per-project counts entry.
+@derive(std.Json, Eq, Show)
+pub struct ProjectCounts {
+    pub prefix: str
+    pub counts: StatusCounts
+}
+
+/// Board-wide counts summary.
+@derive(std.Json, Eq, Show)
+pub struct CountsSummary {
+    pub projects: Vec<ProjectCounts>
+    pub total: StatusCounts
+}
+
+/// A parsed `#N` or `#N@origin:counter` citation found in a comment body.
+@derive(Eq, Show)
+pub struct ParsedCitationMatch {
+    pub start_utf16: i64
+    pub end_utf16: i64
+    pub seq: i64
+    pub origin: Option<str>
+    pub counter: i64
+    pub raw: str
+}
+
+// --- Row readers ---
+
+priv fn col_str(rows: bsqlite.RowSet, r: u64, c: u64) -> str {
+    if rows.cell(r, c) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+priv fn col_opt_str(rows: bsqlite.RowSet, r: u64, c: u64) -> Option<str> {
+    if rows.cell(r, c) is .Some(v) { v.as_str() } else { .None }
+}
+
+priv fn col_i64(rows: bsqlite.RowSet, r: u64, c: u64) -> i64 {
+    if rows.cell(r, c) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+}
+
+priv fn col_opt_i64(rows: bsqlite.RowSet, r: u64, c: u64) -> Option<i64> {
+    if rows.cell(r, c) is .Some(v) { v.as_i64() } else { .None }
+}
+
+priv fn new_entity_id(prefix: str) -> str needs { std.sys.Random } fails { cohors_core.CohorsError } {
+    let raw = cohors_replica.generate_origin()?
+    "${prefix}_$raw"
+}
+
+// --- Projects ---
+
+/// Lists all visible (non-tombstoned) projects ordered by prefix.
+pub fn list_projects(mut store: cohors_store.Store) -> Vec<cohors_core.ProjectRow>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let rows = store.query(
+        "SELECT id, name, prefix, next_task_number, color, folder_id, created_at FROM projects ORDER BY prefix ASC, id ASC",
+    )?
+    let out: Vec<cohors_core.ProjectRow> = []
+    for i in 0..rows.len() {
+        let id = col_str(rows, i, 0)
+        if !cohors_replica.is_entity_visible(mut store, id)? {
+            continue
+        }
+        out.push(cohors_core.ProjectRow {
+            id,
+            name: col_str(rows, i, 1),
+            prefix: col_str(rows, i, 2),
+            next_task_number: col_i64(rows, i, 3),
+            color: col_str(rows, i, 4),
+            folder_id: col_opt_str(rows, i, 5),
+            created_at: col_str(rows, i, 6),
+        })
+    }
+    out
+}
+
+/// Resolves a project prefix (or exact project ID) to a unique visible `ProjectRow`.
+/// Refuses ambiguous prefixes (when two concurrent projects share one prefix).
+pub fn resolve_project(mut store: cohors_store.Store, prefix_or_id: str) -> cohors_core.ProjectRow
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let trimmed = prefix_or_id.trim()
+    if trimmed.len() == 0 {
+        fail cohors_core.CohorsError.invalid_input("project prefix is empty")
+    }
+    // Exact ID match first (allows disambiguating concurrent duplicate prefixes).
+    let by_id = store.query_params(
+        "SELECT id, name, prefix, next_task_number, color, folder_id, created_at FROM projects WHERE id = ?",
+        [bsqlite.OwnedVal.text(trimmed)],
+    )?
+    if by_id.len() == 1 {
+        let id = col_str(by_id, 0, 0)
+        if !cohors_replica.is_entity_visible(mut store, id)? {
+            fail cohors_core.CohorsError.conflict("project $trimmed is tombstoned/hidden")
+        }
+        return cohors_core.ProjectRow {
+            id,
+            name: col_str(by_id, 0, 1),
+            prefix: col_str(by_id, 0, 2),
+            next_task_number: col_i64(by_id, 0, 3),
+            color: col_str(by_id, 0, 4),
+            folder_id: col_opt_str(by_id, 0, 5),
+            created_at: col_str(by_id, 0, 6),
+        }
+    }
+    let rows = store.query_params(
+        "SELECT id, name, prefix, next_task_number, color, folder_id, created_at FROM projects WHERE upper(prefix) = upper(?) ORDER BY id ASC",
+        [bsqlite.OwnedVal.text(trimmed)],
+    )?
+    let visible: Vec<cohors_core.ProjectRow> = []
+    for i in 0..rows.len() {
+        let id = col_str(rows, i, 0)
+        if !cohors_replica.is_entity_visible(mut store, id)? {
+            continue
+        }
+        visible.push(cohors_core.ProjectRow {
+            id,
+            name: col_str(rows, i, 1),
+            prefix: col_str(rows, i, 2),
+            next_task_number: col_i64(rows, i, 3),
+            color: col_str(rows, i, 4),
+            folder_id: col_opt_str(rows, i, 5),
+            created_at: col_str(rows, i, 6),
+        })
+    }
+    if visible.len() == 0 {
+        fail cohors_core.CohorsError.not_found("project", trimmed)
+    }
+    if visible.len() > 1 {
+        let alts: Vec<str> = []
+        for p in visible {
+            alts.push("${p.prefix}(${p.id})")
+        }
+        let joined = std.text.join(alts, ", ")
+        fail cohors_core.CohorsError.conflict("ambiguous project prefix $trimmed; specify id: $joined")
+    }
+    visible[0].clone()
+}
+
+/// Creates a new project via `cohors_replica.record`.
+/// Rejects local duplicate prefix or duplicate name (concurrent duplicates from
+/// two offline replicas are retained on sync).
+pub fn create_project(
+    mut store: cohors_store.Store,
+    caller: CallerContext,
+    input: CreateProjectInput,
+    request_id: str,
+) -> cohors_core.ProjectRow
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { cohors_core.CohorsError } {
+    let name = input.name.trim()
+    let prefix = ascii_to_upper(input.prefix.trim())
+    if name.len() == 0 {
+        fail cohors_core.CohorsError.invalid_input("project name must be non-empty")
+    }
+    if prefix.len() == 0 {
+        fail cohors_core.CohorsError.invalid_input("project prefix must be non-empty")
+    }
+    for i in 0..prefix.len() {
+        let b = prefix.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok {
+            fail cohors_core.CohorsError.invalid_input("project prefix has invalid character: $prefix")
+        }
+    }
+    // Reject local duplicate prefix or name among existing projects.
+    let dup_prefix = store.query_params(
+        "SELECT id FROM projects WHERE upper(prefix) = upper(?)",
+        [bsqlite.OwnedVal.text(prefix)],
+    )?
+    if dup_prefix.len() > 0 {
+        fail cohors_core.CohorsError.conflict("project prefix already exists: $prefix")
+    }
+    let dup_name = store.query_params(
+        "SELECT id FROM projects WHERE lower(name) = lower(?)",
+        [bsqlite.OwnedVal.text(name)],
+    )?
+    if dup_name.len() > 0 {
+        fail cohors_core.CohorsError.conflict("project name already exists: $name")
+    }
+
+    let id = new_entity_id("proj")?
+    let now = now_rfc3339()
+    let payload = cohors_replica.ProjectCreatePayload {
+        name: name.clone(),
+        prefix: prefix.clone(),
+        next_task_number: 1,
+        color: input.color.clone(),
+        folder_id: input.folder_id.clone(),
+        created_at: now.clone(),
+    }
+    let _ = cohors_replica.record(
+        mut store,
+        cohors_replica.Mutation {
+            kind: "project_create",
+            entity_id: id.clone(),
+            payload_json: std.json.encode(payload),
+        },
+        cohors_replica.Observed.empty(),
+        caller.to_actor("rex"),
+        request_id,
+    )?
+    cohors_core.ProjectRow {
+        id,
+        name,
+        prefix,
+        next_task_number: 1,
+        color: input.color.clone(),
+        folder_id: input.folder_id.clone(),
+        created_at: now,
+    }
+}
+
+/// Tombstones a project via `cohors_replica.record` (no physical cascade delete).
+pub fn delete_project(
+    mut store: cohors_store.Store,
+    caller: CallerContext,
+    prefix_or_id: str,
+    reason: Option<str>,
+    request_id: str,
+) -> cohors_replica.RecordResult
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    let proj = resolve_project(mut store, prefix_or_id)?
+    let payload = cohors_replica.LifecyclePayload { expected_heads: [], reason: reason.clone() }
+    cohors_replica.record(
+        mut store,
+        cohors_replica.Mutation {
+            kind: "project_delete",
+            entity_id: proj.id,
+            payload_json: std.json.encode(payload),
+        },
+        cohors_replica.Observed.empty(),
+        caller.to_actor("rex"),
+        request_id,
+    )?
+}
+
+// --- Labels ---
+
+/// Lists all visible labels, optionally filtered by project prefix or ID.
+pub fn list_labels(
+    mut store: cohors_store.Store,
+    project: Option<str>,
+) -> Vec<cohors_core.LabelRow>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let rows = match project {
+        .Some(p) => {
+            let proj = resolve_project(mut store, p)?
+            store.query_params(
+                "SELECT id, project_id, name, color FROM labels WHERE project_id = ? ORDER BY name ASC, id ASC",
+                [bsqlite.OwnedVal.text(proj.id)],
+            )?
+        }
+        .None => store.query("SELECT id, project_id, name, color FROM labels ORDER BY name ASC, id ASC")?
+    }
+    let out: Vec<cohors_core.LabelRow> = []
+    for i in 0..rows.len() {
+        let id = col_str(rows, i, 0)
+        if !cohors_replica.is_entity_visible(mut store, id)? {
+            continue
+        }
+        out.push(cohors_core.LabelRow {
+            id,
+            project_id: col_str(rows, i, 1),
+            name: col_str(rows, i, 2),
+            color: col_str(rows, i, 3),
+        })
+    }
+    out
+}
+
+/// Creates a label inside a project via `cohors_replica.record`.
+/// Rejects local duplicate label names (case-insensitive) within the same project.
+pub fn create_label(
+    mut store: cohors_store.Store,
+    caller: CallerContext,
+    input: CreateLabelInput,
+    request_id: str,
+) -> cohors_core.LabelRow
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { cohors_core.CohorsError } {
+    let name = input.name.trim()
+    if name.len() == 0 {
+        fail cohors_core.CohorsError.invalid_input("label name must be non-empty")
+    }
+    let proj = resolve_project(mut store, input.project)?
+    let dup = store.query_params(
+        "SELECT id FROM labels WHERE project_id = ? AND lower(name) = lower(?)",
+        [bsqlite.OwnedVal.text(proj.id), bsqlite.OwnedVal.text(name)],
+    )?
+    if dup.len() > 0 {
+        fail cohors_core.CohorsError.conflict("label already exists in ${proj.prefix}: $name")
+    }
+
+    let id = new_entity_id("lbl")?
+    let payload = cohors_replica.LabelCreatePayload {
+        project_id: proj.id.clone(),
+        name: name.clone(),
+        color: input.color.clone(),
+    }
+    let _ = cohors_replica.record(
+        mut store,
+        cohors_replica.Mutation {
+            kind: "label_create",
+            entity_id: id.clone(),
+            payload_json: std.json.encode(payload),
+        },
+        cohors_replica.Observed.empty(),
+        caller.to_actor("rex"),
+        request_id,
+    )?
+    cohors_core.LabelRow {
+        id,
+        project_id: proj.id,
+        name,
+        color: input.color.clone(),
+    }
+}
+
+/// Finds an existing visible label by name in `project_id`, or creates it if absent.
+priv fn find_or_create_label_id(
+    mut store: cohors_store.Store,
+    caller: CallerContext,
+    project: cohors_core.ProjectRow,
+    label_name: str,
+    request_id: str,
+) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { cohors_core.CohorsError } {
+    let rows = store.query_params(
+        "SELECT id FROM labels WHERE project_id = ? AND lower(name) = lower(?) ORDER BY id ASC",
+        [bsqlite.OwnedVal.text(project.id), bsqlite.OwnedVal.text(label_name)],
+    )?
+    for i in 0..rows.len() {
+        let id = col_str(rows, i, 0)
+        if cohors_replica.is_entity_visible(mut store, id)? {
+            return id
+        }
+    }
+    let created = create_label(
+        mut store,
+        caller,
+        CreateLabelInput { project: project.id.clone(), name: label_name.clone(), color: "#64748b" },
+        request_id,
+    )?
+    created.id
+}
+
+// --- Workspaces ---
+
+/// Ensures a logical workspace row exists for `(workspace_id, host_id)` via
+/// `cohors_replica.record`, even for tasks without active workflow runs.
+pub fn ensure_workspace(
+    mut store: cohors_store.Store,
+    caller: CallerContext,
+    workspace_id: str,
+    host_id: str,
+    repo_id: Option<str>,
+    request_id: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { cohors_core.CohorsError } {
+    let existing = store.query_params(
+        "SELECT id FROM workspaces WHERE id = ?",
+        [bsqlite.OwnedVal.text(workspace_id)],
+    )?
+    if existing.len() > 0 {
+        return
+    }
+    let payload = cohors_replica.WorkspaceUpsertPayload {
+        host_id: host_id.clone(),
+        repo_id: repo_id.clone(),
+        path: .None,
+        t3_project_id: .None,
+        environment_id: .None,
+    }
+    let _ = cohors_replica.record(
+        mut store,
+        cohors_replica.Mutation {
+            kind: "workspace_upsert",
+            entity_id: workspace_id.clone(),
+            payload_json: std.json.encode(payload),
+        },
+        cohors_replica.Observed.empty(),
+        caller.to_actor("rex"),
+        request_id,
+    )?
+}
+
+// --- Comments & Citations ---
+
+/// Scans `body` for `#N` and `#N@origin:counter` citations, recording exact UTF-16 offsets.
+pub fn scan_comment_citations(body: str) -> Vec<ParsedCitationMatch> {
+    let out: Vec<ParsedCitationMatch> = []
+    let utf16_pos: i64 = 0
+    let byte_pos: u64 = 0
+    let prev_word = false
+
+    while byte_pos < body.len() {
+        let dec = std.text.decode_char(body, byte_pos)
+        let ch: u32 = dec.c
+        let ch_utf16: i64 = if ch >= 0x10000 { 2 } else { 1 }
+        if ch == 35 && !prev_word {
+            // Candidate '#' citation at `byte_pos` (UTF-16 `utf16_pos`).
+            let p = byte_pos + dec.len
+            if p < body.len() && body.byte(p) >= '1' && body.byte(p) <= '9' {
+                while p < body.len() && body.byte(p) >= '0' && body.byte(p) <= '9' {
+                    p += 1
+                }
+                let digits_end = p
+                let qualified_end = digits_end
+                // Optional `@origin:counter` suffix.
+                if p < body.len() && body.byte(p) == '@' {
+                    let q = p + 1
+                    while q < body.len() {
+                        let b = body.byte(q)
+                        if is_ascii_word_byte(b) || b == '-' || b == ':' {
+                            q += 1
+                        } else {
+                            break
+                        }
+                    }
+                    if q > p + 1 {
+                        qualified_end = q
+                    }
+                }
+                // Check trailing word boundary.
+                let after_ok = if qualified_end >= body.len() {
+                    true
+                } else {
+                    !is_ascii_word_byte(body.byte(qualified_end))
+                }
+                if after_ok {
+                    let raw_slice: view str = body[byte_pos..qualified_end]
+                    let raw = raw_slice.to_owned()
+                    let parsed = match try cohors_core.parse_citation(raw) {
+                        .Ok(c) => c
+                        .Err(_) => cohors_core.Citation { seq: 0, origin: .None, counter: 0 }
+                    }
+                    if parsed.seq > 0 {
+                        let end_utf16 = utf16_pos + cohors_core.utf16_len(raw).to_i64()
+                        out.push(ParsedCitationMatch {
+                            start_utf16: utf16_pos,
+                            end_utf16,
+                            seq: parsed.seq,
+                            origin: parsed.origin,
+                            counter: parsed.counter,
+                            raw,
+                        })
+                    }
+                }
+            }
+        }
+        prev_word = ch < 128 && is_ascii_word_byte(ch.to_u8())
+        byte_pos += dec.len
+        utf16_pos += ch_utf16
+    }
+    out
+}
+
+/// Resolves a citation (`#seq` or `#seq@origin:counter`) on `task_id` to a permanent `comment_id`.
+/// Refuses ambiguous bare `#seq` when two comments on `task_id` share `seq`, listing alternatives.
+/// Returns `.None` when no comment on `task_id` has that `seq` (e.g., `#99` referencing nothing).
+pub fn resolve_comment_citation(
+    mut store: cohors_store.Store,
+    task_id: str,
+    m: ParsedCitationMatch,
+) -> Option<str>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let rows = store.query_params(
+        "SELECT id FROM comments WHERE task_id = ? AND seq = ? ORDER BY id ASC",
+        [bsqlite.OwnedVal.text(task_id), bsqlite.OwnedVal.Int(m.seq)],
+    )?
+    if rows.len() == 0 {
+        return .None
+    }
+    if m.origin is .Some(target_origin) {
+        for i in 0..rows.len() {
+            let cid = col_str(rows, i, 0)
+            let cr = store.query_params(
+                "SELECT origin, seq FROM change_log WHERE entity_id = ? ORDER BY depth ASC, origin ASC, seq ASC LIMIT 1",
+                [bsqlite.OwnedVal.text(cid)],
+            )?
+            if cr.len() > 0 {
+                let orig = col_str(cr, 0, 0)
+                let cseq = col_i64(cr, 0, 1)
+                if orig == target_origin && cseq == m.counter {
+                    return .Some(cid)
+                }
+            }
+        }
+        fail cohors_core.CohorsError.not_found("comment", m.raw.clone())
+    }
+    if rows.len() == 1 {
+        return .Some(col_str(rows, 0, 0))
+    }
+    let alts: Vec<str> = []
+    for i in 0..rows.len() {
+        let cid = col_str(rows, i, 0)
+        alts.push(cohors_replica.display_comment_citation(mut store, cid)?)
+    }
+    let joined = std.text.join(alts, ", ")
+    fail cohors_core.CohorsError.conflict("ambiguous comment citation ${m.raw}; specify one of: $joined")
+}
+
+/// Loads all comments for `task_id` ordered causally (`change_log.depth, origin, seq`,
+/// with fallback to `created_at, id`), along with their permanent `comment_refs` citations.
+pub fn load_task_comments(
+    mut store: cohors_store.Store,
+    task_id: str,
+) -> Vec<cohors_core.TaskComment>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let rows = store.query_params(
+        """
+        SELECT c.id, c.task_id, c.kind, c.author_name, c.role_name,
+               c.thread_host, c.thread_id, c.body, c.notified_count,
+               c.created_at, c.delivered_at, c.delivered_to, c.delivery_note, c.seq
+          FROM comments c
+          LEFT JOIN change_log cl
+            ON cl.entity_id = c.id AND cl.kind = 'comment_add'
+         WHERE c.task_id = ?
+         ORDER BY COALESCE(cl.depth, 9223372036854775807) ASC,
+                  COALESCE(cl.origin, '') ASC,
+                  COALESCE(cl.seq, 0) ASC,
+                  c.created_at ASC,
+                  c.id ASC
+        """,
+        [bsqlite.OwnedVal.text(task_id)],
+    )?
+
+    let used_seqs: Set<i64> = Set.new()
+    let raw_comments: Vec<cohors_core.CommentRow> = []
+    for i in 0..rows.len() {
+        let seq_opt = col_opt_i64(rows, i, 13)
+        if seq_opt is .Some(s) {
+            let _ = used_seqs.insert(s)
+        }
+        raw_comments.push(cohors_core.CommentRow {
+            id: col_str(rows, i, 0),
+            task_id: col_str(rows, i, 1),
+            kind: col_str(rows, i, 2),
+            author_name: col_str(rows, i, 3),
+            role_name: col_opt_str(rows, i, 4),
+            thread_host: col_opt_str(rows, i, 5),
+            thread_id: col_opt_str(rows, i, 6),
+            body: col_str(rows, i, 7),
+            notified_count: col_i64(rows, i, 8),
+            created_at: col_str(rows, i, 9),
+            delivered_at: col_opt_str(rows, i, 10),
+            delivered_to: col_opt_str(rows, i, 11),
+            delivery_note: col_opt_str(rows, i, 12),
+            seq: seq_opt,
+        })
+    }
+
+    // Build seq lookup by comment_id for populating `CommentCitation.seq`.
+    let seq_by_id: Map<str, i64> = Map.new()
+    let next_seq: i64 = 1
+    let resolved_seqs: Vec<i64> = []
+    for c in raw_comments {
+        let s = match c.seq {
+            .Some(v) => v
+            .None => {
+                while used_seqs.contains(next_seq) {
+                    next_seq += 1
+                }
+                let picked = next_seq
+                let _ = used_seqs.insert(picked)
+                next_seq += 1
+                picked
+            }
+        }
+        seq_by_id.insert(c.id.clone(), s)
+        resolved_seqs.push(s)
+    }
+
+    let out: Vec<cohors_core.TaskComment> = []
+    for i in 0..raw_comments.len() {
+        let c = raw_comments[i].clone()
+        let seq = resolved_seqs[i]
+        let citations: Vec<cohors_core.CommentCitation> = []
+        let ref_rows = store.query_params(
+            "SELECT offset_utf16, cited_id FROM comment_refs WHERE comment_id = ? ORDER BY offset_utf16 ASC",
+            [bsqlite.OwnedVal.text(c.id)],
+        )?
+        let parsed_matches = scan_comment_citations(c.body)
+        for ri in 0..ref_rows.len() {
+            let offset = col_i64(ref_rows, ri, 0)
+            let cited_id = col_str(ref_rows, ri, 1)
+            let cited_seq = seq_by_id.lookup(cited_id) ?? 0
+            let end_utf16 = offset + 2
+            for pm in parsed_matches {
+                if pm.start_utf16 == offset {
+                    end_utf16 = pm.end_utf16
+                    break
+                }
+            }
+            citations.push(cohors_core.CommentCitation {
+                comment_id: c.id.clone(),
+                start: offset,
+                end: end_utf16,
+                cited_id,
+                seq: cited_seq,
+            })
+        }
+        out.push(cohors_core.TaskComment { comment: c, seq, citations })
+    }
+    out
+}
+
+/// Adds a comment to `key` via `cohors_replica.record`.
+/// - Enforces agent identity (non-owners / agent shells cannot post `kind=user`).
+/// - Resolves `key` to permanent `task_id` (refuses ambiguous bare keys).
+/// - Assigns locally increasing display `seq`.
+/// - Resolves `#N` / `#N@origin:counter` citations to permanent `cited_id` before committing.
+/// - Records host-routed `handoff_notice_add` when an agent comment reports
+///   `Outcome: blocked | needs decision` or mentions `@coordinator` / `@dux`.
+pub fn add_comment(
+    mut store: cohors_store.Store,
+    caller: CallerContext,
+    key: str,
+    input: AddCommentInput,
+    request_id: str,
+) -> cohors_core.TaskComment
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { cohors_core.CohorsError } {
+    let body = input.body.trim()
+    if body.len() == 0 {
+        fail cohors_core.CohorsError.invalid_input("comment body must be non-empty")
+    }
+
+    // Enforce identity rules.
+    let (kind_str, author_name) = if input.check_env_identity {
+        let ident = comment_identity(input.kind, input.author)?
+        (ident.kind.as_str(), ident.author)
+    } else {
+        let k_enum = match input.kind {
+            .Some(k) => cohors_core.CommentKind.parse(k)?
+            .None => if caller.is_owner { cohors_core.CommentKind.User } else { cohors_core.CommentKind.Agent }
+        }
+        if !caller.is_owner && k_enum == cohors_core.CommentKind.User {
+            fail cohors_core.CohorsError.guard_denied(
+                "Agents cannot post kind=user comments: those are delivered to the dux as the rex's own words.",
+            )
+        }
+        let author = match input.author {
+            .Some(a) => a.clone()
+            .None => if caller.is_owner {
+                "owner"
+            } else {
+                let short = match caller.thread_id {
+                    .Some(t) => " ${prefix_slice(t, 8)}"
+                    .None => ""
+                }
+                "agent$short"
+            }
+        }
+        (k_enum.as_str(), author)
+    }
+
+    let task_id = cohors_replica.resolve_task_key(mut store, key)?
+    if !cohors_replica.is_entity_visible(mut store, task_id)? {
+        fail cohors_core.CohorsError.conflict("cannot comment on tombstoned task $key")
+    }
+
+    let task_home = task_home_id(mut store, task_id)?
+    let display_key = cohors_replica.display_task_key(mut store, task_id)?
+
+    // Assign locally increasing display seq.
+    let max_seq = store.query_params(
+        "SELECT COALESCE(MAX(seq), 0) FROM comments WHERE task_id = ?",
+        [bsqlite.OwnedVal.text(task_id)],
+    )?
+    let next_seq = col_i64(max_seq, 0, 0) + 1
+
+    // Resolve all #N citations to permanent comment IDs BEFORE committing.
+    let matches = scan_comment_citations(body)
+    let citation_payloads: Vec<cohors_replica.CitationRefPayload> = []
+    for m in matches {
+        if resolve_comment_citation(mut store, task_id, m)? is .Some(cited_id) {
+            citation_payloads.push(cohors_replica.CitationRefPayload {
+                offset_utf16: m.start_utf16,
+                cited_id,
+            })
+        }
+    }
+
+    let comment_id = new_entity_id("cmt")?
+    let now = now_rfc3339()
+    let thread_host: Option<str> = match caller.thread_id {
+        .Some(_) => .Some(caller.host_id.clone())
+        .None => .None
+    }
+    let payload = cohors_replica.CommentAddPayload {
+        task_id: task_id.clone(),
+        kind: kind_str.clone(),
+        author_name: author_name.clone(),
+        role_name: input.role_name.clone(),
+        thread_host,
+        thread_id: caller.thread_id.clone(),
+        body: body.clone(),
+        created_at: now.clone(),
+        seq: .Some(next_seq),
+        citations: citation_payloads,
+    }
+    let _ = cohors_replica.record(
+        mut store,
+        cohors_replica.Mutation {
+            kind: "comment_add",
+            entity_id: comment_id.clone(),
+            payload_json: std.json.encode(payload),
+        },
+        cohors_replica.Observed.empty(),
+        caller.to_actor("rex"),
+        request_id,
+    )?
+
+    // Host-routed handoff notice for agent reports / @coordinator / @dux mentions.
+    if kind_str == "agent" && caller.host_id == task_home {
+        let is_self_dux = is_caller_local_dux(mut store, caller)?
+        if !is_self_dux {
+            let event_opt: Option<str> = match stopped_outcome(body) {
+                .Some(outcome) => .Some("reported \"Outcome: $outcome\"")
+                .None => if mentions_dux(body) {
+                    .Some("comment #$next_seq mentioned @dux")
+                } else {
+                    .None
+                }
+            }
+            if event_opt is .Some(event) {
+                let notice_id = new_entity_id("hnd")?
+                let msg = handoff_envelope(HandoffInfo {
+                    task_key: display_key.clone(),
+                    event: event.clone(),
+                    by: author_name.clone(),
+                    at: now.clone(),
+                })
+                let hp = cohors_replica.HandoffNoticeAddPayload {
+                    task_id: task_id.clone(),
+                    event,
+                    author_name: author_name.clone(),
+                    message: msg,
+                    created_at: now.clone(),
+                }
+                let _ = cohors_replica.record(
+                    mut store,
+                    cohors_replica.Mutation {
+                        kind: "handoff_notice_add",
+                        entity_id: notice_id,
+                        payload_json: std.json.encode(hp),
+                    },
+                    cohors_replica.Observed.empty(),
+                    caller.to_actor("rex"),
+                    "${request_id}:handoff",
+                )?
+            }
+        }
+    }
+
+    let loaded = load_task_comments(mut store, task_id)?
+    for c in loaded {
+        if c.comment.id == comment_id {
+            return c.clone()
+        }
+    }
+    fail cohors_core.CohorsError.storage("comment $comment_id missing after commit")
+}
+
+// --- Tasks ---
+
+priv fn task_home_id(mut store: cohors_store.Store, task_id: str) -> str
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let rows = store.query_params(
+        "SELECT home_id FROM tasks WHERE id = ?",
+        [bsqlite.OwnedVal.text(task_id)],
+    )?
+    if rows.len() == 0 {
+        fail cohors_core.CohorsError.not_found("task", task_id.clone())
+    }
+    col_str(rows, 0, 0)
+}
+
+/// Builds a `TaskSummary` for one task ID.
+pub fn task_summary_by_id(mut store: cohors_store.Store, task_id: str) -> cohors_core.TaskSummary
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let rows = store.query_params(
+        """
+        SELECT t.id, t.project_id, t.number, t.title, t.description, t.status,
+               t.priority, t.due_date, t.parent_task_id, t.created_at, t.updated_at,
+               p.prefix, p.name
+          FROM tasks t
+          JOIN projects p ON p.id = t.project_id
+         WHERE t.id = ?
+        """,
+        [bsqlite.OwnedVal.text(task_id)],
+    )?
+    if rows.len() == 0 {
+        fail cohors_core.CohorsError.not_found("task", task_id.clone())
+    }
+    let key = cohors_replica.display_task_key(mut store, task_id)?
+    let lbl_rows = store.query_params(
+        """
+        SELECT l.id, l.name
+          FROM task_labels tl
+          JOIN labels l ON l.id = tl.label_id
+         WHERE tl.task_id = ?
+         ORDER BY l.name ASC
+        """,
+        [bsqlite.OwnedVal.text(task_id)],
+    )?
+    let labels: Vec<str> = []
+    for li in 0..lbl_rows.len() {
+        let lid = col_str(lbl_rows, li, 0)
+        if cohors_replica.is_entity_visible(mut store, lid)? {
+            labels.push(col_str(lbl_rows, li, 1))
+        }
+    }
+    let comments = load_task_comments(mut store, task_id)?
+    let rigor = parse_rigor_from_comments(comments)
+    let att_cnt_rows = store.query_params(
+        "SELECT count(*) FROM attachments WHERE task_id = ?",
+        [bsqlite.OwnedVal.text(task_id)],
+    )?
+    let att_cnt = col_i64(att_cnt_rows, 0, 0)
+
+    cohors_core.TaskSummary {
+        key,
+        id: col_str(rows, 0, 0),
+        project: col_str(rows, 0, 11),
+        project_name: col_str(rows, 0, 12),
+        number: col_i64(rows, 0, 2),
+        title: col_str(rows, 0, 3),
+        description: col_str(rows, 0, 4),
+        status: col_str(rows, 0, 5),
+        priority: col_str(rows, 0, 6),
+        due_date: col_opt_str(rows, 0, 7),
+        parent_task_id: col_opt_str(rows, 0, 8),
+        labels,
+        comment_count: comments.len().to_i64(),
+        attachment_count: att_cnt,
+        rigor,
+        created_at: col_str(rows, 0, 9),
+        updated_at: col_str(rows, 0, 10),
+    }
+}
+
+/// Lists visible tasks matching `filters`, in exact board sort order:
+/// `p.prefix`, status (`in_progress`, `in_review`, `todo`, `backlog`, `done`, `canceled`),
+/// `t.position`, `t.number`.
+pub fn list_tasks(
+    mut store: cohors_store.Store,
+    filters: cohors_core.ListFilters,
+) -> Vec<cohors_core.TaskSummary>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let where_clauses: Vec<str> = []
+    let params: Vec<bsqlite.OwnedVal> = []
+
+    if filters.project is .Some(proj) {
+        where_clauses.push("upper(p.prefix) = upper(?)")
+        params.push(bsqlite.OwnedVal.text(proj))
+    }
+    if filters.statuses.len() > 0 {
+        let qs: Vec<str> = []
+        for s in filters.statuses {
+            qs.push("?")
+            params.push(bsqlite.OwnedVal.text(s))
+        }
+        let in_list = std.text.join(qs, ", ")
+        where_clauses.push("t.status IN ($in_list)")
+    }
+    if filters.priority is .Some(prio) {
+        where_clauses.push("t.priority = ?")
+        params.push(bsqlite.OwnedVal.text(prio))
+    }
+    if filters.label is .Some(lbl) {
+        where_clauses.push(
+            "EXISTS (SELECT 1 FROM task_labels tl JOIN labels l ON l.id = tl.label_id WHERE tl.task_id = t.id AND lower(l.name) = lower(?))",
+        )
+        params.push(bsqlite.OwnedVal.text(lbl))
+    }
+    if filters.search is .Some(q) {
+        where_clauses.push("(t.title LIKE ? OR t.description LIKE ?)")
+        let pattern = "%$q%"
+        params.push(bsqlite.OwnedVal.text(pattern))
+        params.push(bsqlite.OwnedVal.text(pattern))
+    }
+
+    let where_sql = if where_clauses.len() > 0 {
+        "WHERE ${std.text.join(where_clauses, " AND ")}"
+    } else {
+        ""
+    }
+    let sql = """
+        SELECT t.id
+          FROM tasks t
+          JOIN projects p ON p.id = t.project_id
+         $where_sql
+         ORDER BY p.prefix ASC,
+                  CASE t.status
+                    WHEN 'in_progress' THEN 0
+                    WHEN 'in_review' THEN 1
+                    WHEN 'todo' THEN 2
+                    WHEN 'backlog' THEN 3
+                    WHEN 'done' THEN 4
+                    ELSE 5
+                  END ASC,
+                  t.position ASC,
+                  t.number ASC,
+                  t.id ASC
+        """
+    let rows = store.query_params(sql, params.view_of())?
+    let max_out: u64 = if filters.all {
+        std.u64.MAX
+    } else {
+        let raw = filters.limit ?? 100
+        let clamped = if raw < 1 { 1 } else if raw > 500 { 500 } else { raw }
+        clamped.to_u64()
+    }
+    let out: Vec<cohors_core.TaskSummary> = []
+    for i in 0..rows.len() {
+        if out.len() >= max_out {
+            break
+        }
+        let tid = col_str(rows, i, 0)
+        if !cohors_replica.is_entity_visible(mut store, tid)? {
+            continue
+        }
+        out.push(task_summary_by_id(mut store, tid)?)
+    }
+    out
+}
+
+/// Returns the full `ShowTask` view for `key` (supports `HOM-1` and `HOM-1@origin:seq`).
+/// Refuses ambiguous bare keys with qualified alternatives.
+pub fn show_task(mut store: cohors_store.Store, key: str) -> cohors_core.ShowTask
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let task_id = cohors_replica.resolve_task_key(mut store, key)?
+    if !cohors_replica.is_entity_visible(mut store, task_id)? {
+        fail cohors_core.CohorsError.conflict("task $key is tombstoned/hidden; restore it first")
+    }
+    let summary = task_summary_by_id(mut store, task_id)?
+    let comments = load_task_comments(mut store, task_id)?
+
+    let att_rows = store.query_params(
+        """
+        SELECT id, task_id, comment_id, file_name, mime, size_bytes, digest, blob_path, is_image, created_at
+          FROM attachments
+         WHERE task_id = ?
+         ORDER BY created_at ASC, id ASC
+        """,
+        [bsqlite.OwnedVal.text(task_id)],
+    )?
+    let attachments: Vec<cohors_core.AttachmentRow> = []
+    for i in 0..att_rows.len() {
+        attachments.push(cohors_core.AttachmentRow {
+            id: col_str(att_rows, i, 0),
+            task_id: col_opt_str(att_rows, i, 1),
+            comment_id: col_opt_str(att_rows, i, 2),
+            file_name: col_str(att_rows, i, 3),
+            mime: col_str(att_rows, i, 4),
+            size_bytes: col_i64(att_rows, i, 5),
+            digest: col_str(att_rows, i, 6),
+            blob_path: col_str(att_rows, i, 7),
+            is_image: col_i64(att_rows, i, 8),
+            created_at: col_str(att_rows, i, 9),
+        })
+    }
+
+    let sub_rows = store.query_params(
+        "SELECT id FROM tasks WHERE parent_task_id = ? ORDER BY position ASC, number ASC, id ASC",
+        [bsqlite.OwnedVal.text(task_id)],
+    )?
+    let subtasks: Vec<cohors_core.TaskSummary> = []
+    for i in 0..sub_rows.len() {
+        let sid = col_str(sub_rows, i, 0)
+        if cohors_replica.is_entity_visible(mut store, sid)? {
+            subtasks.push(task_summary_by_id(mut store, sid)?)
+        }
+    }
+
+    cohors_core.ShowTask { summary, comments, attachments, subtasks }
+}
+
+/// Computes per-project and total counts across all visible tasks.
+pub fn counts(mut store: cohors_store.Store) -> CountsSummary
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let projs = list_projects(mut store)?
+    let by_prefix: Map<str, StatusCounts> = Map.new()
+    let prefix_order: Vec<str> = []
+    for p in projs {
+        if !by_prefix.contains(p.prefix) {
+            by_prefix.insert(p.prefix.clone(), StatusCounts {})
+            prefix_order.push(p.prefix.clone())
+        }
+    }
+    let total = StatusCounts {}
+    let rows = store.query(
+        """
+        SELECT t.id, p.prefix, t.status
+          FROM tasks t
+          JOIN projects p ON p.id = t.project_id
+        """,
+    )?
+    for i in 0..rows.len() {
+        let tid = col_str(rows, i, 0)
+        if !cohors_replica.is_entity_visible(mut store, tid)? {
+            continue
+        }
+        let prefix = col_str(rows, i, 1)
+        let status = col_str(rows, i, 2)
+        if !by_prefix.contains(prefix) {
+            by_prefix.insert(prefix.clone(), StatusCounts {})
+            prefix_order.push(prefix.clone())
+        }
+        let cur = by_prefix.lookup(prefix) ?? StatusCounts {}
+        let next_proj = bump_status_count(cur, status)
+        by_prefix.insert(prefix, next_proj)
+        total = bump_status_count(total, status)
+    }
+
+    let projects_out: Vec<ProjectCounts> = []
+    for prefix in prefix_order {
+        let c = by_prefix.lookup(prefix) ?? StatusCounts {}
+        projects_out.push(ProjectCounts { prefix: prefix.clone(), counts: c })
+    }
+    CountsSummary { projects: projects_out, total }
+}
+
+priv fn bump_status_count(c: StatusCounts, status: str) -> StatusCounts {
+    let out = c
+    if status == "backlog" { out.backlog += 1 }
+    else if status == "todo" { out.todo += 1 }
+    else if status == "in_progress" { out.in_progress += 1 }
+    else if status == "in_review" { out.in_review += 1 }
+    else if status == "done" { out.done += 1 }
+    else if status == "canceled" { out.canceled += 1 }
+    out
+}
+
+/// Creates a task via `cohors_replica.record`.
+/// - Monotonically allocates `number` (never reuses numbers of tombstoned tasks).
+/// - Resolves `parent` key to permanent `parent_task_id` before committing.
+/// - Ensures a logical workspace row and records `home_id`.
+pub fn create_task(
+    mut store: cohors_store.Store,
+    caller: CallerContext,
+    input: CreateTaskInput,
+    request_id: str,
+) -> cohors_core.TaskSummary
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { cohors_core.CohorsError } {
+    let title = input.title.trim()
+    if title.len() == 0 {
+        fail cohors_core.CohorsError.invalid_input("task title must be non-empty")
+    }
+    let _ = cohors_core.TaskStatus.parse(input.status)?
+    let _ = cohors_core.TaskPriority.parse(input.priority)?
+    let proj = resolve_project(mut store, input.project)?
+
+    // Resolve optional parent task key to permanent ID before committing.
+    let parent_task_id: Option<str> = match input.parent {
+        .Some(pk) => .Some(cohors_replica.resolve_task_key(mut store, pk)?)
+        .None => .None
+    }
+
+    // Never reuse task numbers: max(project.next_task_number, max(existing tasks) + 1).
+    let max_num_rows = store.query_params(
+        "SELECT COALESCE(MAX(number), 0) FROM tasks WHERE project_id = ?",
+        [bsqlite.OwnedVal.text(proj.id)],
+    )?
+    let max_existing = col_i64(max_num_rows, 0, 0)
+    let number = if proj.next_task_number > max_existing {
+        proj.next_task_number
+    } else {
+        max_existing + 1
+    }
+
+    let home_id = match input.home_id {
+        .Some(h) => h.clone()
+        .None => caller.host_id.clone()
+    }
+    let workspace_id = match input.workspace_id {
+        .Some(w) => w.clone()
+        .None => "ws:$home_id:${proj.prefix}"
+    }
+    ensure_workspace(mut store, caller, workspace_id, home_id, input.repo_id, "${request_id}:ws")?
+
+    let task_id = new_entity_id("tsk")?
+    let now = now_rfc3339()
+    let payload = cohors_replica.TaskCreatePayload {
+        project_id: proj.id.clone(),
+        home_id,
+        workspace_id,
+        number,
+        title,
+        description: input.description.clone(),
+        status: input.status.clone(),
+        priority: input.priority.clone(),
+        due_date: input.due_date.clone(),
+        parent_task_id,
+        position: number.to_f64() * 1000.0,
+        created_at: now.clone(),
+        updated_at: now,
+    }
+    let _ = cohors_replica.record(
+        mut store,
+        cohors_replica.Mutation {
+            kind: "task_create",
+            entity_id: task_id.clone(),
+            payload_json: std.json.encode(payload),
+        },
+        cohors_replica.Observed.empty(),
+        caller.to_actor("rex"),
+        request_id,
+    )?
+
+    for i in 0..input.labels.len() {
+        let lbl_name = input.labels[i].trim()
+        if lbl_name.len() == 0 {
+            continue
+        }
+        let lid = find_or_create_label_id(mut store, caller, proj, lbl_name, "${request_id}:mk_lbl_$i")?
+        let lp = cohors_replica.TaskLabelPayload { task_id: task_id.clone(), label_id: lid }
+        let _ = cohors_replica.record(
+            mut store,
+            cohors_replica.Mutation {
+                kind: "task_label_add",
+                entity_id: task_id.clone(),
+                payload_json: std.json.encode(lp),
+            },
+            cohors_replica.Observed.empty(),
+            caller.to_actor("rex"),
+            "${request_id}:lbl_$i",
+        )?
+    }
+
+    task_summary_by_id(mut store, task_id)?
+}
+
+/// Updates a task via `cohors_replica.record`.
+/// - Resolves `key` to permanent `task_id` (refuses ambiguous bare keys even with `force: true`).
+/// - Enforces `check_status_guard` unconditionally (CLI & HTTP).
+/// - When `force: true` bypasses `Spec:`/`Contract:`, records a `[guard bypass]` system comment.
+/// - Never bypasses `done`-requires-dux or unresolved conflicts.
+/// - Issues host-routed `handoff_notice_add` on `in_review` only when `caller.host_id == task.home_id`.
+pub fn update_task(
+    mut store: cohors_store.Store,
+    caller: CallerContext,
+    key: str,
+    input: UpdateTaskInput,
+    request_id: str,
+) -> cohors_core.TaskSummary
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { cohors_core.CohorsError } {
+    // Always refuse ambiguous bare keys even under --force.
+    let task_id = cohors_replica.resolve_task_key(mut store, key)?
+    let display_key = cohors_replica.display_task_key(mut store, task_id)?
+    let home_id = task_home_id(mut store, task_id)?
+
+    if input.status is .Some(new_status) {
+        let _ = cohors_core.TaskStatus.parse(new_status)?
+        let comments = load_task_comments(mut store, task_id)?
+        let guard = check_status_guard(
+            mut store,
+            task_id,
+            display_key,
+            new_status,
+            comments,
+            caller,
+            input.force,
+        )?
+        if !guard.allowed {
+            fail cohors_core.CohorsError.guard_denied(guard.reason ?? "status transition denied")
+        }
+        if guard.bypassed {
+            let bypass_body = format_guard_bypass_comment(
+                display_key,
+                new_status,
+                guard.reason ?? "forced status change",
+            )
+            let max_seq_rows = store.query_params(
+                "SELECT COALESCE(MAX(seq), 0) FROM comments WHERE task_id = ?",
+                [bsqlite.OwnedVal.text(task_id)],
+            )?
+            let next_seq = col_i64(max_seq_rows, 0, 0) + 1
+            let bypass_id = new_entity_id("cmt")?
+            let now_bp = now_rfc3339()
+            let cp = cohors_replica.CommentAddPayload {
+                task_id: task_id.clone(),
+                kind: "system",
+                author_name: "cohors",
+                role_name: .None,
+                thread_host: .None,
+                thread_id: caller.thread_id.clone(),
+                body: bypass_body,
+                created_at: now_bp,
+                seq: .Some(next_seq),
+                citations: [],
+            }
+            let _ = cohors_replica.record(
+                mut store,
+                cohors_replica.Mutation {
+                    kind: "comment_add",
+                    entity_id: bypass_id,
+                    payload_json: std.json.encode(cp),
+                },
+                cohors_replica.Observed.empty(),
+                caller.to_actor("rex"),
+                "${request_id}:bypass",
+            )?
+        }
+    }
+
+    if input.priority is .Some(prio) {
+        let _ = cohors_core.TaskPriority.parse(prio)?
+    }
+
+    let parent_task_id: Option<str> = match input.parent {
+        .Some(pk) => .Some(cohors_replica.resolve_task_key(mut store, pk)?)
+        .None => .None
+    }
+
+    let has_field_update = input.title is .Some(_)
+        || input.description is .Some(_)
+        || input.status is .Some(_)
+        || input.priority is .Some(_)
+        || input.due_date is .Some(_)
+        || input.clear_due_date
+        || parent_task_id is .Some(_)
+        || input.clear_parent
+        || input.position is .Some(_)
+
+    let now = now_rfc3339()
+    if has_field_update {
+        let payload = cohors_replica.TaskUpdatePayload {
+            title: input.title.clone(),
+            description: input.description.clone(),
+            status: input.status.clone(),
+            priority: input.priority.clone(),
+            due_date: input.due_date.clone(),
+            clear_due_date: input.clear_due_date,
+            parent_task_id,
+            clear_parent: input.clear_parent,
+            position: input.position,
+            updated_at: now.clone(),
+        }
+        let _ = cohors_replica.record(
+            mut store,
+            cohors_replica.Mutation {
+                kind: "task_update",
+                entity_id: task_id.clone(),
+                payload_json: std.json.encode(payload),
+            },
+            input.observed,
+            caller.to_actor("rex"),
+            request_id,
+        )?
+    }
+
+    // Apply label additions & removals.
+    if input.add_labels.len() > 0 || input.remove_labels.len() > 0 {
+        let proj_rows = store.query_params(
+            "SELECT project_id FROM tasks WHERE id = ?",
+            [bsqlite.OwnedVal.text(task_id)],
+        )?
+        let proj_id = col_str(proj_rows, 0, 0)
+        let proj = resolve_project(mut store, proj_id)?
+
+        for i in 0..input.add_labels.len() {
+            let lbl_name = input.add_labels[i].trim()
+            if lbl_name.len() == 0 { continue }
+            let lid = find_or_create_label_id(mut store, caller, proj, lbl_name, "${request_id}:add_mk_$i")?
+            let lp = cohors_replica.TaskLabelPayload { task_id: task_id.clone(), label_id: lid }
+            let _ = cohors_replica.record(
+                mut store,
+                cohors_replica.Mutation {
+                    kind: "task_label_add",
+                    entity_id: task_id.clone(),
+                    payload_json: std.json.encode(lp),
+                },
+                cohors_replica.Observed.empty(),
+                caller.to_actor("rex"),
+                "${request_id}:add_lbl_$i",
+            )?
+        }
+        for i in 0..input.remove_labels.len() {
+            let lbl_name = input.remove_labels[i].trim()
+            if lbl_name.len() == 0 { continue }
+            let lrows = store.query_params(
+                "SELECT id FROM labels WHERE project_id = ? AND lower(name) = lower(?)",
+                [bsqlite.OwnedVal.text(proj.id), bsqlite.OwnedVal.text(lbl_name)],
+            )?
+            for j in 0..lrows.len() {
+                let lid = col_str(lrows, j, 0)
+                let lp = cohors_replica.TaskLabelPayload { task_id: task_id.clone(), label_id: lid }
+                let _ = cohors_replica.record(
+                    mut store,
+                    cohors_replica.Mutation {
+                        kind: "task_label_remove",
+                        entity_id: task_id.clone(),
+                        payload_json: std.json.encode(lp),
+                    },
+                    cohors_replica.Observed.empty(),
+                    caller.to_actor("rex"),
+                    "${request_id}:rm_lbl_${i}_$j",
+                )?
+            }
+        }
+    }
+
+    // Host-routed handoff notice when moving to `in_review` on the task's home host.
+    if input.status is .Some(st) {
+        if st == "in_review" && caller.host_id == home_id {
+            let is_self_dux = is_caller_local_dux(mut store, caller)?
+            if !is_self_dux {
+                let notice_id = new_entity_id("hnd")?
+                let by = if caller.is_owner { "owner" } else { caller.actor_node.clone() }
+                let msg = handoff_envelope(HandoffInfo {
+                    task_key: display_key.clone(),
+                    event: "moved to in_review",
+                    by: by.clone(),
+                    at: now.clone(),
+                })
+                let hp = cohors_replica.HandoffNoticeAddPayload {
+                    task_id: task_id.clone(),
+                    event: "moved to in_review",
+                    author_name: by,
+                    message: msg,
+                    created_at: now,
+                }
+                let _ = cohors_replica.record(
+                    mut store,
+                    cohors_replica.Mutation {
+                        kind: "handoff_notice_add",
+                        entity_id: notice_id,
+                        payload_json: std.json.encode(hp),
+                    },
+                    cohors_replica.Observed.empty(),
+                    caller.to_actor("rex"),
+                    "${request_id}:handoff",
+                )?
+            }
+        }
+    }
+
+    task_summary_by_id(mut store, task_id)?
+}
+
+/// Tombstones a task via `cohors_replica.record`.
+pub fn delete_task(
+    mut store: cohors_store.Store,
+    caller: CallerContext,
+    key: str,
+    reason: Option<str>,
+    request_id: str,
+) -> cohors_replica.RecordResult
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    let task_id = cohors_replica.resolve_task_key(mut store, key)?
+    let payload = cohors_replica.LifecyclePayload { expected_heads: [], reason: reason.clone() }
+    cohors_replica.record(
+        mut store,
+        cohors_replica.Mutation {
+            kind: "task_delete",
+            entity_id: task_id,
+            payload_json: std.json.encode(payload),
+        },
+        cohors_replica.Observed.empty(),
+        caller.to_actor("rex"),
+        request_id,
+    )?
+}
+
+/// Restores a tombstoned task given the exact lifecycle `heads` displayed to the user.
+pub fn restore_task(
+    mut store: cohors_store.Store,
+    caller: CallerContext,
+    task_id: str,
+    heads: Vec<cohors_replica.ChangeId>,
+    reason: Option<str>,
+    request_id: str,
+) -> cohors_replica.RecordResult
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    cohors_replica.resolve_lifecycle(
+        mut store,
+        "task",
+        task_id,
+        false,
+        heads,
+        reason,
+        caller.to_actor("rex"),
+        request_id,
+    )?
+}
+
+/// Confirms deletion of a tombstoned/conflicted task given the exact lifecycle `heads`.
+pub fn confirm_delete_task(
+    mut store: cohors_store.Store,
+    caller: CallerContext,
+    task_id: str,
+    heads: Vec<cohors_replica.ChangeId>,
+    reason: Option<str>,
+    request_id: str,
+) -> cohors_replica.RecordResult
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    cohors_replica.resolve_lifecycle(
+        mut store,
+        "task",
+        task_id,
+        true,
+        heads,
+        reason,
+        caller.to_actor("rex"),
+        request_id,
+    )?
+}
+
+// --- Conflicts ---
+
+/// Lists all unresolved conflicts across the replica.
+pub fn list_conflicts(mut store: cohors_store.Store) -> Vec<cohors_replica.FieldConflict>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    cohors_replica.conflicts(mut store)?
+}
+
+/// Resolves a field conflict referencing all displayed heads.
+pub fn resolve_conflict(
+    mut store: cohors_store.Store,
+    caller: CallerContext,
+    entity_kind: str,
+    entity_id: str,
+    field: str,
+    heads: Vec<cohors_replica.ChangeId>,
+    choice_json: str,
+    request_id: str,
+) -> cohors_replica.RecordResult
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    cohors_replica.resolve(
+        mut store,
+        entity_kind,
+        entity_id,
+        field,
+        heads,
+        choice_json,
+        caller.to_actor("rex"),
+        request_id,
+    )?
+}
+
+// --- Attachments ---
+
+/// Infers a MIME type from a filename extension.
+pub fn infer_mime(file_name: str) -> str {
+    let lower = ascii_to_lower(file_name)
+    if lower.ends_with(".png") { return "image/png" }
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { return "image/jpeg" }
+    if lower.ends_with(".gif") { return "image/gif" }
+    if lower.ends_with(".webp") { return "image/webp" }
+    if lower.ends_with(".svg") { return "image/svg+xml" }
+    if lower.ends_with(".pdf") { return "application/pdf" }
+    if lower.ends_with(".json") { return "application/json" }
+    if lower.ends_with(".md") || lower.ends_with(".txt") { return "text/plain" }
+    "application/octet-stream"
+}
+
+/// Stages attachment bytes by SHA-256 digest and validates size BEFORE recording
+/// the replicated `attachment_add` metadata.
+pub fn attach_file(
+    mut store: cohors_store.Store,
+    caller: CallerContext,
+    input: AttachFileInput,
+    request_id: str,
+) -> cohors_core.AttachmentRow
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { cohors_core.CohorsError } {
+    let file_name = input.file_name.trim()
+    if file_name.len() == 0 {
+        fail cohors_core.CohorsError.invalid_input("attachment file_name must be non-empty")
+    }
+    let has_task = input.task_key is .Some(_)
+    let has_comment = input.comment_id is .Some(_)
+    if has_task == has_comment {
+        fail cohors_core.CohorsError.invalid_input("attach_file requires exactly one of task_key or comment_id")
+    }
+    let size_u64 = input.bytes.len()
+    if size_u64 > cohors_replica.MAX_BLOB_BYTES {
+        fail cohors_core.CohorsError.invalid_input("attachment size exceeds maximum ($size_u64 bytes)")
+    }
+    let size_bytes = size_u64.to_i64()
+
+    let task_id: Option<str> = match input.task_key {
+        .Some(tk) => {
+            let tid = cohors_replica.resolve_task_key(mut store, tk)?
+            if !cohors_replica.is_entity_visible(mut store, tid)? {
+                fail cohors_core.CohorsError.conflict("cannot attach file to tombstoned task $tk")
+            }
+            .Some(tid)
+        }
+        .None => .None
+    }
+    if input.comment_id is .Some(cid) {
+        let crow = store.query_params(
+            "SELECT id FROM comments WHERE id = ?",
+            [bsqlite.OwnedVal.text(cid)],
+        )?
+        if crow.len() == 0 {
+            fail cohors_core.CohorsError.not_found("comment", cid.clone())
+        }
+    }
+
+    // 1. Stage by digest and verify size/SHA-256 BEFORE recording metadata.
+    let digest = cohors_replica.sha256_hex(input.bytes.view_of())
+    let _ = cohors_replica.accept_chunk(mut store, digest, size_bytes, 0, input.bytes.view_of())?
+    let final_path = cohors_replica.final_blob_path(store.path, digest)?
+
+    // 2. Record replicated attachment metadata.
+    let mime = match input.mime {
+        .Some(m) => m.clone()
+        .None => infer_mime(file_name)
+    }
+    let is_image: i64 = if mime.starts_with("image/") { 1 } else { 0 }
+    let att_id = new_entity_id("att")?
+    let now = now_rfc3339()
+    let payload = cohors_replica.AttachmentAddPayload {
+        task_id: task_id.clone(),
+        comment_id: input.comment_id.clone(),
+        file_name: file_name.clone(),
+        mime: mime.clone(),
+        size_bytes,
+        digest: digest.clone(),
+        is_image,
+        created_at: now.clone(),
+    }
+    let _ = cohors_replica.record(
+        mut store,
+        cohors_replica.Mutation {
+            kind: "attachment_add",
+            entity_id: att_id.clone(),
+            payload_json: std.json.encode(payload),
+        },
+        cohors_replica.Observed.empty(),
+        caller.to_actor("rex"),
+        request_id,
+    )?
+
+    cohors_core.AttachmentRow {
+        id: att_id,
+        task_id,
+        comment_id: input.comment_id.clone(),
+        file_name,
+        mime,
+        size_bytes,
+        digest,
+        blob_path: final_path,
+        is_image,
+        created_at: now,
+    }
+}
+
+// --- Per-comment read receipts ---
+
+/// Marks ONLY the `visible_comment_ids` actually rendered for `task_id` as read.
+/// Comments arriving after render (not in `visible_comment_ids`) remain unread.
+pub fn mark_task_read(
+    mut store: cohors_store.Store,
+    caller: CallerContext,
+    task_id: str,
+    visible_comment_ids: Vec<str>,
+    request_id_prefix: str,
+) -> u64
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    let marked: u64 = 0
+    for i in 0..visible_comment_ids.len() {
+        let cid = visible_comment_ids[i].clone()
+        // Verify comment belongs to task_id and isn't already marked read.
+        let check = store.query_params(
+            """
+            SELECT c.id
+              FROM comments c
+              LEFT JOIN read_comments rc ON rc.comment_id = c.id
+             WHERE c.id = ? AND c.task_id = ? AND rc.comment_id IS NULL
+            """,
+            [bsqlite.OwnedVal.text(cid), bsqlite.OwnedVal.text(task_id)],
+        )?
+        if check.len() == 0 {
+            continue
+        }
+        let payload = cohors_replica.CommentReadPayload { comment_id: cid.clone() }
+        let _ = cohors_replica.record(
+            mut store,
+            cohors_replica.Mutation {
+                kind: "comment_read",
+                entity_id: cid,
+                payload_json: std.json.encode(payload),
+            },
+            cohors_replica.Observed.empty(),
+            caller.to_actor("rex"),
+            "${request_id_prefix}:$i",
+        )?
+        marked += 1
+    }
+    marked
+}
+
+/// Returns unread comment counts keyed by `task_id` for all visible tasks.
+pub fn unread_counts(mut store: cohors_store.Store) -> Map<str, u64>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let rows = store.query(
+        """
+        SELECT c.task_id, count(*)
+          FROM comments c
+          LEFT JOIN read_comments rc ON rc.comment_id = c.id
+         WHERE rc.comment_id IS NULL
+         GROUP BY c.task_id
+        """,
+    )?
+    let out: Map<str, u64> = Map.new()
+    for i in 0..rows.len() {
+        let tid = col_str(rows, i, 0)
+        let cnt = col_i64(rows, i, 1)
+        if cnt > 0 && cohors_replica.is_entity_visible(mut store, tid)? {
+            out.insert(tid, cnt.to_u64())
+        }
+    }
+    out
+}

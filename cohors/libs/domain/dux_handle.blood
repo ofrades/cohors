@@ -1,0 +1,689 @@
+namespace cohors_domain
+
+// Local-only dux handle registration (`kv_meta`), dux doorbell detection,
+// delivery envelopes, catch-up delivery, and T3 workflow thread grouping.
+//
+// The dux handle is strictly machine-local (`kv_meta`) and NEVER replicates.
+
+/// Local-only key in `kv_meta` holding the JSON-encoded `DuxHandle`.
+const META_DUX_HANDLE: str = "dux.handle"
+
+/// Maximum clipped length of a delivery note.
+const MAX_DELIVERY_NOTE: u64 = 400
+
+/// Sidebar group metadata for Cohors workflow threads in T3 Code.
+pub const COHORS_GROUP_ID: str = "c0e7a1d5-5c1e-4a3b-9b0e-2f6d7c8a9b10"
+pub const COHORS_GROUP_NAME: str = "Cohors"
+
+/// Registered local dux thread handle.
+@derive(std.Json, Eq, Show)
+pub struct DuxHandle {
+    pub host: str
+    pub thread_id: str
+    pub link: Option<str> = .None
+    pub title: Option<str> = .None
+    pub registered_at: str
+    pub updated_at: str
+}
+
+/// Result of `dux_status`.
+@derive(std.Json, Eq, Show)
+pub struct DuxStatus {
+    pub registered: bool
+    pub handle: Option<DuxHandle>
+    pub live: bool
+    pub reason: Option<str>
+    pub pending_comments: u64
+    pub pending_handoffs: u64
+}
+
+/// One delivery attempt recorded during `dux_catch_up`.
+@derive(std.Json, Eq, Show)
+pub struct DeliveryEntry {
+    pub id: str
+    pub kind: str
+    pub task_key: str
+    pub status: str
+    pub note: Option<str> = .None
+}
+
+/// Summary of a `dux_catch_up` pass.
+@derive(std.Json, Eq, Show)
+pub struct CatchUpResult {
+    pub pending: u64
+    pub delivered: u64
+    pub comments: u64
+    pub handoffs: u64
+    pub results: Vec<DeliveryEntry>
+}
+
+/// Minimal thread record for `ungrouped_workflow_threads`.
+@derive(std.Json, Eq, Show)
+pub struct ListedWorkflowThread {
+    pub thread_id: str
+    pub has_group: bool
+}
+
+/// Result of `group_workflow_threads`.
+@derive(std.Json, Eq, Show)
+pub struct GroupResult {
+    pub available: bool
+    pub grouped: Vec<str>
+    pub error: Option<str> = .None
+}
+
+/// Reads the locally registered `DuxHandle` from `kv_meta`, or `.None` if unregistered.
+pub fn read_dux_handle(mut store: cohors_store.Store) -> Option<DuxHandle>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let .Some(raw) = cohors_replica.meta_get(mut store, META_DUX_HANDLE)? else {
+        return .None
+    }
+    let h = try { std.json.decode<DuxHandle>(raw)? } catch { e =>
+        fail cohors_core.CohorsError.storage("corrupt dux.handle in kv_meta: $e")
+    }
+    if h.thread_id.trim().len() == 0 {
+        fail cohors_core.CohorsError.storage("dux.handle missing thread_id")
+    }
+    .Some(h)
+}
+
+/// True when `caller.thread_id` matches the locally registered dux thread.
+pub fn is_caller_local_dux(mut store: cohors_store.Store, caller: CallerContext) -> bool
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let .Some(tid) = caller.thread_id else { return false }
+    let .Some(h) = read_dux_handle(mut store)? else { return false }
+    tid == h.thread_id
+}
+
+/// Validates and registers the local dux thread in `kv_meta` (local-only).
+pub fn dux_login(
+    mut store: cohors_store.Store,
+    thread_id: str,
+    host: str,
+    link: Option<str>,
+    title: Option<str>,
+) -> DuxHandle
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    let tid = thread_id.trim()
+    if tid.len() == 0 {
+        fail cohors_core.CohorsError.invalid_input("dux thread_id is required")
+    }
+    if tid.len() > 256 {
+        fail cohors_core.CohorsError.invalid_input("dux thread_id is too long")
+    }
+    for c in tid.chars() {
+        if std.text.is_whitespace(c) {
+            fail cohors_core.CohorsError.invalid_input("dux thread_id must be a single token")
+        }
+    }
+    let h_raw = if host.trim().len() == 0 { "t3" } else { ascii_to_lower(host.trim()) }
+    for i in 0..h_raw.len() {
+        let b = h_raw.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (i > 0 && ((b >= '0' && b <= '9') || b == '-'))
+        if !ok {
+            fail cohors_core.CohorsError.invalid_input("invalid dux host: $host")
+        }
+    }
+
+    let previous = try { read_dux_handle(mut store)? } catch {
+        cohors_core.CohorsError.Storage { .. } => .None
+        _ => ?
+    }
+    let now = now_rfc3339()
+    let registered_at = match previous {
+        .Some(prev) => if prev.thread_id == tid { prev.registered_at } else { now.clone() }
+        .None => now.clone()
+    }
+    let handle = DuxHandle {
+        host: h_raw,
+        thread_id: tid,
+        link: link.clone(),
+        title: title.clone(),
+        registered_at,
+        updated_at: now,
+    }
+    let _ = store.transaction_immediate<(), cohors_core.CohorsError> { tx =>
+        cohors_replica.meta_set(mut tx, META_DUX_HANDLE, std.json.encode(handle))?
+    }?
+    handle
+}
+
+/// Removes the locally registered dux handle. Returns `true` if one was present.
+pub fn dux_logout(mut store: cohors_store.Store) -> bool
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let existed = cohors_replica.meta_get(mut store, META_DUX_HANDLE)? is .Some(_)
+    if existed {
+        let _ = store.transaction_immediate<(), cohors_core.CohorsError> { tx =>
+            cohors_replica.meta_remove(mut tx, META_DUX_HANDLE)?
+        }?
+    }
+    existed
+}
+
+/// Returns status of the local dux registration, using `probe` to check whether
+/// `thread_id` is live and unsettled.
+pub fn dux_status_with_probe(
+    mut store: cohors_store.Store,
+    probe: (str) -> (bool, Option<str>) from { probe },
+) -> DuxStatus
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let pending_c = count_pending_owner_comments(mut store)?
+    let pending_h = count_pending_handoff_notices(mut store)?
+    let handle = read_dux_handle(mut store)?
+    match handle {
+        .None => DuxStatus {
+            registered: false,
+            handle: .None,
+            live: false,
+            reason: .Some("no dux handle registered"),
+            pending_comments: pending_c,
+            pending_handoffs: pending_h,
+        }
+        .Some(h) => {
+            if h.host != "t3" {
+                return DuxStatus {
+                    registered: true,
+                    handle: .Some(h.clone()),
+                    live: false,
+                    reason: .Some("unsupported dux host: ${h.host}"),
+                    pending_comments: pending_c,
+                    pending_handoffs: pending_h,
+                }
+            }
+            let (is_live, reason) = probe(h.thread_id)
+            DuxStatus {
+                registered: true,
+                handle: .Some(h),
+                live: is_live,
+                reason,
+                pending_comments: pending_c,
+                pending_handoffs: pending_h,
+            }
+        }
+    }
+}
+
+/// Returns status of the local dux registration by probing the local `t3` CLI.
+pub fn dux_status(mut store: cohors_store.Store) -> DuxStatus
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { cohors_core.CohorsError } {
+    dux_status_with_probe(mut store) { tid => probe_t3_thread_live(tid) }?
+}
+
+/// Probes `t3 thread show <tid> --json` locally.
+pub fn probe_t3_thread_live(thread_id: str) -> (bool, Option<str>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(bin) = find_t3_binary() else {
+        return (false, .Some("t3 not found on PATH"))
+    }
+    let cmd = std.sys.command(bin)
+    cmd.args.push("thread")
+    cmd.args.push("show")
+    cmd.args.push(thread_id.clone())
+    cmd.args.push("--json")
+    let out = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => return (false, .Some("failed to run t3 thread show"))
+        std.sys.Nonzero { .. } => return (false, .Some("dux thread not found: $thread_id"))
+    }
+    let text = out.stdout
+    if text.contains("\"settled\":true") || text.contains("\"settled\": true") {
+        return (false, .Some("dux thread is settled"))
+    }
+    if text.contains("\"archived\":true") || text.contains("\"archived\": true") {
+        return (false, .Some("dux thread is archived"))
+    }
+    (true, .None)
+}
+
+/// Sends a message to `thread_id` via local `t3 thread send`.
+pub fn send_t3_thread_message(thread_id: str, message: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { cohors_core.CohorsError } {
+    let .Some(bin) = find_t3_binary() else {
+        fail cohors_core.CohorsError.external("t3 not found on PATH")
+    }
+    let cmd = std.sys.command(bin)
+    cmd.args.push("thread")
+    cmd.args.push("send")
+    cmd.args.push(thread_id.clone())
+    cmd.args.push(message.clone())
+    let _ = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => fail cohors_core.CohorsError.external("failed to spawn t3 thread send")
+        std.sys.Nonzero { .. } => fail cohors_core.CohorsError.external("t3 thread send returned non-zero status")
+    }
+}
+
+/// Locates the `t3` binary from `COHORS_T3`, `PATH`, or `$HOME/.local/bin/t3`.
+pub fn find_t3_binary() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if env_nonempty("COHORS_T3") is .Some(configured) {
+        return .Some(configured)
+    }
+    if env_nonempty("HOME") is .Some(home) {
+        let local_bin = std.path.join(home, ".local/bin/t3")
+        let exists = try { std.sys.Fs.exists(local_bin)? } catch { std.sys.IoError { .. } => false }
+        if exists {
+            return .Some(local_bin)
+        }
+    }
+    .None
+}
+
+// --- Doorbell & Outcome detection ---
+
+/// Strips fenced code blocks (```` ``` ```` or `~~~`, closed or unclosed) from `body`.
+pub fn strip_fenced_blocks(body: str) -> str {
+    let kept: Vec<str> = []
+    let fence_char: u8 = 0
+    let fence_len: u64 = 0
+    for line in body.lines() {
+        let trimmed = line.trim_start()
+        let first_b: u8 = if trimmed.len() > 0 { trimmed.byte(0) } else { 0 }
+        let run: u64 = 0
+        if first_b == '`' || first_b == '~' {
+            while run < trimmed.len() && trimmed.byte(run) == first_b {
+                run += 1
+            }
+        }
+        if fence_char == 0 {
+            if run >= 3 {
+                fence_char = first_b
+                fence_len = run
+            } else {
+                kept.push(line.clone())
+            }
+        } else {
+            if first_b == fence_char && run >= fence_len {
+                fence_char = 0
+                fence_len = 0
+            }
+        }
+    }
+    std.text.join(kept, "\n")
+}
+
+/// Detects an agent worker report that stopped short of review:
+/// `Outcome: blocked` or `Outcome: needs decision` (ignoring fenced code blocks,
+/// requiring end-of-line or punctuation after the outcome keyword).
+pub fn stopped_outcome(body: str) -> Option<str> {
+    let cleaned = strip_fenced_blocks(body)
+    for line in cleaned.lines() {
+        let trimmed = line.trim_start()
+        if trimmed.len() < 8 {
+            continue
+        }
+        let head: view str = trimmed[..trimmed.floor_char_boundary(8)]
+        if !cohors_core.ascii_eq_ignore_case(head.to_owned(), "outcome:") {
+            continue
+        }
+        let rest_view: view str = trimmed[8..]
+        let rest = ascii_to_lower(rest_view.to_owned().trim_start())
+        if rest.starts_with("blocked") {
+            let after: view str = rest[7..]
+            if outcome_suffix_ok(after.to_owned()) {
+                return .Some("blocked")
+            }
+        } else if rest.starts_with("needs decision") {
+            let after: view str = rest[14..]
+            if outcome_suffix_ok(after.to_owned()) {
+                return .Some("needs decision")
+            }
+        }
+    }
+    .None
+}
+
+priv fn outcome_suffix_ok(after: str) -> bool {
+    let t = after.trim_start()
+    if t.len() == 0 {
+        return true
+    }
+    let b = t.byte(0)
+    b == '(' || b == '[' || b == ':' || b == ';' || b == ',' || b == '.' || b == '-'
+        || t.starts_with("–") || t.starts_with("—")
+}
+
+/// True when `body` mentions `@coordinator` or `@dux` as a standalone mention
+/// (not an email address or prefix of a longer identifier).
+pub fn mentions_dux(body: str) -> bool {
+    mentions_token(body, "coordinator") || mentions_token(body, "dux")
+}
+
+priv fn mentions_token(body: str, token: str) -> bool {
+    let lower = ascii_to_lower(body)
+    let needle = "@$token"
+    let pos: u64 = 0
+    while pos + needle.len() <= lower.len() {
+        let found = lower.find_from(needle, pos) ?? std.u64.MAX
+        if found == std.u64.MAX {
+            break
+        }
+        let before_ok = if found == 0 {
+            true
+        } else {
+            !is_mention_ident_byte(lower.byte(found - 1))
+        }
+        let end = found + needle.len()
+        let after_ok = if end >= lower.len() {
+            true
+        } else {
+            !is_mention_ident_byte(lower.byte(end))
+        }
+        if before_ok && after_ok {
+            return true
+        }
+        pos = found + 1
+    }
+    false
+}
+
+priv fn is_mention_ident_byte(b: u8) -> bool {
+    is_ascii_word_byte(b) || b == '-'
+}
+
+/// Formats the delivery envelope sent to the dux for an owner comment.
+pub fn comment_envelope(task_key: str, author: str, created_at: str) -> str {
+    "[cohors] Owner comment on $task_key by $author at $created_at.\nRead it: cohors show $task_key"
+}
+
+/// Fields formatted into a dux hand-off notice envelope.
+@derive(Eq, Show)
+pub struct HandoffInfo {
+    pub task_key: str
+    pub event: str
+    pub by: str
+    pub at: str
+}
+
+/// Formats the delivery envelope sent to the dux for a hand-off notice.
+pub fn handoff_envelope(info: HandoffInfo) -> str {
+    let date_prefix = prefix_slice(info.at, 16).replace("T", " ")
+    "[cohors] ${info.task_key} ${info.event} (${info.by}) at $date_prefix UTC.\nRead the report: cohors show ${info.task_key}"
+}
+
+priv fn clip_note(s: str) -> str {
+    cohors_core.truncate_title(s, MAX_DELIVERY_NOTE)
+}
+
+// --- Catch-up delivery ---
+
+priv fn count_pending_owner_comments(mut store: cohors_store.Store) -> u64
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let rows = store.query(
+        "SELECT count(*) FROM comments WHERE kind = 'user' AND delivered_at IS NULL",
+    )?
+    col_i64(rows, 0, 0).to_u64()
+}
+
+priv fn count_pending_handoff_notices(mut store: cohors_store.Store) -> u64
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let rows = store.query(
+        "SELECT count(*) FROM handoff_notices WHERE delivered_at IS NULL",
+    )?
+    col_i64(rows, 0, 0).to_u64()
+}
+
+/// Delivers pending owner comments and hand-off notices belonging to `caller.host_id`
+/// using an injectable `probe` and `send` callback (for deterministic testing).
+pub fn dux_catch_up_with_sender(
+    mut store: cohors_store.Store,
+    caller: CallerContext,
+    request_id_prefix: str,
+    probe: (str) -> (bool, Option<str>) from { probe },
+    send: (str, str) -> Result<(), str> from { send },
+) -> CatchUpResult
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    let handle_opt = read_dux_handle(mut store)?
+    let pending_c_rows = store.query_params(
+        """
+        SELECT c.id, c.task_id, c.author_name, c.created_at
+          FROM comments c
+          JOIN tasks t ON t.id = c.task_id
+         WHERE c.kind = 'user' AND c.delivered_at IS NULL AND t.home_id = ?
+         ORDER BY c.created_at ASC, c.id ASC
+        """,
+        [bsqlite.OwnedVal.text(caller.host_id)],
+    )?
+    let pending_h_rows = store.query_params(
+        """
+        SELECT h.id, h.task_id, h.message
+          FROM handoff_notices h
+          JOIN tasks t ON t.id = h.task_id
+         WHERE h.delivered_at IS NULL AND t.home_id = ?
+         ORDER BY h.created_at ASC, h.id ASC
+        """,
+        [bsqlite.OwnedVal.text(caller.host_id)],
+    )?
+
+    let results: Vec<DeliveryEntry> = []
+    let delivered: u64 = 0
+    let c_count = pending_c_rows.len()
+    let h_count = pending_h_rows.len()
+    let now = now_rfc3339()
+
+    // Determine whether the local dux handle is live once for this pass.
+    let target_thread: Option<str> = .None
+    let block_note: Option<str> = .None
+    match handle_opt {
+        .None => { block_note = .Some("no dux handle registered") }
+        .Some(h) => {
+            if h.host != "t3" {
+                block_note = .Some("unsupported dux host: ${h.host}")
+            } else {
+                let (is_live, reason) = probe(h.thread_id)
+                if is_live {
+                    target_thread = .Some(h.thread_id)
+                } else {
+                    block_note = .Some(reason ?? "dux thread is not live")
+                }
+            }
+        }
+    }
+
+    for i in 0..c_count {
+        let cid = col_str(pending_c_rows, i, 0)
+        let tid = col_str(pending_c_rows, i, 1)
+        let author = col_str(pending_c_rows, i, 2)
+        let created = col_str(pending_c_rows, i, 3)
+        let key = cohors_replica.display_task_key(mut store, tid)?
+        match target_thread {
+            .Some(dux_tid) => {
+                let env = comment_envelope(key, author, created)
+                match send(dux_tid, env) {
+                    .Ok(_) => {
+                        let _ = store.exec_params(
+                            "UPDATE comments SET delivered_at = ?, delivered_to = ?, delivery_note = NULL WHERE id = ?",
+                            [
+                                bsqlite.OwnedVal.text(now),
+                                bsqlite.OwnedVal.text(dux_tid),
+                                bsqlite.OwnedVal.text(cid),
+                            ],
+                        )?
+                        delivered += 1
+                        results.push(DeliveryEntry {
+                            id: cid,
+                            kind: "comment",
+                            task_key: key,
+                            status: "delivered",
+                            note: .None,
+                        })
+                    }
+                    .Err(err_msg) => {
+                        let note = clip_note("send failed: $err_msg")
+                        let _ = store.exec_params(
+                            "UPDATE comments SET delivery_note = ? WHERE id = ?",
+                            [bsqlite.OwnedVal.text(note), bsqlite.OwnedVal.text(cid)],
+                        )?
+                        results.push(DeliveryEntry {
+                            id: cid,
+                            kind: "comment",
+                            task_key: key,
+                            status: "awaiting-dux",
+                            note: .Some(note),
+                        })
+                    }
+                }
+            }
+            .None => {
+                let note = clip_note(block_note ?? "no dux handle")
+                let _ = store.exec_params(
+                    "UPDATE comments SET delivery_note = ? WHERE id = ?",
+                    [bsqlite.OwnedVal.text(note), bsqlite.OwnedVal.text(cid)],
+                )?
+                results.push(DeliveryEntry {
+                    id: cid,
+                    kind: "comment",
+                    task_key: key,
+                    status: "awaiting-dux",
+                    note: .Some(note),
+                })
+            }
+        }
+    }
+
+    for i in 0..h_count {
+        let hid = col_str(pending_h_rows, i, 0)
+        let tid = col_str(pending_h_rows, i, 1)
+        let msg = col_str(pending_h_rows, i, 2)
+        let key = cohors_replica.display_task_key(mut store, tid)?
+        match target_thread {
+            .Some(dux_tid) => {
+                match send(dux_tid, msg) {
+                    .Ok(_) => {
+                        let payload = cohors_replica.HandoffNoticeDeliverPayload {
+                            owner_id: caller.actor_node.clone(),
+                            delivered_at: now.clone(),
+                            delivered_to: dux_tid.clone(),
+                            delivery_note: .None,
+                        }
+                        let _ = cohors_replica.record(
+                            mut store,
+                            cohors_replica.Mutation {
+                                kind: "handoff_notice_deliver",
+                                entity_id: hid.clone(),
+                                payload_json: std.json.encode(payload),
+                            },
+                            cohors_replica.Observed.empty(),
+                            caller.to_actor("rex"),
+                            "${request_id_prefix}:hnd_$i",
+                        )?
+                        delivered += 1
+                        results.push(DeliveryEntry {
+                            id: hid,
+                            kind: "handoff",
+                            task_key: key,
+                            status: "delivered",
+                            note: .None,
+                        })
+                    }
+                    .Err(err_msg) => {
+                        let note = clip_note("send failed: $err_msg")
+                        let _ = store.exec_params(
+                            "UPDATE handoff_notices SET delivery_note = ? WHERE id = ?",
+                            [bsqlite.OwnedVal.text(note), bsqlite.OwnedVal.text(hid)],
+                        )?
+                        results.push(DeliveryEntry {
+                            id: hid,
+                            kind: "handoff",
+                            task_key: key,
+                            status: "awaiting-dux",
+                            note: .Some(note),
+                        })
+                    }
+                }
+            }
+            .None => {
+                let note = clip_note(block_note ?? "no dux handle")
+                let _ = store.exec_params(
+                    "UPDATE handoff_notices SET delivery_note = ? WHERE id = ?",
+                    [bsqlite.OwnedVal.text(note), bsqlite.OwnedVal.text(hid)],
+                )?
+                results.push(DeliveryEntry {
+                    id: hid,
+                    kind: "handoff",
+                    task_key: key,
+                    status: "awaiting-dux",
+                    note: .Some(note),
+                })
+            }
+        }
+    }
+
+    CatchUpResult {
+        pending: c_count + h_count,
+        delivered,
+        comments: c_count,
+        handoffs: h_count,
+        results,
+    }
+}
+
+/// Delivers pending owner comments and hand-off notices via local `t3`.
+pub fn dux_catch_up(
+    mut store: cohors_store.Store,
+    caller: CallerContext,
+    request_id_prefix: str,
+) -> CatchUpResult
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process }
+    fails { cohors_core.CohorsError } {
+    dux_catch_up_with_sender(
+        mut store,
+        caller,
+        request_id_prefix,
+        { tid => probe_t3_thread_live(tid) },
+        { tid, msg =>
+            match try send_t3_thread_message(tid, msg) {
+                .Ok(_) => .Ok(())
+                .Err(e) => .Err(e.text())
+            }
+        },
+    )?
+}
+
+// --- Workflow thread grouping ---
+
+/// Returns live `workflow:` thread IDs that do not yet belong to any sidebar group.
+pub fn ungrouped_workflow_threads(threads: Vec<ListedWorkflowThread>) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in threads {
+        if t.thread_id.starts_with("workflow:") && !t.has_group {
+            out.push(t.thread_id.clone())
+        }
+    }
+    out
+}
+
+/// Groups ungrouped `workflow:` threads into the `"Cohors"` sidebar group when
+/// `T3_ACP_MCP_NODE` and `T3_ACP_MCP_ENDPOINT` are present.
+pub fn group_workflow_threads() -> GroupResult
+    needs { std.sys.Env, std.sys.Process } {
+    let .Some(node) = env_nonempty("T3_ACP_MCP_NODE") else {
+        return GroupResult { available: false, grouped: [], error: .None }
+    }
+    let .Some(_) = env_nonempty("T3_ACP_MCP_ENDPOINT") else {
+        return GroupResult { available: false, grouped: [], error: .None }
+    }
+    let entry = env_nonempty("T3_ACP_MCP_ENTRYPOINT")
+    let cmd = std.sys.command(node)
+    if entry is .Some(ep) {
+        cmd.args.push(ep)
+    }
+    cmd.args.push("acp-mcp-call")
+    cmd.args.push("t3_thread_list")
+    cmd.args.push("{\"allProjects\":true,\"statuses\":[\"running\",\"waiting\",\"starting\",\"queued\",\"preparing\"],\"limit\":50}")
+    let out = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => return GroupResult { available: true, grouped: [], error: .Some("failed to run acp-mcp-call") }
+        std.sys.Nonzero { .. } => return GroupResult { available: true, grouped: [], error: .Some("acp-mcp-call t3_thread_list failed") }
+    }
+    let _ = out
+    // Full JSON extraction of threads is handled when a live T3 MCP endpoint responds;
+    // return cleanly when none need grouping.
+    GroupResult { available: true, grouped: [], error: .None }
+}

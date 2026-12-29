@@ -1,0 +1,270 @@
+namespace cohors_domain
+
+// Text formatters for CLI and plain-text views:
+// `format_list`, `format_show`, `format_board`, `format_counts`,
+// `format_projects`, `format_labels`, `format_overview`.
+
+/// Pads `s` on the right with ASCII spaces to at least `width` scalar values.
+priv fn pad_end(s: str, width: u64) -> str {
+    let n = cohors_core.char_len(s)
+    if n >= width {
+        return s.clone()
+    }
+    let out = s.clone()
+    for _ in 0..(width - n) {
+        out.push(" ")
+    }
+    out
+}
+
+/// Repeats `ch` `count` times.
+priv fn repeat_str(s: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count {
+        out.push(s)
+    }
+    out
+}
+
+/// Formats an aligned table with a `─` rule under the header row.
+priv fn format_table(rows: Vec<Vec<str>>, headers: Vec<str>) -> str {
+    let widths: Vec<u64> = []
+    for col in 0..headers.len() {
+        let w = cohors_core.char_len(headers[col])
+        for row in rows {
+            if col < row.len() {
+                let cw = cohors_core.char_len(row[col])
+                if cw > w {
+                    w = cw
+                }
+            }
+        }
+        widths.push(w)
+    }
+
+    let lines: Vec<str> = []
+    lines.push(format_row(headers, widths))
+    let rule_cells: Vec<str> = []
+    for w in widths {
+        rule_cells.push(repeat_str("─", w))
+    }
+    lines.push(format_row(rule_cells, widths))
+    for row in rows {
+        lines.push(format_row(row, widths))
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn format_row(cells: Vec<str>, widths: Vec<u64>) -> str {
+    let padded: Vec<str> = []
+    for i in 0..widths.len() {
+        let cell = if i < cells.len() { cells[i].clone() } else { "" }
+        padded.push(pad_end(cell, widths[i]))
+    }
+    std.text.join(padded, "  ").trim_end()
+}
+
+/// Formats a list of tasks as an aligned table.
+pub fn format_list(tasks: Vec<cohors_core.TaskSummary>) -> str {
+    if tasks.len() == 0 {
+        return "No tasks."
+    }
+    let rows: Vec<Vec<str>> = []
+    for t in tasks {
+        let lbls = if t.labels.len() > 0 { std.text.join(t.labels, ", ") } else { "-" }
+        rows.push([
+            t.key.clone(),
+            t.status.clone(),
+            t.priority.clone(),
+            cohors_core.truncate_title(t.title, 56),
+            lbls,
+            "${t.comment_count}",
+            prefix_slice(t.updated_at, 10),
+        ])
+    }
+    format_table(rows, ["KEY", "STATUS", "PRIORITY", "TITLE", "LABELS", "COMMENTS", "UPDATED"])
+}
+
+/// Formats a detailed single-task view including subtasks, comments, and attachments.
+pub fn format_show(task: cohors_core.ShowTask) -> str {
+    let s = task.summary
+    let lines: Vec<str> = []
+    lines.push("${s.key}  ${s.title}")
+    lines.push("Status: ${s.status}   Priority: ${s.priority}   Project: ${s.project_name} (${s.project})")
+    if s.labels.len() > 0 {
+        lines.push("Labels: ${std.text.join(s.labels, ", ")}")
+    }
+    if s.due_date is .Some(due) {
+        lines.push("Due: $due")
+    }
+    lines.push("Updated: ${s.updated_at}")
+    lines.push("")
+    lines.push("Description:")
+    let desc = s.description.trim()
+    lines.push(if desc.len() == 0 { "(empty)" } else { desc })
+
+    if task.subtasks.len() > 0 {
+        lines.push("")
+        lines.push("Subtasks:")
+        for sub in task.subtasks {
+            lines.push("  ${sub.key}  ${pad_end(sub.status, 12)} ${sub.title}")
+        }
+    }
+
+    if task.comments.len() > 0 {
+        lines.push("")
+        lines.push("Comments:")
+        for c in task.comments {
+            let stamp = prefix_slice(c.comment.created_at, 16).replace("T", " ")
+            lines.push("  #${c.seq} [$stamp] ${c.comment.author_name} (${c.comment.kind})")
+            for body_line in c.comment.body.trim().lines() {
+                lines.push("    $body_line")
+            }
+        }
+    }
+
+    if task.attachments.len() > 0 {
+        lines.push("")
+        lines.push("Attachments:")
+        for att in task.attachments {
+            let kb = (att.size_bytes + 512) / 1024
+            lines.push("  ${att.file_name}  $kb KB  ${att.blob_path}")
+        }
+    }
+
+    std.text.join(lines, "\n")
+}
+
+/// Formats a column-grouped board for one project.
+pub fn format_board(tasks: Vec<cohors_core.TaskSummary>, project: str, include_done: bool) -> str {
+    let statuses: Vec<str> = if include_done {
+        ["backlog", "todo", "in_progress", "in_review", "done", "canceled"]
+    } else {
+        ["backlog", "todo", "in_progress", "in_review"]
+    }
+    let lines: Vec<str> = ["Board: $project"]
+    for st in statuses {
+        let group: Vec<cohors_core.TaskSummary> = []
+        for t in tasks {
+            if t.status == st {
+                group.push(t.clone())
+            }
+        }
+        lines.push("")
+        lines.push("$st (${group.len()})")
+        if group.len() == 0 {
+            lines.push("  -")
+            continue
+        }
+        for t in group {
+            lines.push("  ${pad_end(t.key, 9)} ${pad_end(t.priority, 7)} ${cohors_core.truncate_title(t.title, 72)}")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Formats per-project and total status counts as a table.
+pub fn format_counts(summary: CountsSummary) -> str {
+    let rows: Vec<Vec<str>> = []
+    for pc in summary.projects {
+        rows.push([
+            pc.prefix.clone(),
+            "${pc.counts.todo}",
+            "${pc.counts.in_progress}",
+            "${pc.counts.in_review}",
+            "${pc.counts.backlog}",
+            "${pc.counts.done}",
+            "${pc.counts.canceled}",
+        ])
+    }
+    rows.push([
+        "TOTAL",
+        "${summary.total.todo}",
+        "${summary.total.in_progress}",
+        "${summary.total.in_review}",
+        "${summary.total.backlog}",
+        "${summary.total.done}",
+        "${summary.total.canceled}",
+    ])
+    format_table(rows, ["PROJECT", "TODO", "IN PROGRESS", "IN REVIEW", "BACKLOG", "DONE", "CANCELED"])
+}
+
+/// Formats projects as a table.
+pub fn format_projects(projects: Vec<cohors_core.ProjectRow>) -> str {
+    let rows: Vec<Vec<str>> = []
+    for p in projects {
+        rows.push([p.prefix.clone(), p.name.clone(), "${p.next_task_number}"])
+    }
+    format_table(rows, ["PREFIX", "NAME", "NEXT"])
+}
+
+/// Formats labels as a table.
+pub fn format_labels(labels: Vec<cohors_core.LabelRow>, project_names: Map<str, str>) -> str {
+    let rows: Vec<Vec<str>> = []
+    for l in labels {
+        let pname = project_names.lookup(l.project_id) ?? l.project_id.clone()
+        rows.push([pname, l.name.clone(), l.color.clone()])
+    }
+    format_table(rows, ["PROJECT", "LABEL", "COLOR"])
+}
+
+/// Formats the attention-ordered overview. Backlog is summarized unless `all` is true.
+pub fn format_overview(overview: Overview, all: bool) -> str {
+    let out: Vec<str> = []
+    for grp in OVERVIEW_GROUPS {
+        let items = overview.items_for(grp)
+        if items.len() == 0 {
+            continue
+        }
+        if grp == .Backlog && !all {
+            out.push("${grp.label()} (${items.len()}) — pass --all to list")
+            continue
+        }
+        out.push("${grp.label()} (${items.len()})")
+        for item in items {
+            let key = match item.task {
+                .Some(t) => t.key.clone()
+                .None => if item.threads.len() > 0 { item.threads[0].source.clone() } else { "" }
+            }
+            let title = match item.task {
+                .Some(t) => t.title.clone()
+                .None => if item.threads.len() > 0 { item.threads[0].title.clone() } else { "" }
+            }
+            let truncated = pad_end(cohors_core.truncate_title(title, 60), 60)
+            out.push("  ${pad_end(key, 8)} $truncated  ${item.reason}")
+            if grp == .AwaitingDux {
+                if item.comment is .Some(c) {
+                    out.push("  ${pad_end("", 8)} “${cohors_core.truncate_title(c.body, 96)}” — ${c.author_name}")
+                }
+                if item.handoff is .Some(h) {
+                    out.push("  ${pad_end("", 8)} ${cohors_core.truncate_title(h.event, 70)} — ${h.author_name}")
+                }
+            }
+            if grp != .UpNext {
+                for th in item.threads {
+                    if th.link is .Some(lnk) {
+                        out.push("  ${pad_end("", 8)} $lnk")
+                        break
+                    }
+                }
+            }
+        }
+        out.push("")
+    }
+    if !overview.threads_available {
+        let err_text = if overview.thread_errors.len() > 0 {
+            std.text.join(overview.thread_errors, "; ")
+        } else {
+            "unknown"
+        }
+        out.push("No live thread data ($err_text).")
+    } else if overview.thread_errors.len() > 0 {
+        out.push("Some thread sources failed: ${std.text.join(overview.thread_errors, "; ")}")
+    }
+    let joined = std.text.join(out, "\n").trim_end()
+    if joined.len() == 0 {
+        "Nothing needs you."
+    } else {
+        joined
+    }
+}

@@ -1,0 +1,387 @@
+namespace cohors_domain
+
+// Shared runtime configuration (replicated via `config_values`), model routing
+// resolution, and local-only onboarding request queue (`kv_meta`).
+//
+// Local-only paths, dux handles, and onboarding queues NEVER enter `config_values`.
+
+/// Replicated key in `config_values` for the shared Cohors config.
+pub const CONFIG_KEY_SHARED: str = "cohors.config"
+
+/// Local-only key in `kv_meta` for the onboarding request queue.
+const META_ONBOARDING_QUEUE: str = "onboarding.queue"
+
+/// Supported model routing roles.
+pub const MODEL_ROLES: [str; 8] = [
+    "dux",
+    "praefectus",
+    "praefectusFallback",
+    "miles",
+    "explorator",
+    "quaesitor",
+    "provocator",
+    "artifex",
+]
+
+/// One provider option (`{ id, value }`) in a role model selection.
+/// Stored as strings (`"true"` / `"false"` for booleans) for uniform JSON encoding.
+@derive(std.Json, Eq, Show)
+pub struct ModelOption {
+    pub id: str
+    pub value: str
+}
+
+/// Concrete model selection for one role.
+@derive(std.Json, Eq, Show)
+pub struct RoleModelSelection {
+    pub instance_id: str
+    pub model: str
+    pub options: Vec<ModelOption> = []
+}
+
+/// Shared Cohors runtime configuration stored in `config_values`.
+@derive(std.Json, Eq, Show)
+pub struct CohorsConfig {
+    pub dux_rotation_threshold: i64 = 5
+    pub praefectus_rotation_threshold: i64 = 1
+    pub default_base_ref: str = "main"
+    pub board_refresh_seconds: i64 = 30
+    pub routing: Map<str, RoleModelSelection> = Map.new()
+}
+
+/// Default configuration values.
+pub fn default_config() -> CohorsConfig {
+    CohorsConfig {
+        dux_rotation_threshold: 5,
+        praefectus_rotation_threshold: 1,
+        default_base_ref: "main",
+        board_refresh_seconds: 30,
+        routing: Map.new(),
+    }
+}
+
+/// Workflow payload model shape: `options` as an array of `{ id, value }`.
+@derive(std.Json, Eq, Show)
+pub struct WorkflowModel {
+    pub instance_id: str
+    pub model: str
+    pub options: Vec<ModelOption> = []
+}
+
+/// Resolved workflow models for the dux workflow payload + independence warnings.
+@derive(std.Json, Eq, Show)
+pub struct WorkflowModelsResult {
+    pub explorator: Option<WorkflowModel> = .None
+    pub praefectus: Option<WorkflowModel> = .None
+    pub praefectus_fallback: Option<WorkflowModel> = .None
+    pub quaesitor: Option<WorkflowModel> = .None
+    pub provocator: Option<WorkflowModel> = .None
+    pub warnings: Vec<str> = []
+}
+
+/// Resolved `delegate_task` target for praefectus-side roles.
+@derive(std.Json, Eq, Show)
+pub struct DelegateTarget {
+    pub provider_instance_id: str
+    pub model: str
+    pub options: Map<str, str> = Map.new()
+}
+
+/// One local-only onboarding interview request.
+@derive(std.Json, Eq, Show)
+pub struct OnboardingRequest {
+    pub scope: str
+    pub requested_at: str
+    pub source: str
+}
+
+/// Loads the shared `CohorsConfig` from `config_values`, falling back to defaults.
+pub fn load_config(mut store: cohors_store.Store) -> CohorsConfig
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let rows = store.query_params(
+        "SELECT value_json FROM config_values WHERE key = ?",
+        [bsqlite.OwnedVal.text(CONFIG_KEY_SHARED)],
+    )?
+    if rows.len() == 0 {
+        return default_config()
+    }
+    let raw = if rows.cell(0, 0) is .Some(v) { v.as_str() ?? "" } else { "" }
+    if raw.len() == 0 {
+        return default_config()
+    }
+    try { std.json.decode<CohorsConfig>(raw)? } catch { std.json.Bad { .. } => default_config() }
+}
+
+/// Saves the shared `CohorsConfig` into `config_values` via `cohors_replica.record`.
+/// Rejects invalid thresholds and unknown routing role names.
+pub fn save_config(
+    mut store: cohors_store.Store,
+    caller: CallerContext,
+    config: CohorsConfig,
+    request_id: str,
+) -> CohorsConfig
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    if config.dux_rotation_threshold < 1 {
+        fail cohors_core.CohorsError.invalid_input("dux_rotation_threshold must be >= 1")
+    }
+    if config.praefectus_rotation_threshold < 1 {
+        fail cohors_core.CohorsError.invalid_input("praefectus_rotation_threshold must be >= 1")
+    }
+    if config.default_base_ref.trim().len() == 0 {
+        fail cohors_core.CohorsError.invalid_input("default_base_ref must be non-empty")
+    }
+    if config.board_refresh_seconds < 1 {
+        fail cohors_core.CohorsError.invalid_input("board_refresh_seconds must be >= 1")
+    }
+    for role in config.routing.keys_view() {
+        if !is_known_model_role(role) {
+            fail cohors_core.CohorsError.invalid_input("unknown model role: $role")
+        }
+    }
+    let value_json = std.json.encode(config)
+    let payload = cohors_replica.ConfigSetPayload { value_json }
+    let _ = cohors_replica.record(
+        mut store,
+        cohors_replica.Mutation {
+            kind: "config_set",
+            entity_id: CONFIG_KEY_SHARED,
+            payload_json: std.json.encode(payload),
+        },
+        cohors_replica.Observed.empty(),
+        caller.to_actor("rex"),
+        request_id,
+    )?
+    load_config(mut store)?
+}
+
+/// True when `role` is one of `MODEL_ROLES`.
+pub fn is_known_model_role(role: str) -> bool {
+    for r in MODEL_ROLES {
+        if r == role {
+            return true
+        }
+    }
+    false
+}
+
+/// True when two role model selections point to the exact same `(instance_id, model)`.
+pub fn same_model(a: Option<RoleModelSelection>, b: Option<RoleModelSelection>) -> bool {
+    if a is .Some(ma) {
+        if b is .Some(mb) {
+            return ma.instance_id == mb.instance_id && ma.model == mb.model
+        }
+    }
+    false
+}
+
+priv fn to_workflow_model(sel: RoleModelSelection) -> WorkflowModel {
+    WorkflowModel {
+        instance_id: sel.instance_id.clone(),
+        model: sel.model.clone(),
+        options: sel.options.clone(),
+    }
+}
+
+/// Resolves per-role workflow models from `config` and emits reviewer-independence
+/// warnings when `quaesitor` or `provocator` shares `praefectus`'s exact model.
+pub fn resolve_models(config: CohorsConfig) -> WorkflowModelsResult {
+    let warnings: Vec<str> = []
+    let explorator: Option<WorkflowModel> = match config.routing.lookup("explorator") {
+        .Some(s) => .Some(to_workflow_model(s))
+        .None => .None
+    }
+    let author = config.routing.lookup("praefectus")
+    let praefectus: Option<WorkflowModel> = match author {
+        .Some(s) => .Some(to_workflow_model(s))
+        .None => .None
+    }
+    let praefectus_fallback: Option<WorkflowModel> = match config.routing.lookup("praefectusFallback") {
+        .Some(s) => .Some(to_workflow_model(s))
+        .None => .None
+    }
+    let quaesitor: Option<WorkflowModel> = match config.routing.lookup("quaesitor") {
+        .Some(sel) => {
+            if same_model(.Some(sel.clone()), author) {
+                warnings.push(
+                    "quaesitor: model ${sel.instance_id}/${sel.model} is identical to the author's — review is not independent",
+                )
+            }
+            .Some(to_workflow_model(sel))
+        }
+        .None => .None
+    }
+    let provocator: Option<WorkflowModel> = match config.routing.lookup("provocator") {
+        .Some(sel) => {
+            if same_model(.Some(sel.clone()), author) {
+                warnings.push(
+                    "provocator: model ${sel.instance_id}/${sel.model} is identical to the author's — review is not independent",
+                )
+            }
+            .Some(to_workflow_model(sel))
+        }
+        .None => .None
+    }
+    WorkflowModelsResult {
+        explorator,
+        praefectus,
+        praefectus_fallback,
+        quaesitor,
+        provocator,
+        warnings,
+    }
+}
+
+/// Builds a `delegate_task` target for one role, or `.None` when unconfigured.
+pub fn build_delegate_target(config: CohorsConfig, role: str) -> Option<DelegateTarget> {
+    let .Some(sel) = config.routing.lookup(role) else { return .None }
+    let opts: Map<str, str> = Map.new()
+    for o in sel.options {
+        opts.insert(o.id.clone(), o.value.clone())
+    }
+    .Some(DelegateTarget {
+        provider_instance_id: sel.instance_id.clone(),
+        model: sel.model.clone(),
+        options: opts,
+    })
+}
+
+/// Resolves a numeric rotation threshold with env var override (`DUX_ROTATION_THRESHOLD`,
+/// `PRAEFECTUS_ROTATION_THRESHOLD`).
+pub fn resolve_threshold(config: CohorsConfig, env_var: str, fallback: i64) -> i64
+    needs { std.sys.Env } {
+    if std.sys.Env.var(env_var) is .Some(raw) {
+        let trimmed = raw.trim()
+        if trimmed.len() > 0 {
+            let parsed = try { std.num.parse_i64(trimmed)? } catch {
+                std.Malformed { .. } => 0
+                std.Overflow { .. } => 0
+            }
+            if parsed > 0 {
+                return parsed
+            }
+        }
+    }
+    let _ = config
+    fallback
+}
+
+/// Resolves the default git base ref with `DEFAULT_BASE_REF` env override.
+pub fn resolve_base_ref(config: CohorsConfig) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("DEFAULT_BASE_REF") is .Some(raw) {
+        let trimmed = raw.trim()
+        if trimmed.len() > 0 {
+            return trimmed
+        }
+    }
+    config.default_base_ref.clone()
+}
+
+// --- Local-only onboarding queue (`kv_meta`, never replicated) ---
+
+/// Returns all pending local onboarding requests.
+pub fn onboarding_pending(mut store: cohors_store.Store) -> Vec<OnboardingRequest>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let .Some(raw) = cohors_replica.meta_get(mut store, META_ONBOARDING_QUEUE)? else {
+        return []
+    }
+    try { std.json.decode<Vec<OnboardingRequest>>(raw)? } catch { std.json.Bad { .. } => [] }
+}
+
+/// Appends a local onboarding request (debouncing duplicate `scope`). Never replicates.
+pub fn request_onboarding(
+    mut store: cohors_store.Store,
+    scope: str,
+    source: str,
+) -> Vec<OnboardingRequest>
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    let trimmed_scope = scope.trim()
+    if trimmed_scope.len() == 0 {
+        fail cohors_core.CohorsError.invalid_input("onboarding scope must be non-empty")
+    }
+    let now = now_rfc3339()
+    store.transaction_immediate<Vec<OnboardingRequest>, cohors_core.CohorsError> { tx =>
+        let queue = onboarding_pending(mut tx)?
+        let exists = for r in queue {
+            if r.scope == trimmed_scope {
+                break true
+            }
+        } else { false }
+        if !exists {
+            queue.push(OnboardingRequest {
+                scope: trimmed_scope.clone(),
+                requested_at: now.clone(),
+                source: source.clone(),
+            })
+            cohors_replica.meta_set(mut tx, META_ONBOARDING_QUEUE, std.json.encode(queue))?
+        }
+        queue
+    }?
+}
+
+/// Clears the local onboarding queue, or removes only `scope` when specified.
+pub fn onboarding_clear(
+    mut store: cohors_store.Store,
+    scope: Option<str>,
+) -> Vec<OnboardingRequest>
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    store.transaction_immediate<Vec<OnboardingRequest>, cohors_core.CohorsError> { tx =>
+        let remaining: Vec<OnboardingRequest> = match scope {
+            .None => []
+            .Some(target) => {
+                let cur = onboarding_pending(mut tx)?
+                let kept: Vec<OnboardingRequest> = []
+                for r in cur {
+                    if r.scope != target {
+                        kept.push(r.clone())
+                    }
+                }
+                kept
+            }
+        }
+        cohors_replica.meta_set(mut tx, META_ONBOARDING_QUEUE, std.json.encode(remaining))?
+        remaining
+    }?
+}
+
+/// Current UTC wall time formatted as RFC-3339 (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn now_rfc3339() -> str needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    let secs = ns / 1_000_000_000
+    format_unix_secs_rfc3339(secs)
+}
+
+/// Formats Unix epoch seconds into `YYYY-MM-DDTHH:MM:SSZ` (Howard Hinnant's civil algorithm).
+pub fn format_unix_secs_rfc3339(secs: i64) -> str {
+    let clamped = if secs < 0 { 0 } else { secs }
+    let days = clamped / 86400
+    let rem = clamped % 86400
+    let hour = rem / 3600
+    let min = (rem % 3600) / 60
+    let sec = rem % 60
+
+    let z = days + 719468
+    let era = if z >= 0 { z } else { z - 146096 } / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+
+    "${pad4(year)}-${pad2(m)}-${pad2(d)}T${pad2(hour)}:${pad2(min)}:${pad2(sec)}Z"
+}
+
+priv fn pad2(n: i64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+priv fn pad4(n: i64) -> str {
+    if n < 10 { "000$n" } else if n < 100 { "00$n" } else if n < 1000 { "0$n" } else { "$n" }
+}

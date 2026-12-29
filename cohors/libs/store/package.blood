@@ -2,6 +2,7 @@
 /// All host access arrives through `needs`, so tests can supply their own layers.
 Package {
     name: "cohors_store"
+    entry: "cohors_store.fixture.main"
     caps: [.Clock, .Fs, .Random, .Stdio]
     test_caps: [.Process, .Env]
     deps: [

@@ -1,0 +1,61 @@
+namespace cohors_peers
+
+priv fn cleanup(move tmp: std.r#test.TempDir) needs { std.sys.Fs, std.sys.Stdio } {
+    try { std.r#test.TempDir.close(move tmp)? } catch { e => std.sys.Stdio.eprintln("cleanup failed: $e") }
+}
+
+priv fn desktop(dir: str) -> cohors_store.Store
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { cohors_core.CohorsError } {
+    let db = cohors_store.Store.open("$dir/a/db")?
+    errdefer cohors_store.Store.close(move db)
+    let (_, seed, _) = cohors_replica.init_authority_replica(mut db, "cluster", "a", "42")?
+    cohors_replica.save_private_key("${db.path}.authority", seed.view_of())?
+    db
+}
+
+priv fn pair(mut a: cohors_store.Store, mut b: cohors_store.Store, node: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { cohors_core.CohorsError } {
+    let offer = offer_for(membership(mut a)?, node)?
+    let local = TailStatus { online: true, node_id: node.clone(), user_id: "42" }
+    let proof = enroll(mut b, offer, "a", "a", local)?
+    let sm = add(mut a, offer, node, false, .Some(proof))?
+    let _ = install(mut b, sm)?
+}
+
+test "desktop proof, recovery pins, web-only admission and offline revocation survive reopen" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors-enroll")?
+        defer cleanup(move tmp)
+        let dir = tmp.path()
+        let first = desktop(dir)?
+        cohors_store.Store.close(move first)
+        let a = cohors_store.Store.open("$dir/a/db")?
+        defer cohors_store.Store.close(move a)
+        let b = cohors_store.Store.open("$dir/b/db")?
+        defer cohors_store.Store.close(move b)
+        let offer = offer_for(membership(mut a)?, "b")?
+        let local = TailStatus { online: true, node_id: "b", user_id: "42" }
+        assert (try enroll(mut b, offer, "c", "a", local)).is_err()
+        let proof = enroll(mut b, offer, "a", "a", local)?
+        let stale = offer_for(membership(mut a)?, "b")?
+        assert (try add(mut a, stale, "b", false, .Some(proof.clone()))).is_err()
+        let sm = add(mut a, offer, "b", false, .Some(proof))?
+        let _ = install(mut b, sm)?
+        offer.cluster = "other"
+        assert (try enroll(mut b, offer, "a", "a", local)).is_err()
+        let phone = offer_for(membership(mut a)?, "phone")?
+        let _ = add(mut a, phone, "phone", true, .None)?
+        let doc = membership(mut a)?
+        assert admit(doc, "phone", "42", false)
+        assert !admit(doc, "phone", "42", true)
+        assert !admit(doc, "unlisted", "42", false)
+        let rev = remove(mut a, "b")?
+        assert admit(membership(mut b)?, "b", "42", true)
+        let updated = install(mut b, rev)?
+        assert !admit(updated, "b", "42", false)
+        assert (try install(mut b, sm)).is_err()
+        assert (try remove(mut b, "phone")).is_err()
+        cohors_replica.meta_remove(mut b, cohors_replica.META_AUTHORITY_PUBKEY_HEX)?
+        assert (try membership(mut b)).is_err()
+    }
+}

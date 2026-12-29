@@ -1,0 +1,176 @@
+namespace cohors_peers
+
+pub fn membership(mut db: cohors_store.Store) -> cohors_replica.MembershipDocument
+    needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    let .Some(sm) = cohors_replica.latest_membership(mut db)? else {
+        fail cohors_core.CohorsError.guard_denied("unpaired")
+    }
+    let pin = cohors_replica.meta_get(mut db, cohors_replica.META_AUTHORITY_PUBKEY_HEX)? ?? ""
+    let key = cohors_replica.hex_decode(pin)?
+    let doc = cohors_replica.verify_and_decode_membership(sm, key.view_of())?
+    if doc.authority_public_key != key ||
+        cohors_replica.meta_get(mut db, cohors_replica.META_AUTHORITY_NODE_ID)? != .Some(doc.authority_node_id.clone()) ||
+        cohors_replica.meta_get(mut db, cohors_replica.META_CLUSTER_ID)? != .Some(doc.cluster_id.clone()) {
+        fail cohors_core.CohorsError.guard_denied("authority pin mismatch, recovery required")
+    }
+    doc
+}
+
+pub fn install(mut db: cohors_store.Store, sm: cohors_replica.SignedMembership) -> cohors_replica.MembershipDocument
+    needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    let current = cohors_replica.latest_membership_revision(mut db)?
+    if sm.revision < current { fail cohors_core.CohorsError.guard_denied("membership rollback") }
+    let pin = cohors_replica.meta_get(mut db, cohors_replica.META_AUTHORITY_PUBKEY_HEX)? ?? ""
+    let key = cohors_replica.hex_decode(pin)?
+    let next = cohors_replica.verify_and_decode_membership(sm, key.view_of())?
+    if cohors_replica.meta_get(mut db, cohors_replica.META_AUTHORITY_NODE_ID)? != .Some(next.authority_node_id.clone()) {
+        fail cohors_core.CohorsError.guard_denied("wrong authority")
+    }
+    if current > 0 {
+        let prior = membership(mut db)?
+        for old in prior.members {
+            let retained = for m in next.members {
+                if old.node_id != m.node_id { continue }
+                if old.revoked.is_some() { break old == m }
+                break old.origin == m.origin && old.public_key == m.public_key &&
+                    old.user_id == m.user_id && old.role == m.role && old.joined == m.joined
+            } else { false }
+            if !retained { fail cohors_core.CohorsError.guard_denied("member removed or rewritten") }
+        }
+    }
+    cohors_replica.apply_membership(mut db, sm)?
+}
+
+priv fn publish(mut db: cohors_store.Store, doc: cohors_replica.MembershipDocument) -> cohors_replica.SignedMembership
+    needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    let me = cohors_replica.local_identity(mut db)?
+    if me.node_id != doc.authority_node_id || me.recovery_mode {
+        fail cohors_core.CohorsError.guard_denied("desktop only")
+    }
+    let seed = cohors_replica.load_private_key("${db.path}.authority")?
+    let sm = cohors_replica.sign_membership(doc, seed.view_of())?
+    let _ = install(mut db, sm)?
+    sm
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Offer {
+    pub cluster: str
+    pub desktop: str
+    pub authority: Vec<u8>
+    pub node: str
+    pub owner: str
+    pub nonce: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Proof {
+    pub origin: str
+    pub key: Vec<u8>
+    pub signature: Vec<u8>
+}
+
+priv fn enrollment_bytes(offer: Offer, origin: str, key: Vec<u8>) -> Vec<u8> {
+    std.bytes.of_str(std.json.encode<Vec<str>>(["cohors-enroll-v1", std.json.encode(offer), origin.clone(), cohors_replica.hex_encode(key.view_of())]))
+}
+
+/// Called only after authenticating the desktop on the restricted enrollment endpoint.
+pub fn enroll(mut db: cohors_store.Store, offer: Offer, caller: str, pinned: str, local: TailStatus) -> Proof
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { cohors_core.CohorsError } {
+    if !local.online || caller != pinned || offer.desktop != pinned || offer.node != local.node_id ||
+        offer.owner != local.user_id || offer.node == pinned || offer.nonce.is_empty() {
+        fail cohors_core.CohorsError.guard_denied("enrollment identity mismatch")
+    }
+    let me = if db.scalar_i64("SELECT count(*) FROM kv_meta WHERE key LIKE 'replica.%'")? == .Some(0) &&
+        cohors_replica.latest_membership_revision(mut db)? == 0 {
+        cohors_replica.init_replica(mut db, offer.cluster, offer.node, pinned, offer.authority.view_of())?
+    } else {
+        cohors_replica.local_identity(mut db)?
+    }
+    if me.recovery_mode || me.cluster_id != offer.cluster || me.node_id != offer.node ||
+        cohors_replica.meta_get(mut db, cohors_replica.META_AUTHORITY_NODE_ID)? != .Some(pinned.clone()) ||
+        cohors_replica.meta_get(mut db, cohors_replica.META_AUTHORITY_PUBKEY_HEX)? != .Some(cohors_replica.hex_encode(offer.authority.view_of())) {
+        fail cohors_core.CohorsError.guard_denied("pin mismatch, explicit recovery required")
+    }
+    let seed = cohors_replica.load_private_key(cohors_replica.key_path_of(db.path))?
+    let bytes = enrollment_bytes(offer, me.origin, me.public_key)
+    Proof { origin: me.origin, key: me.public_key, signature: cohors_replica.sign_bytes(seed.view_of(), bytes.view_of())? }
+}
+
+pub fn offer_for(doc: cohors_replica.MembershipDocument, node: str) -> Offer
+    needs { std.sys.Random } fails { cohors_core.CohorsError } {
+    for m in doc.members {
+        if m.node_id == doc.authority_node_id && m.revoked.is_none() {
+            return Offer { cluster: doc.cluster_id.clone(), desktop: m.node_id.clone(), authority: doc.authority_public_key.clone(),
+                node: node.clone(), owner: m.user_id.clone(), nonce: cohors_replica.generate_origin()? }
+        }
+    }
+    fail cohors_core.CohorsError.guard_denied("no active desktop")
+}
+
+/// Owner control socket only. A web device never supplies an origin or key.
+pub fn add(mut db: cohors_store.Store, offer: Offer, verified_node: str, web: bool, proof: Option<Proof>) -> cohors_replica.SignedMembership
+    needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    let doc = membership(mut db)?
+    if offer.node != verified_node || offer.desktop != doc.authority_node_id || offer.cluster != doc.cluster_id ||
+        offer.authority != doc.authority_public_key || !admit(doc, offer.desktop, offer.owner, true) ||
+        web == proof.is_some() || offer.nonce.is_empty() {
+        fail cohors_core.CohorsError.guard_denied("invalid peer add")
+    }
+    let entry = cohors_replica.MemberEntry { node_id: offer.node.clone(), user_id: offer.owner.clone(),
+        role: "web", joined: doc.revision + 1, origin: .None, public_key: .None,
+        revoked: .None, revoked_last_seq: .None, revoked_prefix_digest: .None }
+    if proof is .Some(p) {
+        let bytes = enrollment_bytes(offer, p.origin, p.key)
+        if !cohors_replica.verify_bytes(p.key.view_of(), bytes.view_of(), p.signature.view_of()) {
+            fail cohors_core.CohorsError.guard_denied("invalid enrollment proof")
+        }
+        entry.role = "replica"
+        entry.origin = .Some(p.origin.clone())
+        entry.public_key = .Some(p.key.clone())
+    }
+    doc.members.push(entry)
+    doc.revision += 1
+    publish(mut db, doc)?
+}
+
+/// Each Ed25519 signature commits to the complete canonical envelope. Hash the
+/// fixed-width signatures in sequence order so page boundaries never affect the digest.
+pub fn prefix(mut db: cohors_store.Store, origin: str, limit: i64) -> str
+    needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    let rows = db.query_params("SELECT seq, signature FROM change_log WHERE origin=? AND seq<=? ORDER BY seq",
+        [bsqlite.OwnedVal.text(origin), bsqlite.OwnedVal.Int(limit)])?
+    let hash = std.crypto.Sha256.new()
+    if rows.len().to_i64() != limit { fail cohors_core.CohorsError.conflict("incomplete prefix") }
+    for i in 0..rows.len() {
+        let seq = if rows.cell(i, 0) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+        let sig: Vec<u8> = if rows.cell(i, 1) is .Some(v) {
+            if v.as_blob() is .Some(s) { s.to_vec() } else { [] }
+        } else { [] }
+        if seq != i.to_i64() + 1 || sig.len() != 64 { fail cohors_core.CohorsError.conflict("invalid prefix") }
+        hash.update(sig.view_of())
+    }
+    cohors_replica.hex_encode(hash.finish().to_vec().view_of())
+}
+
+pub fn remove(mut db: cohors_store.Store, node: str) -> cohors_replica.SignedMembership
+    needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    let doc = membership(mut db)?
+    if node == doc.authority_node_id { fail cohors_core.CohorsError.guard_denied("cannot remove desktop") }
+    for i in 0..doc.members.len() {
+        let .Some(m) = doc.members.get_cloned(i) else { continue }
+        if m.node_id != node || m.revoked.is_some() { continue }
+        doc.revision += 1
+        m.revoked = .Some(doc.revision)
+        if m.origin is .Some(origin) {
+            let limit = for f in cohors_replica.frontier(mut db)? {
+                if f.origin == origin { break f.applied }
+            } else { 0 }
+            m.revoked_last_seq = .Some(limit)
+            m.revoked_prefix_digest = .Some(prefix(mut db, origin, limit)?)
+        }
+        if (try doc.members.replace(i, m)).is_err() { fail cohors_core.CohorsError.conflict("missing member") }
+        return publish(mut db, doc)?
+    }
+    fail cohors_core.CohorsError.invalid_input("unknown or revoked peer")
+}

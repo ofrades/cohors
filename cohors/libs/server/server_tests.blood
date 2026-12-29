@@ -1022,11 +1022,11 @@ test "private Unix bridge serves verified phone and closes after membership remo
             assert sockets.bridges.len() == 1
             assert std.sys.Net.readable(stream)? > 0
             let data = std.bytes.Bytes.new()
-            for j in 0..50 {
-                tail_turn(mut sockets, shared, cfg, start + 40 + j)
+            let deadline = std.sys.Clock.now() + 1000000000u64
+            while std.sys.Clock.now() < deadline {
+                tail_turn(mut sockets, shared, cfg, start + 40)
                 if std.sys.Net.readable(stream)? > 0 { let _ = std.sys.Net.recv(stream, mut data)? }
                 if data.to_str()?.contains("event: bw-op") { break }
-                std.sys.Clock.sleep(std.time.millis(2i64))
             }
             assert data.to_str()?.contains("event: bw-op")
             std.sync.Shared.with_mutex(shared, { mut st =>

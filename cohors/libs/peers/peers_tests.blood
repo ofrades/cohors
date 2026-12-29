@@ -61,6 +61,7 @@ test "desktop proof, recovery pins, web-only admission and offline revocation su
 }
 
 priv layer Loopback(local: str, remote: str): TailIdentity {
+    fn address(node: str) -> Option<str> { if node == remote { .Some("127.0.0.1") } else { .None } }
     fn status() -> TailStatus {
         TailStatus { online: true, ipv4: .Some("127.0.0.1"), node_id: local.clone(), user_id: "42", tailnet: "test" }
     }
@@ -258,5 +259,51 @@ test "queued web enrollment survives restart and waits for verified device" {
         assert pending(mut reopened)?.is_empty()
         assert admit(membership(mut reopened)?, "phone", "42", false)
         assert !admit(membership(mut reopened)?, "phone", "42", true)
+    }
+}
+
+test "pinned enrollment over loopback installs membership before automatic two-way exchange" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors-enroll-http")?
+        defer cleanup(move tmp)
+        let dir = tmp.path()
+        let b = cohors_store.Store.open("$dir/b/db")?
+        defer cohors_store.Store.close(move b)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let done = scope {
+            let client = fork {
+                provide { Loopback("a", "b") } {
+                    try {
+                        let a = desktop(dir)?
+                        defer cohors_store.Store.close(move a)
+                        queue_add(mut a, Enrollment { node_id: "b" })?
+                        retry_pending(mut a, port)?
+                        project(mut a, "a", "AAA")?
+                        pending(mut a)?.is_empty()
+                    } catch { e => {
+                        std.sys.Stdio.eprintln(e.text())
+                        false
+                    } }
+                }
+            }
+            let served: Option<()> = try { provide { Loopback("b", "a") } {
+                ready(listener, std.sys.Interest.of(.Readable), std.sys.Clock.now() + 5000000000u64)?
+                let fd = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move fd)
+                let caller = TailIdentity.lookup(kernel_ip(fd)?) ?? ""
+                serve_enrollment(mut b, fd, caller, "a", TailIdentity.status())?
+            } }
+            client.join()? && served.is_some()
+        }
+        assert done
+        assert admit(membership(mut b)?, "b", "42", true)
+        project(mut b, "b", "BBB")?
+        round_trip(mut b, dir, "b", "a")?
+        assert b.scalar_i64("SELECT count(*) FROM projects")? == .Some(2)
+        let reopened = cohors_store.Store.open("$dir/a/db")?
+        defer cohors_store.Store.close(move reopened)
+        assert reopened.scalar_i64("SELECT count(*) FROM projects")? == .Some(2)
     }
 }

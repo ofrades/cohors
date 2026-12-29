@@ -223,3 +223,27 @@ priv fn poll_peers(mut db: cohors_store.Store, destinations: Vec<Destination>, m
     }
     report
 }
+
+/// Resolve live destinations from the signed roster on each discovery pass.
+/// The TCP client separately verifies the selected address before sending.
+pub layer PeerManager.Discovery(port: u16): PeerManager
+    needs { TailIdentity, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Random } {
+    let box: std.sync.Shared<std.sync.Mutex<Map<str, PollState>>> = poll_box()
+    defer close_poll_box(move box)
+    fn tick(mut db: cohors_store.Store, now_ms: u64, commit_epoch: u64) -> PeerManagerReport {
+        let .Ok(doc) = try membership(mut db) else {
+            return PeerManagerReport { error: .Some("membership unavailable") }
+        }
+        let local = TailIdentity.status()
+        let destinations: Vec<Destination> = []
+        for m in doc.members {
+            if m.node_id == local.node_id || m.revoked.is_some() || m.role != "replica" { continue }
+            if TailIdentity.address(m.node_id) is .Some(ip) {
+                destinations.push(Destination { node: m.node_id.clone(), ip: ip.clone(), port })
+            }
+        }
+        std.sync.Shared.with_mutex(box, { mut states =>
+            poll_peers(mut db, destinations, mut states, now_ms, commit_epoch)
+        })
+    }
+}

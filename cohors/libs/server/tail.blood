@@ -123,7 +123,7 @@ priv fn board_principal(shared: view std.sync.Shared<std.sync.Mutex<ServerState>
 
 priv fn tail_turn(mut sockets: TailSockets, shared: std.sync.Shared<std.sync.Mutex<ServerState>>, cfg: DaemonConfig, now: u64)
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Env,
-        std.os.Libc, cohors_peers.TailIdentity, http.SseHub, cohors_dux.T3Client } {
+        std.os.Libc, cohors_peers.TailIdentity, cohors_dux.T3Client } {
     if sockets.bridges.len() < 16 {
         let accepted = try std.sys.Net.accept_nonblocking(sockets.board)
         match move accepted {
@@ -171,6 +171,53 @@ priv fn tail_turn(mut sockets: TailSockets, shared: std.sync.Shared<std.sync.Mut
                 let served: Option<()> = try cohors_peers.serve_accepted(mut st.store, fd)
                 if served.is_some() { st.commit_epoch += 1 }
             })
+        }
+    }
+}
+
+/// Only the enrollment protocol is available until the pinned authority sends
+/// the first signed document. No board, worker or effect dispatcher runs here.
+priv fn await_pairing(cfg: DaemonConfig, desktop: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, cohors_peers.TailIdentity }
+    fails { cohors_core.CohorsError } {
+    if !cfg.tailscale || desktop.is_empty() { fail cohors_core.CohorsError.invalid_input("desktop pin requires tailnet") }
+    let db = cohors_store.Store.open("${cfg.data_dir}/cohors.sqlite3")?
+    defer cohors_store.Store.close(move db)
+    if cohors_replica.latest_membership_revision(mut db)? > 0 {
+        if cohors_peers.membership(mut db)?.authority_node_id != desktop {
+            fail cohors_core.CohorsError.guard_denied("desktop pin changed, recovery required")
+        }
+        return
+    }
+    loop {
+        let local = cohors_peers.TailIdentity.status()
+        let address = local.ipv4 ?? ""
+        if !local.online || !cohors_peers.tail_ip(address) {
+            std.sys.Clock.sleep(std.time.millis(1000i64))
+            continue
+        }
+        let .Ok(ip) = try std.sys.Ipv4Addr.parse(address) else { continue }
+        let bound = try std.sys.Net.listen(std.sys.SocketAddr.v4(ip, cfg.peer_port), std.sys.ListenOptions { backlog: 4 })
+        let listener = match move bound {
+            .Ok(fd) => fd
+            .Err(e) => fail cohors_store.io_fail("enrollment bind", e)
+        }
+        defer std.sys.Net.close_quiet(move listener)
+        if (try std.sys.Net.set_nonblocking(listener, true)).is_err() {
+            fail cohors_core.CohorsError.storage("cannot set enrollment listener nonblocking")
+        }
+        for _i in 0..20 {
+            let accepted = try std.sys.Net.accept_nonblocking(listener)
+            match move accepted {
+                .Err(_) => std.sys.Clock.sleep(std.time.millis(50i64))
+                .Ok(fd) => {
+                    defer std.sys.Net.close_quiet(move fd)
+                    let caller = cohors_peers.TailIdentity.lookup(cohors_peers.kernel_ip(fd) ?? "") ?? ""
+                    if caller != desktop { continue }
+                    let received: Option<()> = try cohors_peers.serve_enrollment(mut db, fd, caller, desktop, local)
+                    if received.is_some() || cohors_replica.latest_membership_revision(mut db)? > 0 { return }
+                }
+            }
         }
     }
 }

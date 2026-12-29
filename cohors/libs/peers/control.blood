@@ -46,8 +46,8 @@ pub fn resolve_address(status: str, node: str) -> Option<str> {
     } catch { std.json.Bad { .. } => .None }
 }
 
-priv fn request_proof(offer: Offer, ip: str, port: u16) -> Proof
-    needs { TailIdentity, std.sys.Net, std.sys.Clock, std.sys.Poll }
+priv fn request_proof(mut db: cohors_store.Store, offer: Offer, ip: str, port: u16)
+    needs { TailIdentity, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, cohors_core.CohorsError } {
     let .Ok(addr) = try std.sys.Ipv4Addr.parse(ip) else { fail cohors_core.CohorsError.invalid_input("invalid address") }
     let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(addr, port), .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
@@ -58,7 +58,21 @@ priv fn request_proof(offer: Offer, ip: str, port: u16) -> Proof
     send_frame(fd, "POST /v1/enroll HTTP/1.1", std.json.encode(offer), end)?
     let (line, body) = receive(fd, end)?
     if line != OK { fail cohors_core.CohorsError.guard_denied("enrollment refused") }
-    decode<Proof>(body)?
+    let proof = decode<Proof>(body)?
+    let doc = membership(mut db)?
+    let existing = for m in doc.members {
+        if m.node_id == offer.node {
+            if m.revoked.is_some() || m.origin != .Some(proof.origin.clone()) || m.public_key != .Some(proof.key.clone()) {
+                fail cohors_core.CohorsError.guard_denied("enrollment identity changed")
+            }
+            break true
+        }
+    } else { false }
+    if !existing { let _ = add(mut db, offer, offer.node, false, .Some(proof))? }
+    let .Some(sm) = cohors_replica.latest_membership(mut db)? else { fail cohors_core.CohorsError.guard_denied("unpaired") }
+    send_frame(fd, "POST /v1/install HTTP/1.1", std.json.encode(sm), end)?
+    let (ack, _) = receive(fd, end)?
+    if ack != OK { fail cohors_core.CohorsError.guard_denied("membership unconfirmed") }
 }
 
 pub fn retry_pending(mut db: cohors_store.Store, port: u16)
@@ -72,7 +86,7 @@ pub fn retry_pending(mut db: cohors_store.Store, port: u16)
     let kept: Vec<Enrollment> = []
     for item in queue {
         let known = for m in doc.members {
-            if m.node_id == item.node_id { break true }
+            if m.node_id == item.node_id && (item.web || m.revoked.is_some()) { break true }
         } else { false }
         if known { continue }
         let ip = TailIdentity.address(item.node_id) ?? ""
@@ -81,15 +95,12 @@ pub fn retry_pending(mut db: cohors_store.Store, port: u16)
             continue
         }
         let offer = offer_for(doc, item.node_id)?
-        let proof: Option<Proof> = if item.web { .None } else {
-            let got: Option<Proof> = try request_proof(offer, ip, port)
-            if got.is_none() {
-                kept.push(item.clone())
-                continue
-            }
-            got
+        if item.web {
+            let _ = add(mut db, offer, item.node_id, true, .None)?
+        } else {
+            let sent: Option<()> = try request_proof(mut db, offer, ip, port)
+            if sent.is_none() { kept.push(item.clone()) }
         }
-        let _ = add(mut db, offer, item.node_id, item.web, proof)?
     }
     cohors_replica.meta_set(mut db, QUEUE, std.json.encode(kept))?
 }
@@ -105,4 +116,15 @@ pub fn serve_enrollment(mut db: cohors_store.Store, fd: std.os.Fd, caller: str, 
     if line != "POST /v1/enroll HTTP/1.1" { fail cohors_core.CohorsError.guard_denied("enrollment only") }
     let proof = enroll(mut db, decode<Offer>(body)?, caller, pinned, local)?
     send_frame(fd, OK, std.json.encode(proof), end)?
+    let (next, message) = receive(fd, end)?
+    if next != "POST /v1/install HTTP/1.1" { fail cohors_core.CohorsError.guard_denied("membership required") }
+    let sm = decode<cohors_replica.SignedMembership>(message)?
+    let doc = cohors_replica.verify_and_decode_membership(sm, decode<Offer>(body)?.authority.view_of())?
+    let matches = for m in doc.members {
+        if m.node_id == local.node_id && m.user_id == local.user_id && m.role == "replica" && m.revoked.is_none() &&
+            m.origin == .Some(proof.origin.clone()) && m.public_key == .Some(proof.key.clone()) { break true }
+    } else { false }
+    if !matches { fail cohors_core.CohorsError.guard_denied("membership omits offered identity") }
+    let _ = install(mut db, sm)?
+    send_frame(fd, OK, "", end)?
 }

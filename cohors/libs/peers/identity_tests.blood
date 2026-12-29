@@ -1,0 +1,19 @@
+namespace cohors_peers
+
+test "LocalAPI binds WhoIs to current IP, owner, untagged node and tailnet" {
+    let status = """
+        {"BackendState":"Running","Self":{"ID":"desktop","UserID":42,"TailscaleIPs":["100.64.0.1"]},"CurrentTailnet":{"Name":"home"},"Peer":{"key":{"ID":"phone","UserID":42,"TailscaleIPs":["100.64.0.2"]}}}
+        """
+    let who = """
+        {"Node":{"StableID":"phone","Tags":[]},"UserProfile":{"ID":42}}
+        """
+    assert resolve_node(status, who, "100.64.0.2", 42, "home") == .Some("phone")
+    assert resolve_node(status, who, "100.64.0.3", 42, "home").is_none()
+    assert resolve_node(status, who.replace("42", "52"), "100.64.0.2", 42, "home").is_none()
+    assert resolve_node(status, who.replace("[]", "[\"tag:x\"]"), "100.64.0.2", 42, "home").is_none()
+    assert resolve_node(status, who, "100.64.0.2", 42, "other").is_none()
+    assert resolve_node(status, who.replace("phone", "unknown"), "100.64.0.2", 42, "home").is_none()
+    assert !parse_status("", 42, "home").online
+    assert !parse_status(status.replace("Running", "Stopped"), 42, "home").online
+    assert !tail_ip("0.0.0.0") && !tail_ip("192.168.1.1") && !tail_ip("100.128.0.1")
+}

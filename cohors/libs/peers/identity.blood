@@ -1,0 +1,153 @@
+namespace cohors_peers
+
+/// Current Tailscale node identity & status from LocalAPI (or Fake in tests).
+@derive(Eq, Show)
+pub struct TailStatus {
+    pub online: bool = false
+    pub ipv4: Option<str> = .None
+    pub node_id: str = "local"
+    pub user_id: str = "rex"
+    pub tailnet: str = ""
+}
+
+/// Tailscale identity provider (`cohors_peers.TailIdentity`).
+pub service TailIdentity default TailIdentity.LocalOnly {
+    fn status() -> TailStatus
+    fn lookup(_ip: str) -> Option<str> { .None }
+}
+
+pub layer TailIdentity.LocalOnly: TailIdentity {
+    fn status() -> TailStatus {
+        TailStatus {
+            online: false,
+            ipv4: .None,
+            node_id: "local",
+            user_id: "rex",
+            tailnet: "",
+        }
+    }
+}
+
+pub layer TailIdentity.Static(st: TailStatus): TailIdentity {
+    fn status() -> TailStatus {
+        st.clone()
+    }
+}
+
+/// Outcome of one periodic or commit-triggered peer sync cycle.
+@derive(Eq, Show)
+pub struct PeerManagerReport {
+    pub ingested_changes: u64 = 0u64
+    pub revoked_nodes: Vec<str> = []
+    pub error: Option<str> = .None
+}
+
+/// Peer synchronization hook seam for Package 08a (`cohors_peers.PeerManager`).
+pub service PeerManager default PeerManager.None {
+    fn tick(now_ms: u64, commit_epoch: u64) -> PeerManagerReport
+}
+
+pub layer PeerManager.None: PeerManager {
+    fn tick(_now_ms: u64, _commit_epoch: u64) -> PeerManagerReport {
+        PeerManagerReport {}
+    }
+}
+
+/// Only canonical CGNAT literals are valid LocalAPI query parameters.
+pub fn tail_ip(ip: str) -> bool {
+    let .Ok(addr) = try std.sys.Ipv4Addr.parse(ip) else { return false }
+    let bytes = addr.octets()
+    addr.text() == ip && bytes[0] == 100u8 && bytes[1] >= 64u8 && bytes[1] < 128u8
+}
+
+
+pub fn kernel_ip(fd: std.os.Fd) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    std.sys.Ipv4Addr.from_bits(std.os.peer_addr(fd)?).text()
+}
+
+priv fn untagged(node: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let .Some(tags) = node.get_field("Tags")? else { return true }
+    tags.next_elem()?.is_none()
+}
+
+pub fn parse_status(body: str, owner: u64, domain: str) -> TailStatus {
+    try {
+        let root = std.json.Cursor.new(body)
+        let node = root.field("Self")?
+        let ip = node.field("TailscaleIPs")?.index(0)?.as_str()?
+        let id = node.field("ID")?.as_str()?
+        if root.field("BackendState")?.as_str()? != "Running" || !tail_ip(ip) ||
+            id.is_empty() || owner == 0 || node.field("UserID")?.as_u64()? != owner ||
+            domain.is_empty() || root.field("CurrentTailnet")?.field("Name")?.as_str()? != domain ||
+            !untagged(node)? {
+            return TailStatus {}
+        }
+        TailStatus { online: true, ipv4: .Some(ip), node_id: id, user_id: "$owner", tailnet: domain.clone() }
+    } catch { std.json.Bad { .. } => TailStatus {} }
+}
+
+/// Resolve both directions against current status and WhoIs. No HTTP headers enter here.
+pub fn resolve_node(status: str, whois: str, ip: str, owner: u64, domain: str) -> Option<str> {
+    if !tail_ip(ip) || !parse_status(status, owner, domain).online { return .None }
+    try {
+        let who = std.json.Cursor.new(whois)
+        let node = who.field("Node")?
+        let id = node.field("StableID")?.as_str()?
+        if id.is_empty() || !untagged(node)? || who.field("UserProfile")?.field("ID")?.as_u64()? != owner {
+            return .None
+        }
+        let peers = std.json.Cursor.new(status).field("Peer")?
+        while peers.next_field()? is .Some(field) {
+            let peer = field.value
+            if peer.field("ID")?.as_str()? == id && peer.field("UserID")?.as_u64()? == owner &&
+                untagged(peer)? && peer.field("TailscaleIPs")?.index(0)?.as_str()? == ip {
+                return .Some(id)
+            }
+        }
+        .None
+    } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn admit(doc: cohors_replica.MembershipDocument, node: str, owner: str, sync: bool) -> bool {
+    for m in doc.members {
+        if m.node_id == node && m.user_id == owner && m.revoked is .None {
+            return m.role == "replica" || (!sync && m.role == "web")
+        }
+    }
+    false
+}
+
+priv fn local_api(socket: str, path: str) -> str
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Unix.connect(socket)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    std.sys.Net.send(fd, "GET /localapi/v0/$path HTTP/1.0\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n\r\n")?
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller)?
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+    let deadline = std.sys.Clock.now() + 250_000_000u64
+    let rx = std.bytes.Bytes.new()
+    while rx.len() < 1048576 {
+        let now = std.sys.Clock.now()
+        let events: Vec<std.sys.PollEvent> = Vec.with_capacity(1u64)
+        if now >= deadline || std.sys.Poll.wait(mut poller, mut events, .Some(deadline - now))? == 0 { return "" }
+        if std.sys.Net.recv_upto(fd, mut rx, 1048576 - rx.len())? == 0 { break }
+    }
+    if rx.len() >= 1048576 { return "" }
+    let raw = rx.to_str()?
+    if !raw.starts_with("HTTP/1.0 200 ") && !raw.starts_with("HTTP/1.1 200 ") { return "" }
+    raw.split("\r\n\r\n").get_cloned(1) ?? ""
+}
+
+pub layer TailIdentity.Live(socket: str, owner: u64, domain: str): TailIdentity
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    fn status() -> TailStatus {
+        parse_status(local_api(socket, "status") ?? "", owner, domain)
+    }
+    fn lookup(ip: str) -> Option<str> {
+        if !tail_ip(ip) { return .None }
+        resolve_node(local_api(socket, "status") ?? "", local_api(socket, "whois?addr=$ip") ?? "", ip, owner, domain)
+    }
+}

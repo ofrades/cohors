@@ -81,7 +81,7 @@ priv fn make_test_state(base_dir: str, node_id: str, port: u16) -> ServerState
         peer_port: 0u16,
         enable_dbus: false,
     }
-    init_server_state(cfg, port, TailStatus {
+    init_server_state(cfg, port, cohors_peers.TailStatus {
         online: false,
         ipv4: .None,
         node_id: node_id.clone(),
@@ -831,7 +831,7 @@ test "ephemeral-port BoundServer serves SSR, assets, and live bw-op SSE frames o
                     })?
                     defer http.ServerHandle.release(move handle)
                     let port = handle.port()
-                    let _ = update_bound_port(shared, port, false, TailStatus {})
+                    let _ = update_bound_port(shared, port, false, cohors_peers.TailStatus {})
                     match ready_ch.try_send((port, handle.share())) {
                         .Ok(_) => ()
                         .Err(e) => match move e {

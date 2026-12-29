@@ -2,7 +2,7 @@ namespace cohors_server
 
 // Single-writer `cohors` daemon:
 // - Exclusive per-directory store lock & replica initialization
-// - Loopback `127.0.0.1:<port>` HTTP/SSE listener (never wildcard) + 08a TailIdentity seam
+// - Loopback `127.0.0.1:<port>` HTTP/SSE listener (never wildcard) + 08a cohors_peers.TailIdentity seam
 // - `0600` Unix control socket (`$runtime_dir/ctl.sock`) + `0600` `service.json`
 // - `DesktopNotifier` D-Bus action loop (`ActionInvoked` -> ticketed inbox open / FYI dismiss)
 // - Periodic ticks: 50ms IPC/D-Bus/clock, 2s peer sync, 5s dux+inbox, 30s sidebar group,
@@ -30,60 +30,6 @@ pub struct DaemonConfig {
     pub enable_dbus: bool = true
 }
 
-// --- 08a Tailnet & PeerSync seams (replaced by `cohors_peers` in Package 08a) ---
-
-/// Current Tailscale node identity & status from LocalAPI (or Fake in tests).
-@derive(Eq, Show)
-pub struct TailStatus {
-    pub online: bool = false
-    pub ipv4: Option<str> = .None
-    pub node_id: str = "local"
-    pub user_id: str = "rex"
-    pub tailnet: str = ""
-}
-
-/// Tailscale identity provider seam for Package 08a (`cohors_peers.TailIdentity`).
-pub service TailIdentity default TailIdentity.LocalOnly {
-    fn status() -> TailStatus
-}
-
-pub layer TailIdentity.LocalOnly: TailIdentity {
-    fn status() -> TailStatus {
-        TailStatus {
-            online: false,
-            ipv4: .None,
-            node_id: "local",
-            user_id: "rex",
-            tailnet: "",
-        }
-    }
-}
-
-pub layer TailIdentity.Static(st: TailStatus): TailIdentity {
-    fn status() -> TailStatus {
-        st.clone()
-    }
-}
-
-/// Outcome of one periodic or commit-triggered peer sync cycle.
-@derive(Eq, Show)
-pub struct PeerSyncReport {
-    pub ingested_changes: u64 = 0u64
-    pub revoked_nodes: Vec<str> = []
-    pub error: Option<str> = .None
-}
-
-/// Peer synchronization hook seam for Package 08a (`cohors_peers.PeerManager`).
-pub service PeerSync default PeerSync.None {
-    fn tick(now_ms: u64, commit_epoch: u64) -> PeerSyncReport
-}
-
-pub layer PeerSync.None: PeerSync {
-    fn tick(_now_ms: u64, _commit_epoch: u64) -> PeerSyncReport {
-        PeerSyncReport {}
-    }
-}
-
 // --- Store & ServerState bootstrap ---
 
 /// Opens the exclusive `cohors.sqlite3` store in `cfg.data_dir`, ensures local replica
@@ -91,7 +37,7 @@ pub layer PeerSync.None: PeerSync {
 pub fn init_server_state(
     cfg: DaemonConfig,
     bound_port: u16,
-    tail: TailStatus,
+    tail: cohors_peers.TailStatus,
 ) -> ServerState
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { cohors_core.CohorsError } {
@@ -111,12 +57,13 @@ pub fn init_server_state(
             .Ok(existing) => existing
             .Err(_) => {
                 let cluster_id = cohors_board_web.mint_random_token()?
-                let (created_id, _seed, _sm) = cohors_replica.init_authority_replica(
+                let (created_id, seed, _sm) = cohors_replica.init_authority_replica(
                     mut store,
                     cluster_id,
                     node_id,
                     user_id,
                 )?
+                cohors_replica.save_private_key("${store.path}.authority", seed.view_of())?
                 created_id
             }
         }
@@ -270,8 +217,8 @@ priv fn run_daemon_tick(
         std.sys.Net,
         std.sys.Process,
         http.SseHub,
-        TailIdentity,
-        PeerSync,
+        cohors_peers.TailIdentity,
+        cohors_peers.PeerManager,
         cohors_notify.DesktopNotifier,
         cohors_feedback.WorkerClient,
         cohors_feedback.TriageRunner,
@@ -303,12 +250,12 @@ priv fn run_daemon_tick(
         return .Stop
     }
 
-    // 4. Every 2s or on commit: TailIdentity discovery + PeerSync tick.
+    // 4. Every 2s or on commit: cohors_peers.TailIdentity discovery + cohors_peers.PeerManager tick.
     if now_ms >= sched.last_peer_ms + PEER_SYNC_INTERVAL_MS || commit_epoch != sched.last_sync_epoch {
         sched.last_peer_ms = now_ms
         sched.last_sync_epoch = commit_epoch
         if cfg.tailscale {
-            let tstat = TailIdentity.status()
+            let tstat = cohors_peers.TailIdentity.status()
             if tstat.online {
                 if tstat.ipv4 is .Some(ip) {
                     let changed = match sched.last_tail_ip {
@@ -318,6 +265,7 @@ priv fn run_daemon_tick(
                     if changed {
                         sched.last_tail_ip = .Some(ip.clone())
                         std.sync.Shared.with_mutex(shared, { mut st =>
+                            st.allowed_hosts = AllowedHosts.for_loopback(st.port)
                             st.allowed_hosts.with_extra("$ip:${st.port}")
                         })
                     }
@@ -329,7 +277,7 @@ priv fn run_daemon_tick(
                 })
             }
         }
-        let report = PeerSync.tick(now_ms, commit_epoch)
+        let report = cohors_peers.PeerManager.tick(now_ms, commit_epoch)
         if !report.revoked_nodes.is_empty() {
             let all_conns: Vec<http.ConnId> = std.sync.Shared.with_mutex(shared, { mut st =>
                 let acc: Vec<http.ConnId> = []
@@ -561,8 +509,8 @@ priv layer DaemonTicker(
         std.sys.Net,
         std.sys.Process,
         http.SseHub,
-        TailIdentity,
-        PeerSync,
+        cohors_peers.TailIdentity,
+        cohors_peers.PeerManager,
         cohors_notify.DesktopNotifier,
         cohors_feedback.WorkerClient,
         cohors_feedback.TriageRunner,
@@ -582,7 +530,7 @@ priv fn update_bound_port(
     shared: view std.sync.Shared<std.sync.Mutex<ServerState>>,
     bound_port: u16,
     tailscale: bool,
-    tail: TailStatus,
+    tail: cohors_peers.TailStatus,
 ) -> str {
     std.sync.Shared.with_mutex(shared, { mut st =>
         st.port = bound_port
@@ -600,8 +548,8 @@ priv fn update_bound_port(
 priv fn run_daemon_inner(cfg: DaemonConfig) -> u8
     needs {
         std.sys.Host,
-        TailIdentity,
-        PeerSync,
+        cohors_peers.TailIdentity,
+        cohors_peers.PeerManager,
         cohors_notify.DesktopNotifier,
         cohors_feedback.WorkerClient,
         cohors_feedback.TriageRunner,
@@ -610,7 +558,7 @@ priv fn run_daemon_inner(cfg: DaemonConfig) -> u8
         cohors_rex_inbox.ReplyDelivery,
     }
     fails { cohors_core.CohorsError } {
-    let tail = if cfg.tailscale { TailIdentity.status() } else { TailStatus {} }
+    let tail = if cfg.tailscale { cohors_peers.TailIdentity.status() } else { cohors_peers.TailStatus {} }
     let state = init_server_state(cfg, cfg.port, tail)?
     let shared = std.sync.Shared.new_mutex(move state)
     defer std.sync.Shared.release_mutex_with(move shared, { move st => st.close() })
@@ -703,8 +651,8 @@ priv fn run_daemon_inner(cfg: DaemonConfig) -> u8
 pub fn run_daemon(cfg: DaemonConfig) -> u8
     needs {
         std.sys.Host,
-        TailIdentity,
-        PeerSync,
+        cohors_peers.TailIdentity,
+        cohors_peers.PeerManager,
         cohors_notify.DesktopNotifier,
         cohors_feedback.WorkerClient,
         cohors_feedback.TriageRunner,
@@ -735,8 +683,8 @@ priv fn run_daemon_with_ready_inner(
         std.sys.Net,
         std.sys.Poll,
         std.sys.Process,
-        TailIdentity,
-        PeerSync,
+        cohors_peers.TailIdentity,
+        cohors_peers.PeerManager,
         cohors_notify.DesktopNotifier,
         cohors_feedback.WorkerClient,
         cohors_feedback.TriageRunner,
@@ -745,7 +693,7 @@ priv fn run_daemon_with_ready_inner(
         cohors_rex_inbox.ReplyDelivery,
     }
     fails { cohors_core.CohorsError } {
-    let tail = if cfg.tailscale { TailIdentity.status() } else { TailStatus {} }
+    let tail = if cfg.tailscale { cohors_peers.TailIdentity.status() } else { cohors_peers.TailStatus {} }
     let state = init_server_state(cfg, cfg.port, tail)?
     let shared = std.sync.Shared.new_mutex(move state)
     defer std.sync.Shared.release_mutex_with(move shared, { move st => st.close() })
@@ -839,8 +787,8 @@ pub fn run_daemon_with_ready(
         std.sys.Net,
         std.sys.Poll,
         std.sys.Process,
-        TailIdentity,
-        PeerSync,
+        cohors_peers.TailIdentity,
+        cohors_peers.PeerManager,
         cohors_notify.DesktopNotifier,
         cohors_feedback.WorkerClient,
         cohors_feedback.TriageRunner,

@@ -1,0 +1,858 @@
+namespace cohors_domain
+
+// Comprehensive test suite for `cohors_domain` using synthetic `std.sys.MemFs`
+// stores, `std.sys.Env.Test`, and two-replica sync helpers.
+
+priv fn desktop_owner() -> CallerContext {
+    CallerContext {
+        is_owner: true,
+        actor_node: "desktop",
+        host_id: "desktop",
+        thread_id: .None,
+    }
+}
+
+priv fn desktop_agent(tid: str) -> CallerContext {
+    CallerContext {
+        is_owner: false,
+        actor_node: "desktop",
+        host_id: "desktop",
+        thread_id: .Some(tid.clone()),
+    }
+}
+
+priv fn close_tmp(move tmp: std.r#test.TempDir) needs { std.sys.Fs, std.sys.Stdio } {
+    try { std.r#test.TempDir.close(move tmp)? } catch { e => std.sys.Stdio.eprintln("cleanup failed: $e") }
+}
+
+priv fn laptop_owner() -> CallerContext {
+    CallerContext {
+        is_owner: true,
+        actor_node: "laptop",
+        host_id: "laptop",
+        thread_id: .None,
+    }
+}
+
+priv fn open_mem_store(path: str) -> cohors_store.Store
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { cohors_core.CohorsError } {
+    cohors_store.Store.open(path)?
+}
+
+/// Initializes a single authority replica on `desktop` inside `dir`.
+priv fn setup_single_node(dir: str) -> cohors_store.Store
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { cohors_core.CohorsError } {
+    let s = open_mem_store(std.path.join(dir, "cohors.db"))?
+    errdefer cohors_store.Store.close(move s)
+    let _ = cohors_replica.init_authority_replica(mut s, "cluster-dom", "desktop", "rex-1")?
+    s
+}
+
+/// Initializes a two-node cluster (`desktop` authority + `laptop` peer) inside `dir`.
+priv fn setup_two_replicas(dir: str) -> (cohors_store.Store, cohors_store.Store)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { cohors_core.CohorsError } {
+    let a = open_mem_store(std.path.join(std.path.join(dir, "a"), "cohors.db"))?
+    errdefer cohors_store.Store.close(move a)
+    let b = open_mem_store(std.path.join(std.path.join(dir, "b"), "cohors.db"))?
+    errdefer cohors_store.Store.close(move b)
+
+    let (_id_a, auth_seed, sm1) = cohors_replica.init_authority_replica(mut a, "cluster-dom", "desktop", "rex-1")?
+    let auth_pub_arr = std.crypto.ed25519_public(cohors_replica.slice_to_array32(auth_seed.view_of())?)
+    let auth_pub = cohors_replica.array32_to_vec(auth_pub_arr)
+    let doc1 = cohors_replica.verify_and_decode_membership(sm1, auth_pub.view_of())?
+    let id_b = cohors_replica.init_replica(mut b, "cluster-dom", "laptop", "desktop", auth_pub.view_of())?
+
+    let members: Vec<cohors_replica.MemberEntry> = doc1.members.clone()
+    members.push(cohors_replica.MemberEntry {
+        node_id: "laptop",
+        user_id: "rex-1",
+        role: "replica",
+        origin: .Some(id_b.origin.clone()),
+        public_key: .Some(id_b.public_key.clone()),
+        joined: 2,
+        revoked: .None,
+        revoked_last_seq: .None,
+        revoked_prefix_digest: .None,
+    })
+    let doc2 = cohors_replica.MembershipDocument {
+        revision: 2,
+        cluster_id: "cluster-dom",
+        authority_node_id: "desktop",
+        authority_public_key: auth_pub,
+        members,
+    }
+    let sm2 = cohors_replica.sign_membership(doc2, auth_seed.view_of())?
+    let _ = cohors_replica.apply_membership(mut a, sm2)?
+    let _ = cohors_replica.apply_membership(mut b, sm2)?
+    (a, b)
+}
+
+/// Bidirectional full sync between two stores.
+priv fn sync_both(mut a: cohors_store.Store, mut b: cohors_store.Store)
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    loop {
+        let fb = cohors_replica.frontier(mut b)?
+        let page_ab = cohors_replica.missing(mut a, fb, cohors_replica.SyncLimits.default())?
+        let has_more_ab = page_ab.has_more
+        if page_ab.envelopes.len() > 0 {
+            let _ = cohors_replica.ingest(mut b, page_ab, .None)?
+        }
+        if !has_more_ab { break }
+    }
+    loop {
+        let fa = cohors_replica.frontier(mut a)?
+        let page_ba = cohors_replica.missing(mut b, fa, cohors_replica.SyncLimits.default())?
+        let has_more_ba = page_ba.has_more
+        if page_ba.envelopes.len() > 0 {
+            let _ = cohors_replica.ingest(mut a, page_ba, .None)?
+        }
+        if !has_more_ba { break }
+    }
+}
+
+// --- 1. Identity guard tests (`std.sys.Env.Test`) ---
+
+test "identity: clean owner shell defaults to kind=user and USER env" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("USER", "ofrades")
+        assert agent_context() is .None
+        let id = comment_identity(.None, .None)?
+        assert id.kind == cohors_core.CommentKind.User
+        assert id.author == "ofrades"
+    }
+}
+
+test "identity: T3CODE_THREAD_ID marks agent shell, refuses kind=user, COHORS_OWNER=1 overrides" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("T3CODE_THREAD_ID", "thr-1234567890abcdef")
+        std.sys.Env.TestControl.set("AI_AGENT", "claude-code")
+
+        let ctx = agent_context()
+        assert ctx is .Some(_)
+        if ctx is .Some(ac) {
+            assert ac.agent == "claude-code"
+            assert ac.thread == .Some("thr-1234567890abcdef")
+        }
+
+        let agent_id = comment_identity(.None, .None)?
+        assert agent_id.kind == cohors_core.CommentKind.Agent
+        assert agent_id.author == "agent (claude-code thr-1234)"
+
+        // Agent shell must be refused kind=user.
+        let denied = try comment_identity(.Some("user"), .None)
+        assert denied.is_err()
+
+        // COHORS_OWNER=1 escape hatch restores owner identity, while current_thread_id still sees thread.
+        std.sys.Env.TestControl.set("COHORS_OWNER", "1")
+        assert agent_context() is .None
+        assert current_thread_id() == .Some("thr-1234567890abcdef")
+        let owner_id = comment_identity(.Some("user"), .Some("rex"))?
+        assert owner_id.kind == cohors_core.CommentKind.User
+        assert owner_id.author == "rex"
+    }
+}
+
+// --- 2. Status guards & rigor tests ---
+
+test "guards: in_progress requires Spec:, in_review requires Contract:, --force adds [guard bypass]" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors-dom-g1")?
+        defer close_tmp(move tmp)
+        let s = setup_single_node(tmp.path())?
+        defer cohors_store.Store.close(move s)
+
+        let _ = create_project(mut s, desktop_owner(), CreateProjectInput { name: "Home", prefix: "HOM" }, "p1")?
+        let t1 = create_task(mut s, desktop_owner(), CreateTaskInput { project: "HOM", title: "Guard test" }, "t1")?
+        assert t1.key == "HOM-1"
+
+        // in_progress denied without Spec:
+        let r1 = try update_task(mut s, desktop_owner(), "HOM-1", UpdateTaskInput { status: .Some("in_progress") }, "u1")
+        assert r1.is_err()
+
+        // --force bypasses in_progress and records a [guard bypass] system comment.
+        let forced = update_task(mut s, desktop_owner(), "HOM-1", UpdateTaskInput { status: .Some("in_progress"), force: true }, "u2")?
+        assert forced.status == "in_progress"
+        let shown = show_task(mut s, "HOM-1")?
+        assert shown.comments.len() == 1
+        assert shown.comments[0].comment.kind == "system"
+        assert shown.comments[0].comment.body.contains("[guard bypass]")
+
+        // in_review denied without Contract:
+        let r2 = try update_task(mut s, desktop_owner(), "HOM-1", UpdateTaskInput { status: .Some("in_review") }, "u3")
+        assert r2.is_err()
+
+        // Add Spec: (low) then Contract: (high) -> rigor updates to high and in_review succeeds!
+        let _ = add_comment(mut s, desktop_agent("thr-dux"), "HOM-1", AddCommentInput {
+            body: "Spec:\nRigor: low\nScope: test",
+            author: .Some("dux"),
+        }, "c1")?
+        let _ = add_comment(mut s, desktop_agent("thr-praf"), "HOM-1", AddCommentInput {
+            body: "Contract:\nRigor: high\nFiles: tasks.blood",
+            author: .Some("praefectus"),
+        }, "c2")?
+
+        let reviewed = update_task(mut s, desktop_agent("thr-praf"), "HOM-1", UpdateTaskInput { status: .Some("in_review") }, "u4")?
+        assert reviewed.status == "in_review"
+        assert reviewed.rigor == .Some("high")
+    }
+}
+
+test "guards: done requires registered dux or owner and --force NEVER bypasses it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors-dom-g2")?
+        defer close_tmp(move tmp)
+        let s = setup_single_node(tmp.path())?
+        defer cohors_store.Store.close(move s)
+
+        let _ = create_project(mut s, desktop_owner(), CreateProjectInput { name: "Home", prefix: "HOM" }, "p1")?
+        let _ = create_task(mut s, desktop_owner(), CreateTaskInput { project: "HOM", title: "Done guard" }, "t1")?
+
+        // Non-owner with no registered dux -> denied even with force=true!
+        let d1 = try update_task(mut s, desktop_agent("thr-worker"), "HOM-1", UpdateTaskInput { status: .Some("done"), force: true }, "u1")
+        assert d1.is_err()
+
+        // Register dux thread.
+        let _ = dux_login(mut s, "thr-dux-main", "t3", .None, .Some("Dux"))?
+
+        // Other agent thread -> still denied even with force=true!
+        let d2 = try update_task(mut s, desktop_agent("thr-worker"), "HOM-1", UpdateTaskInput { status: .Some("done"), force: true }, "u2")
+        assert d2.is_err()
+
+        // Registered dux thread -> allowed!
+        let ok_dux = update_task(mut s, desktop_agent("thr-dux-main"), "HOM-1", UpdateTaskInput { status: .Some("done") }, "u3")?
+        assert ok_dux.status == "done"
+
+        // Owner -> allowed even after dux logout!
+        let _ = create_task(mut s, desktop_owner(), CreateTaskInput { project: "HOM", title: "Owner done" }, "t2")?
+        assert dux_logout(mut s)?
+        let ok_owner = update_task(mut s, desktop_owner(), "HOM-2", UpdateTaskInput { status: .Some("done") }, "u4")?
+        assert ok_owner.status == "done"
+    }
+}
+
+// --- 3. Citations, concurrent seq collisions, doorbell, read receipts ---
+
+test "comments: UTF-16 citation offsets with emoji, @coordinator/@dux, Outcome: ignoring fences" {
+    // 👑 is U+1F451 (2 UTF-16 code units). "👑 " = 3 UTF-16 units, so "#1" starts at 3, ends at 5.
+    let matches = scan_comment_citations("👑 #1 and foo#2 and #0 and #12!")
+    assert matches.len() == 2
+    assert matches[0].seq == 1
+    assert matches[0].start_utf16 == 3
+    assert matches[0].end_utf16 == 5
+    assert matches[1].seq == 12
+
+    // Doorbell checks.
+    assert mentions_dux("please review @coordinator")
+    assert mentions_dux("ping @dux!")
+    assert !mentions_dux("email user@coordinator.com")
+    assert !mentions_dux("not @dux2")
+
+    // Stopped outcomes ignore fenced blocks and non-terminal prose.
+    assert stopped_outcome("Summary\nOutcome: blocked — missing API key") == .Some("blocked")
+    assert stopped_outcome("Outcome: needs decision (pick A or B)") == .Some("needs decision")
+    assert stopped_outcome("Outcome: blocked no longer") is .None
+    assert stopped_outcome("```\nOutcome: blocked\n```\nAll done!") is .None
+    assert stopped_outcome("~~~\nOutcome: needs decision\n~~~\nDone") is .None
+}
+
+test "comments: concurrent seq collisions across two replicas, permanent citations, and late unread" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors-dom-c1")?
+        defer close_tmp(move tmp)
+        let (a, b) = setup_two_replicas(tmp.path())?
+        defer cohors_store.Store.close(move a)
+        defer cohors_store.Store.close(move b)
+
+        let _ = create_project(mut a, desktop_owner(), CreateProjectInput { name: "Home", prefix: "HOM" }, "p1")?
+        let t = create_task(mut a, desktop_owner(), CreateTaskInput { project: "HOM", title: "Collab" }, "t1")?
+        sync_both(mut a, mut b)?
+
+        // Both replicas offline add comment #1 concurrently!
+        let ca1 = add_comment(mut a, desktop_owner(), "HOM-1", AddCommentInput { body: "Desktop first" }, "ca1")?
+        let cb1 = add_comment(mut b, laptop_owner(), "HOM-1", AddCommentInput { body: "Laptop first" }, "cb1")?
+        assert ca1.seq == 1
+        assert cb1.seq == 1
+
+        // Desktop adds comment #2 citing #1 (its own ca1) BEFORE sync.
+        let ca2 = add_comment(mut a, desktop_owner(), "HOM-1", AddCommentInput { body: "See #1 for details" }, "ca2")?
+        assert ca2.citations.len() == 1
+        assert ca2.citations[0].cited_id == ca1.comment.id
+
+        // Desktop marks ONLY ca1 and ca2 as read (those were rendered before sync).
+        let marked = mark_task_read(mut a, desktop_owner(), t.id, [ca1.comment.id.clone(), ca2.comment.id.clone()], "rd-a")?
+        assert marked == 2
+        let unread_before = unread_counts(mut a)?
+        assert (unread_before.lookup(t.id) ?? 0) == 0
+
+        // Sync both replicas!
+        sync_both(mut a, mut b)?
+
+        // Late-arriving comment cb1 MUST remain unread on desktop!
+        let unread_after = unread_counts(mut a)?
+        assert (unread_after.lookup(t.id) ?? 0) == 1
+
+        // Pre-sync citation in ca2 remains permanently bound to ca1.comment.id!
+        let shown = show_task(mut a, "HOM-1")?
+        assert shown.comments.len() == 3
+        let found_ca2_ref = for c in shown.comments {
+            if c.comment.id == ca2.comment.id {
+                break c.citations.len() == 1 && c.citations[0].cited_id == ca1.comment.id
+            }
+        } else { false }
+        assert found_ca2_ref
+
+        // Both #1 comments now have origin-qualified display citations.
+        let disp_a = cohors_replica.display_comment_citation(mut a, ca1.comment.id)?
+        let disp_b = cohors_replica.display_comment_citation(mut a, cb1.comment.id)?
+        assert disp_a.contains("@")
+        assert disp_b.contains("@")
+        assert disp_a != disp_b
+
+        // Bare `#1` citation is now ambiguous and refused; qualified `#1@origin:seq` succeeds!
+        let amb = try add_comment(mut a, desktop_owner(), "HOM-1", AddCommentInput { body: "Ambiguous #1" }, "ca3-amb")
+        assert amb.is_err()
+        let qual = add_comment(mut a, desktop_owner(), "HOM-1", AddCommentInput { body: "Specific $disp_b" }, "ca3-ok")?
+        assert qual.citations.len() == 1
+        assert qual.citations[0].cited_id == cb1.comment.id
+    }
+}
+
+// --- 4. Two-replica conflicts, number reuse, tombstones, attachments, host-routed handoffs ---
+
+test "replica: concurrent renames block workflow transitions until explicitly resolved" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors-dom-r1")?
+        defer close_tmp(move tmp)
+        let (a, b) = setup_two_replicas(tmp.path())?
+        defer cohors_store.Store.close(move a)
+        defer cohors_store.Store.close(move b)
+
+        let _ = create_project(mut a, desktop_owner(), CreateProjectInput { name: "Home", prefix: "HOM" }, "p1")?
+        let t = create_task(mut a, desktop_owner(), CreateTaskInput { project: "HOM", title: "Original" }, "t1")?
+        let _ = add_comment(mut a, desktop_owner(), "HOM-1", AddCommentInput { body: "Spec:\nRigor: medium" }, "sp1")?
+        sync_both(mut a, mut b)?
+
+        // Concurrent renames on A and B.
+        let _ = update_task(mut a, desktop_owner(), "HOM-1", UpdateTaskInput { title: .Some("Desktop Title") }, "ren-a")?
+        let _ = update_task(mut b, laptop_owner(), "HOM-1", UpdateTaskInput { title: .Some("Laptop Title") }, "ren-b")?
+        sync_both(mut a, mut b)?
+
+        let confs = list_conflicts(mut a)?
+        assert confs.len() == 1
+        assert confs[0].field == "title"
+        assert confs[0].heads.len() == 2
+
+        // Unresolved conflict blocks workflow transition even with force=true!
+        let blocked = try update_task(mut a, desktop_owner(), "HOM-1", UpdateTaskInput { status: .Some("in_progress"), force: true }, "u-blk")
+        assert blocked.is_err()
+
+        // Explicit resolution referencing all displayed heads clears conflict and unblocks transition.
+        let heads: Vec<cohors_replica.ChangeId> = []
+        for h in confs[0].heads {
+            heads.push(cohors_replica.ChangeId { origin: h.origin.clone(), seq: h.seq })
+        }
+        let _ = resolve_conflict(mut a, desktop_owner(), "task", t.id, "title", heads, "\"Merged Title\"", "res-1")?
+        assert list_conflicts(mut a)?.len() == 0
+
+        let moved = update_task(mut a, desktop_owner(), "HOM-1", UpdateTaskInput { status: .Some("in_progress") }, "u-ok")?
+        assert moved.status == "in_progress"
+        assert moved.title == "Merged Title"
+    }
+}
+
+test "replica: concurrent number reuse refuses bare key even with --force; tombstone never reuses number and restores" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors-dom-r2")?
+        defer close_tmp(move tmp)
+        let (a, b) = setup_two_replicas(tmp.path())?
+        defer cohors_store.Store.close(move a)
+        defer cohors_store.Store.close(move b)
+
+        let _ = create_project(mut a, desktop_owner(), CreateProjectInput { name: "Home", prefix: "HOM" }, "p1")?
+        sync_both(mut a, mut b)?
+
+        // Both replicas create HOM-1 offline.
+        let ta = create_task(mut a, desktop_owner(), CreateTaskInput { project: "HOM", title: "Desktop #1" }, "ta1")?
+        let tb = create_task(mut b, laptop_owner(), CreateTaskInput { project: "HOM", title: "Laptop #1" }, "tb1")?
+        assert ta.number == 1
+        assert tb.number == 1
+        sync_both(mut a, mut b)?
+
+        // Bare "HOM-1" is ambiguous and refused even under force=true!
+        let amb = try update_task(mut a, desktop_owner(), "HOM-1", UpdateTaskInput { title: .Some("Nope"), force: true }, "u-amb")
+        assert amb.is_err()
+
+        // Qualified key works!
+        let qual_a = cohors_replica.display_task_key(mut a, ta.id)?
+        assert qual_a.starts_with("HOM-1@")
+        let updated = update_task(mut a, desktop_owner(), qual_a, UpdateTaskInput { title: .Some("Qualified OK") }, "u-qual")?
+        assert updated.title == "Qualified OK"
+
+        // Tombstone ta: hidden from list_tasks, next created task gets number 2 (never reuses 1), then restore ta.
+        let _ = delete_task(mut a, desktop_owner(), qual_a, .Some("accidental"), "del-1")?
+        let listed = list_tasks(mut a, cohors_core.ListFilters { project: .Some("HOM"), statuses: [], priority: .None, label: .None, search: .None, limit: .None, all: true })?
+        assert listed.len() == 1
+        assert listed[0].id == tb.id
+
+        let t2 = create_task(mut a, desktop_owner(), CreateTaskInput { project: "HOM", title: "Second" }, "t2")?
+        assert t2.number == 2
+
+        let life_heads = cohors_replica.get_field_heads(mut a, ta.id, "lifecycle")?
+        let cids: Vec<cohors_replica.ChangeId> = []
+        for lh in life_heads {
+            cids.push(cohors_replica.ChangeId { origin: lh.origin.clone(), seq: lh.seq })
+        }
+        let _ = restore_task(mut a, desktop_owner(), ta.id, cids, .Some("bring back"), "rst-1")?
+        let listed_after = list_tasks(mut a, cohors_core.ListFilters { project: .Some("HOM"), statuses: [], priority: .None, label: .None, search: .None, limit: .None, all: true })?
+        assert listed_after.len() == 3
+    }
+}
+
+test "replica: local duplicate names rejected, concurrent duplicates retained, attachments staged by digest, host-routed handoffs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors-dom-r3")?
+        defer close_tmp(move tmp)
+        let (a, b) = setup_two_replicas(tmp.path())?
+        defer cohors_store.Store.close(move a)
+        defer cohors_store.Store.close(move b)
+
+        let _ = create_project(mut a, desktop_owner(), CreateProjectInput { name: "Home", prefix: "HOM" }, "p1")?
+        // Local duplicate project prefix rejected.
+        let dup_p = try create_project(mut a, desktop_owner(), CreateProjectInput { name: "Home 2", prefix: "hom" }, "p2")
+        assert dup_p.is_err()
+
+        let _ = create_label(mut a, desktop_owner(), CreateLabelInput { project: "HOM", name: "bug" }, "l1")?
+        let dup_l = try create_label(mut a, desktop_owner(), CreateLabelInput { project: "HOM", name: "BUG" }, "l2")
+        assert dup_l.is_err()
+
+        // Concurrent duplicate project prefix from offline laptop is retained on sync.
+        let _ = create_project(mut b, laptop_owner(), CreateProjectInput { name: "Home Remote", prefix: "HOM" }, "pb1")?
+        sync_both(mut a, mut b)?
+        assert cohors_replica.is_project_prefix_ambiguous(mut a, "HOM")?
+
+        // Create task on desktop (home_id = "desktop") using explicit project ID.
+        let projs = list_projects(mut a)?
+        assert projs.len() == 2
+        let desktop_proj_id = projs[0].id.clone()
+        let t = create_task(mut a, desktop_owner(), CreateTaskInput {
+            project: desktop_proj_id,
+            title: "Host routed",
+        }, "t1")?
+        let _ = add_comment(mut a, desktop_owner(), t.key, AddCommentInput { body: "Contract:\nRigor: low" }, "ct1")?
+
+        // Attachment staged by SHA-256 digest before recording metadata.
+        let data = std.bytes.of_str("hello cohors attachment")
+        let att = attach_file(mut a, desktop_owner(), AttachFileInput {
+            task_key: .Some(t.key.clone()),
+            file_name: "notes.txt",
+            bytes: data.clone(),
+        }, "att1")?
+        assert att.mime == "text/plain"
+        assert att.size_bytes == data.len().to_i64()
+        assert std.sys.Fs.exists(att.blob_path)?
+
+        sync_both(mut a, mut b)?
+
+        // Moving desktop-homed task to in_review from LAPTOP does NOT emit a laptop handoff notice.
+        let _ = update_task(mut b, laptop_owner(), t.key, UpdateTaskInput { status: .Some("in_review") }, "u-lap")?
+        let h_lap = b.scalar_i64("SELECT count(*) FROM handoff_notices")? ?? 0
+        assert h_lap == 0
+
+        // Moving desktop-homed task to in_review from DESKTOP DOES emit a handoff notice and catch-up delivers it!
+        let _ = dux_login(mut a, "thr-dux-1", "t3", .None, .Some("Dux"))?
+        let _ = update_task(mut a, desktop_owner(), t.key, UpdateTaskInput { status: .Some("in_review") }, "u-desk")?
+        let h_desk = a.scalar_i64("SELECT count(*) FROM handoff_notices WHERE delivered_at IS NULL")? ?? 0
+        assert h_desk == 1
+
+        let sent_count: u64 = 0
+        let cu = dux_catch_up_with_sender(
+            mut a,
+            desktop_owner(),
+            "cu-1",
+            { _tid => (true, .None) },
+            { _tid, _msg => .Ok(()) },
+        )?
+        assert cu.handoffs == 1
+        assert cu.delivered >= 1
+        let _ = sent_count
+    }
+}
+
+// --- 5. list_tasks sort order & exact formatters ---
+
+test "format: list_tasks sort order and exact format_list, format_show, format_counts output" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors-dom-f1")?
+        defer close_tmp(move tmp)
+        let s = setup_single_node(tmp.path())?
+        defer cohors_store.Store.close(move s)
+
+        let _ = create_project(mut s, desktop_owner(), CreateProjectInput { name: "Home", prefix: "HOM" }, "p1")?
+        let _ = create_task(mut s, desktop_owner(), CreateTaskInput { project: "HOM", title: "Backlog item", status: "backlog", priority: "low" }, "t1")?
+        let _ = create_task(mut s, desktop_owner(), CreateTaskInput { project: "HOM", title: "Todo item", status: "todo", priority: "high", labels: ["cli"] }, "t2")?
+        let _ = create_task(mut s, desktop_owner(), CreateTaskInput { project: "HOM", title: "Active item", status: "in_progress", priority: "urgent" }, "t3")?
+        let _ = create_task(mut s, desktop_owner(), CreateTaskInput { project: "HOM", title: "Review item", status: "in_review", priority: "medium" }, "t4")?
+
+        let tasks = list_tasks(mut s, cohors_core.ListFilters {
+            project: .Some("HOM"),
+            statuses: [],
+            priority: .None,
+            label: .None,
+            search: .None,
+            limit: .None,
+            all: true,
+        })?
+        assert tasks.len() == 4
+        // Exact sort order: in_progress, in_review, todo, backlog.
+        assert tasks[0].status == "in_progress"
+        assert tasks[1].status == "in_review"
+        assert tasks[2].status == "todo"
+        assert tasks[3].status == "backlog"
+
+        let list_out = format_list(tasks)
+        assert list_out.starts_with("KEY")
+        assert list_out.contains("───")
+        assert list_out.contains("HOM-3")
+        assert list_out.contains("Active item")
+        assert list_out.contains(prefix_slice(tasks[0].updated_at, 10))
+
+        let shown = show_task(mut s, "HOM-2")?
+        let show_out = format_show(shown)
+        assert show_out.contains("HOM-2  Todo item")
+        assert show_out.contains("Status: todo   Priority: high   Project: Home (HOM)")
+        assert show_out.contains("Labels: cli")
+        assert show_out.contains("Description:\n(empty)")
+
+        let cnt = counts(mut s)?
+        let cnt_out = format_counts(cnt)
+        assert cnt_out.contains("PROJECT")
+        assert cnt_out.contains("HOM")
+        assert cnt_out.contains("TOTAL")
+        assert cnt_out.contains("IN PROGRESS")
+
+        let board_out = format_board(tasks, "HOM", false)
+        assert board_out.contains("Board: HOM")
+        assert board_out.contains("in_progress (1)")
+        assert !board_out.contains("done (")
+    }
+}
+
+// --- 6. Overview classification & thread parsing ---
+
+priv fn mk_overview_task(key: str, st: str, lbls: Vec<str>) -> cohors_core.TaskSummary {
+    cohors_core.TaskSummary {
+        key: key.clone(),
+        id: "id-$key",
+        project: "HOM",
+        project_name: "Home",
+        number: 1,
+        title: "Task $key",
+        description: "",
+        status: st.clone(),
+        priority: "medium",
+        due_date: .None,
+        parent_task_id: .None,
+        labels: lbls.clone(),
+        comment_count: 0,
+        attachment_count: 0,
+        rigor: .None,
+        created_at: "2026-12-29T10:00:00Z",
+        updated_at: "2026-12-29T10:00:00Z",
+    }
+}
+
+test "overview: attention groups, task_keys_in, and parse_t3_threads" {
+    let keys = task_keys_in("HOM-42 and PROJ-7 repeat HOM-42")
+    assert keys.len() == 2
+    assert keys[0] == "HOM-42"
+    assert keys[1] == "PROJ-7"
+
+    let json = """
+        [{"threadId":"thr-1","title":"HOM-1 work","status":"running","settled":false,"snoozed":false,"archived":false,"updatedAt":"2026-12-29T12:00:00Z","pullRequests":[]}]
+        """
+    let parsed = parse_t3_threads(json, ThreadSourceConfig { label: "home", path: "/work", prefix: .Some("HOM") })?
+    assert parsed.len() == 1
+    assert parsed[0].id == "thr-1"
+    assert parsed[0].status == "running"
+
+    let tasks: Vec<cohors_core.TaskSummary> = [
+        mk_overview_task("HOM-1", "in_progress", []),
+        mk_overview_task("HOM-2", "todo", ["needs-rex"]),
+        mk_overview_task("HOM-3", "in_review", []),
+        mk_overview_task("HOM-4", "todo", []),
+        mk_overview_task("HOM-5", "backlog", []),
+    ]
+    let ov = build_overview_from_parts(
+        tasks,
+        ThreadSourceResult { available: true, threads: parsed, errors: [] },
+        .None,
+        [],
+        [],
+        parse_rfc3339_secs("2026-12-29T12:05:00Z"),
+    )
+    assert ov.waiting.len() == 1
+    assert ov.awaiting_dux.len() == 1
+    assert ov.running.len() == 1
+    assert ov.up_next.len() == 1
+    assert ov.backlog.len() == 1
+
+    let formatted = format_overview(ov, false)
+    assert formatted.contains("Waiting on you 👑 (1)")
+    assert formatted.contains("With the dux 🦅 (1)")
+    assert formatted.contains("Backlog (1) — pass --all to list")
+}
+
+// --- 7. Watchdog two-strike debounce & local run inspection ---
+
+test "watchdog: two-strike debounce (1st silent, 2nd alerts, 3rd silent, clear resets)" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors-dom-wd")?
+        defer close_tmp(move tmp)
+        let s = setup_single_node(tmp.path())?
+        defer cohors_store.Store.close(move s)
+
+        let obs: Vec<WatchdogObservation> = [WatchdogObservation { key: "run-1:verify", message: "HOM-9 verify lock missing" }]
+
+        // Strike 1: silent.
+        let a1 = run_watchdog_tick_with_observations(mut s, obs)?
+        assert a1.len() == 0
+
+        // Strike 2: alerts!
+        let a2 = run_watchdog_tick_with_observations(mut s, obs)?
+        assert a2.len() == 1
+        assert a2[0].key == "run-1:verify"
+
+        // Strike 3: already told -> silent.
+        let a3 = run_watchdog_tick_with_observations(mut s, obs)?
+        assert a3.len() == 0
+
+        // Clear: problem disappears -> resets seen and told.
+        let a4 = run_watchdog_tick_with_observations(mut s, [])?
+        assert a4.len() == 0
+
+        // Recurrence: needs 2 fresh strikes again!
+        let a5 = run_watchdog_tick_with_observations(mut s, obs)?
+        assert a5.len() == 0
+        let a6 = run_watchdog_tick_with_observations(mut s, obs)?
+        assert a6.len() == 1
+
+        // Failed systemd unit parser skips cohors-watch.service.
+        let units = parse_failed_units_output("cohors-watch.service loaded failed failed\ncohors-sync.service loaded failed failed\n")
+        assert units.len() == 1
+        assert units[0].key == "unit:cohors-sync.service"
+    }
+}
+
+// --- 8. Config, resolve_models, and local-only onboarding queue ---
+
+test "config: shared routing replicates, resolve_models warns on shared author/reviewer, onboarding stays local" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors-dom-cfg")?
+        defer close_tmp(move tmp)
+        let (a, b) = setup_two_replicas(tmp.path())?
+        defer cohors_store.Store.close(move a)
+        defer cohors_store.Store.close(move b)
+
+        let cfg = default_config()
+        cfg.dux_rotation_threshold = 7
+        cfg.routing.insert("praefectus", RoleModelSelection {
+            instance_id: "inst-1",
+            model: "model-alpha",
+            options: [ModelOption { id: "effort", value: "high" }],
+        })
+        cfg.routing.insert("quaesitor", RoleModelSelection {
+            instance_id: "inst-1",
+            model: "model-alpha",
+            options: [],
+        })
+        cfg.routing.insert("provocator", RoleModelSelection {
+            instance_id: "inst-2",
+            model: "model-beta",
+            options: [],
+        })
+
+        let saved = save_config(mut a, desktop_owner(), cfg, "cfg-1")?
+        assert saved.dux_rotation_threshold == 7
+
+        // resolve_models warns when quaesitor shares praefectus's exact model.
+        let resolved = resolve_models(saved)
+        assert resolved.praefectus is .Some(_)
+        assert resolved.quaesitor is .Some(_)
+        assert resolved.provocator is .Some(_)
+        assert resolved.warnings.len() == 1
+        assert resolved.warnings[0].contains("quaesitor")
+
+        let target = build_delegate_target(load_config(mut a)?, "praefectus")
+        assert target is .Some(_)
+        if target is .Some(dt) {
+            assert dt.provider_instance_id == "inst-1"
+            assert dt.options.lookup("effort") == .Some("high")
+        }
+
+        // Local-only onboarding queue round-trip (with duplicate-scope debounce).
+        let q1 = request_onboarding(mut a, "global", "settings-ui")?
+        assert q1.len() == 1
+        let q2 = request_onboarding(mut a, "global", "settings-ui")?
+        assert q2.len() == 1
+        let q3 = request_onboarding(mut a, "dux", "cli")?
+        assert q3.len() == 2
+
+        // Sync A -> B: shared config replicates, local onboarding queue does NOT!
+        sync_both(mut a, mut b)?
+        let b_cfg = load_config(mut b)?
+        assert b_cfg.dux_rotation_threshold == 7
+        assert onboarding_pending(mut b)?.len() == 0
+
+        // Clear one scope, then clear all on A.
+        let q4 = onboarding_clear(mut a, .Some("dux"))?
+        assert q4.len() == 1
+        assert q4[0].scope == "global"
+        let q5 = onboarding_clear(mut a, .None)?
+        assert q5.len() == 0
+    }
+}
+
+test "watchdog & dux: local-only run inspection, dux_status_with_probe, ungrouped workflow threads, project/label formatters" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors-dom-wd2")?
+        defer close_tmp(move tmp)
+        let (s, b) = setup_two_replicas(tmp.path())?
+        defer cohors_store.Store.close(move s)
+        defer cohors_store.Store.close(move b)
+
+        let p = create_project(mut s, desktop_owner(), CreateProjectInput { name: "Home", prefix: "HOM" }, "p1")?
+        let l = create_label(mut s, desktop_owner(), CreateLabelInput { project: "HOM", name: "infra", color: "#22c55e" }, "l1")?
+        let t = create_task(mut s, desktop_owner(), CreateTaskInput { project: "HOM", title: "Run check" }, "t1")?
+        // Assign repo:cohors to desktop and repo:mobile to laptop via authority.
+        let _ = cohors_replica.record(
+            mut s,
+            cohors_replica.Mutation {
+                kind: "assignment_set",
+                entity_id: "repo:cohors",
+                payload_json: std.json.encode(cohors_replica.AssignmentSetPayload { owner_id: "desktop", epoch: 1 }),
+            },
+            cohors_replica.Observed.empty(),
+            desktop_owner().to_actor("rex"),
+            "asgn-1",
+        )?
+        let _ = cohors_replica.record(
+            mut s,
+            cohors_replica.Mutation {
+                kind: "assignment_set",
+                entity_id: "repo:mobile",
+                payload_json: std.json.encode(cohors_replica.AssignmentSetPayload { owner_id: "laptop", epoch: 1 }),
+            },
+            cohors_replica.Observed.empty(),
+            desktop_owner().to_actor("rex"),
+            "asgn-2",
+        )?
+        sync_both(mut s, mut b)?
+
+        // Record desktop-pinned run on desktop, and laptop-pinned run on laptop, then sync.
+        let local_run = cohors_replica.WorkflowRunUpsertPayload {
+            request_id: "req-run-1",
+            host_id: "desktop",
+            epoch: 1,
+            repo_id: "cohors",
+            workspace_id: "ws:desktop:HOM",
+            project_path: "/tmp/cohors",
+            task_id: t.id.clone(),
+            task_key: .Some("HOM-1"),
+            base_ref: "main",
+            branch: "hom-1",
+            head_sha: .None,
+            phase: "verify",
+            generation: 1,
+            active_thread_id: .Some("thr-dead-1"),
+            deadline_at: .Some("2020-01-01T00:00:00Z"),
+            payload_json: .None,
+            result_json: .None,
+            error: .None,
+            created_at: "2020-01-01T00:00:00Z",
+            updated_at: "2020-01-01T00:00:00Z",
+        }
+        let _ = cohors_replica.record(
+            mut s,
+            cohors_replica.Mutation {
+                kind: "workflow_run_upsert",
+                entity_id: "run-local-1",
+                payload_json: std.json.encode(local_run),
+            },
+            cohors_replica.Observed.empty(),
+            desktop_owner().to_actor("rex"),
+            "wr-1",
+        )?
+        let remote_run = cohors_replica.WorkflowRunUpsertPayload {
+            request_id: "req-run-2",
+            host_id: "laptop",
+            epoch: 1,
+            repo_id: "mobile",
+            workspace_id: "ws:desktop:HOM",
+            project_path: "/tmp/cohors",
+            task_id: t.id.clone(),
+            task_key: .Some("HOM-1"),
+            base_ref: "main",
+            branch: "hom-1-remote",
+            head_sha: .None,
+            phase: "verify",
+            generation: 1,
+            active_thread_id: .Some("thr-dead-remote"),
+            deadline_at: .Some("2020-01-01T00:00:00Z"),
+            payload_json: .None,
+            result_json: .None,
+            error: .None,
+            created_at: "2020-01-01T00:00:00Z",
+            updated_at: "2020-01-01T00:00:00Z",
+        }
+        let _ = cohors_replica.record(
+            mut b,
+            cohors_replica.Mutation {
+                kind: "workflow_run_upsert",
+                entity_id: "run-remote-1",
+                payload_json: std.json.encode(remote_run),
+            },
+            cohors_replica.Observed.empty(),
+            laptop_owner().to_actor("rex"),
+            "wr-2",
+        )?
+        sync_both(mut s, mut b)?
+
+        // Desktop watchdog must detect 3 problems on run-local-1 and ZERO on run-remote-1!
+        let obs = inspect_local_workflow_runs(mut s, "desktop", "2026-12-29T12:00:00Z", false) { tid =>
+            if tid == "thr-dead-1" { .Some("failed") } else { .Some("running") }
+        }?
+        assert obs.len() == 3
+
+        // dux_status_with_probe before and after login.
+        let st0 = dux_status_with_probe(mut s) { _tid => (true, .None) }?
+        assert !st0.registered
+        assert !st0.live
+        let _ = dux_login(mut s, "thr-dux-99", "t3", .Some("https://t3/99"), .Some("Dux"))?
+        let st1 = dux_status_with_probe(mut s) { _tid => (true, .None) }?
+        assert st1.registered
+        assert st1.live
+
+        // ungrouped_workflow_threads filters only ungrouped workflow:* threads.
+        let ungrouped = ungrouped_workflow_threads([
+            ListedWorkflowThread { thread_id: "workflow:run1:praf", has_group: false },
+            ListedWorkflowThread { thread_id: "workflow:run2:quaes", has_group: true },
+            ListedWorkflowThread { thread_id: "chat:regular", has_group: false },
+        ])
+        assert ungrouped.len() == 1
+        assert ungrouped[0] == "workflow:run1:praf"
+
+        // format_projects & format_labels.
+        let fp = format_projects([p.clone()])
+        assert fp.contains("PREFIX")
+        assert fp.contains("HOM")
+        let pnames: Map<str, str> = Map.new()
+        pnames.insert(p.id.clone(), p.prefix.clone())
+        let fl = format_labels([l], pnames)
+        assert fl.contains("LABEL")
+        assert fl.contains("infra")
+    }
+}

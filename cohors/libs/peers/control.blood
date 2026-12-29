@@ -1,0 +1,108 @@
+namespace cohors_peers
+
+@derive(std.Json, Eq, Show)
+pub struct Enrollment {
+    pub node_id: str
+    pub web: bool = false
+}
+
+priv const QUEUE: str = "peers.pending"
+
+pub fn pending(mut db: cohors_store.Store) -> Vec<Enrollment>
+    needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    decode<Vec<Enrollment>>(cohors_replica.meta_get(mut db, QUEUE)? ?? "[]")?
+}
+
+pub fn queue_add(mut db: cohors_store.Store, request: Enrollment)
+    needs { std.sys.Fs, std.sys.Clock } fails { cohors_core.CohorsError } {
+    let doc = membership(mut db)?
+    let me = cohors_replica.local_identity(mut db)?
+    if me.node_id != doc.authority_node_id || me.recovery_mode || request.node_id.trim().is_empty() {
+        fail cohors_core.CohorsError.guard_denied("desktop enrollment required")
+    }
+    for m in doc.members {
+        if m.node_id == request.node_id { fail cohors_core.CohorsError.conflict("already enrolled or revoked") }
+    }
+    let queue = pending(mut db)?
+    for item in queue {
+        if item == request { return }
+        if item.node_id == request.node_id { fail cohors_core.CohorsError.conflict("different role pending") }
+    }
+    if queue.len() >= 64 { fail cohors_core.CohorsError.invalid_input("enrollment queue full") }
+    queue.push(request.clone())
+    cohors_replica.meta_set(mut db, QUEUE, std.json.encode(queue))?
+}
+
+pub fn resolve_address(status: str, node: str) -> Option<str> {
+    try {
+        let peers = std.json.Cursor.new(status).field("Peer")?
+        while peers.next_field()? is .Some(field) {
+            if field.value.field("ID")?.as_str()? == node {
+                let ip = field.value.field("TailscaleIPs")?.index(0)?.as_str()?
+                if tail_ip(ip) { return .Some(ip) }
+            }
+        }
+        .None
+    } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn request_proof(offer: Offer, ip: str, port: u16) -> Proof
+    needs { TailIdentity, std.sys.Net, std.sys.Clock, std.sys.Poll }
+    fails { std.sys.IoError, cohors_core.CohorsError } {
+    let .Ok(addr) = try std.sys.Ipv4Addr.parse(ip) else { fail cohors_core.CohorsError.invalid_input("invalid address") }
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(addr, port), .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    if TailIdentity.lookup(ip) != .Some(offer.node.clone()) { fail cohors_core.CohorsError.guard_denied("destination changed") }
+    std.sys.Net.set_nonblocking(fd, true)?
+    let end = std.sys.Clock.now() + 2000000000u64
+    send_frame(fd, "POST /v1/enroll HTTP/1.1", std.json.encode(offer), end)?
+    let (line, body) = receive(fd, end)?
+    if line != OK { fail cohors_core.CohorsError.guard_denied("enrollment refused") }
+    decode<Proof>(body)?
+}
+
+pub fn retry_pending(mut db: cohors_store.Store, port: u16)
+    needs { TailIdentity, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let queue = pending(mut db)?
+    if queue.is_empty() { return }
+    let doc = membership(mut db)?
+    let local = TailIdentity.status()
+    if !local.online || local.node_id != doc.authority_node_id { return }
+    let kept: Vec<Enrollment> = []
+    for item in queue {
+        let known = for m in doc.members {
+            if m.node_id == item.node_id { break true }
+        } else { false }
+        if known { continue }
+        let ip = TailIdentity.address(item.node_id) ?? ""
+        if ip.is_empty() || TailIdentity.lookup(ip) != .Some(item.node_id.clone()) {
+            kept.push(item.clone())
+            continue
+        }
+        let offer = offer_for(doc, item.node_id)?
+        let proof: Option<Proof> = if item.web { .None } else {
+            let got: Option<Proof> = try request_proof(offer, ip, port)
+            if got.is_none() {
+                kept.push(item.clone())
+                continue
+            }
+            got
+        }
+        let _ = add(mut db, offer, item.node_id, item.web, proof)?
+    }
+    cohors_replica.meta_set(mut db, QUEUE, std.json.encode(kept))?
+}
+
+/// Restricted endpoint for an installation configured with an explicit desktop pin.
+pub fn serve_enrollment(mut db: cohors_store.Store, fd: std.os.Fd, caller: str, pinned: str, local: TailStatus)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError, cohors_core.CohorsError } {
+    if caller != pinned || pinned.is_empty() { fail cohors_core.CohorsError.guard_denied("wrong desktop") }
+    std.sys.Net.set_nonblocking(fd, true)?
+    let end = std.sys.Clock.now() + 2000000000u64
+    let (line, body) = receive(fd, end)?
+    if line != "POST /v1/enroll HTTP/1.1" { fail cohors_core.CohorsError.guard_denied("enrollment only") }
+    let proof = enroll(mut db, decode<Offer>(body)?, caller, pinned, local)?
+    send_frame(fd, OK, std.json.encode(proof), end)?
+}

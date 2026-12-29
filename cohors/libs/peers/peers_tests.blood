@@ -227,3 +227,36 @@ test "offline suffix and causal dependents leave projections while effects survi
         assert c.scalar_i64("SELECT count(*) FROM effects WHERE state='sent'")? == .Some(1)
     }
 }
+
+priv layer PhoneOnline: TailIdentity {
+    fn status() -> TailStatus { TailStatus { online: true, node_id: "a", user_id: "42" } }
+    fn address(node: str) -> Option<str> {
+        if node == "phone" { .Some("127.0.0.1") } else { .None }
+    }
+    fn lookup(ip: str) -> Option<str> {
+        if ip == "127.0.0.1" { .Some("phone") } else { .None }
+    }
+}
+
+test "queued web enrollment survives restart and waits for verified device" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors-queue")?
+        defer cleanup(move tmp)
+        let dir = tmp.path()
+        {
+            let a = desktop(dir)?
+            defer cohors_store.Store.close(move a)
+            queue_add(mut a, Enrollment { node_id: "phone", web: true })?
+            provide { TailIdentity.LocalOnly } { retry_pending(mut a, 0)? }
+            assert pending(mut a)?.len() == 1
+        }
+        let reopened = cohors_store.Store.open("$dir/a/db")?
+        defer cohors_store.Store.close(move reopened)
+        provide { PhoneOnline } {
+            retry_pending(mut reopened, 0)?
+        }
+        assert pending(mut reopened)?.is_empty()
+        assert admit(membership(mut reopened)?, "phone", "42", false)
+        assert !admit(membership(mut reopened)?, "phone", "42", true)
+    }
+}

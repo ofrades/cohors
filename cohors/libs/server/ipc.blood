@@ -796,6 +796,36 @@ priv fn dispatch_ipc_op(
         }
     }
 
+    if op == "peer.status" || op == "peer.add" || op == "peer.remove" {
+        return std.sync.Shared.with_mutex(shared, { mut st =>
+            let evict: Vec<http.ConnId> = []
+            let result: Result<str, cohors_core.CohorsError> = try {
+                if op == "peer.status" {
+                    let doc = cohors_peers.membership(mut st.store)?
+                    let pending = cohors_peers.pending(mut st.store)?
+                    "{\"membership\":${std.json.encode(doc)},\"pending\":${std.json.encode(pending)}}"
+                } else {
+                    let arg = try { std.json.decode<cohors_peers.Enrollment>(req.params_json)? } catch {
+                        std.json.Bad { .. } => fail cohors_core.CohorsError.invalid_input("expected node_id and optional web")
+                    }
+                    if op == "peer.add" {
+                        cohors_peers.queue_add(mut st.store, arg)?
+                        r#"{"state":"pending"}"#
+                    } else {
+                        let _ = cohors_peers.remove(mut st.store, arg.node_id)?
+                        evict = revoke_node_sessions(mut st, arg.node_id)
+                        r#"{"state":"revoked","warning":"Local copies remain. Revoke Tailscale and repository credentials separately."}"#
+                    }
+                }
+            }
+            let resp = match result {
+                .Ok(data) => IpcResponse { ok: true, data_json: data }
+                .Err(err) => ipc_cohors_err(err)
+            }
+            IpcDispatchOutcome { resp, frames: [], notify_req: .None, evict_conns: evict }
+        })
+    }
+
     if op == "peer.revoke" {
         let parsed = match try std.json.decode<RevokePeerParams>(req.params_json) {
             .Ok(v) => v

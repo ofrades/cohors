@@ -13,6 +13,7 @@ pub struct TailStatus {
 /// Tailscale identity provider (`cohors_peers.TailIdentity`).
 pub service TailIdentity default TailIdentity.LocalOnly {
     fn status() -> TailStatus
+    fn address(_node: str) -> Option<str> { .None }
     fn lookup(_ip: str) -> Option<str> { .None }
 }
 
@@ -146,6 +147,7 @@ pub layer TailIdentity.Live(socket: str, owner: u64, domain: str): TailIdentity
     fn status() -> TailStatus {
         parse_status(local_api(socket, "status") ?? "", owner, domain)
     }
+    fn address(node: str) -> Option<str> { resolve_address(local_api(socket, "status") ?? "", node) }
     fn lookup(ip: str) -> Option<str> {
         if !tail_ip(ip) { return .None }
         resolve_node(local_api(socket, "status") ?? "", local_api(socket, "whois?addr=$ip") ?? "", ip, owner, domain)

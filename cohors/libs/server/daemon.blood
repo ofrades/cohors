@@ -219,6 +219,7 @@ priv fn run_daemon_tick(
         std.sys.Random,
         std.sys.Env,
         std.sys.Unix,
+        std.sys.Poll,
         std.sys.Net,
         std.sys.Process,
         http.SseHub,
@@ -284,7 +285,10 @@ priv fn run_daemon_tick(
         }
         let report = if cfg.tailscale {
             std.sync.Shared.with_mutex(shared, { mut st =>
-                cohors_peers.PeerManager.tick(mut st.store, now_ms, commit_epoch)
+                let pending = try cohors_peers.retry_pending(mut st.store, cfg.peer_port)
+                let result = cohors_peers.PeerManager.tick(mut st.store, now_ms, commit_epoch)
+                if pending is .Err(err) { result.error = .Some(err.text()) }
+                result
             })
         } else { cohors_peers.PeerManagerReport {} }
         if !report.revoked_nodes.is_empty() {
@@ -515,6 +519,7 @@ priv layer DaemonTicker(
         std.sys.Random,
         std.sys.Env,
         std.sys.Unix,
+        std.sys.Poll,
         std.sys.Net,
         std.sys.Process,
         http.SseHub,
@@ -689,8 +694,8 @@ priv fn run_daemon_with_ready_inner(
         std.sys.Random,
         std.sys.Env,
         std.sys.Unix,
-        std.sys.Net,
         std.sys.Poll,
+        std.sys.Net,
         std.sys.Process,
         cohors_peers.TailIdentity,
         cohors_peers.PeerManager,
@@ -793,8 +798,8 @@ pub fn run_daemon_with_ready(
         std.sys.Random,
         std.sys.Env,
         std.sys.Unix,
-        std.sys.Net,
         std.sys.Poll,
+        std.sys.Net,
         std.sys.Process,
         cohors_peers.TailIdentity,
         cohors_peers.PeerManager,

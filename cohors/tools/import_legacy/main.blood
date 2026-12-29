@@ -851,6 +851,7 @@ pub fn import_over_bootstrap_sock(
         for i in 0..entries.len() {
             let .Some(ent) = entries.get_view(i) else { continue }
             if !ent.name.ends_with(".json") { continue }
+            if ent.name == "triage-quota.json" { continue }
             let fpath = "$inbox_dir/${ent.name}"
             let txt = read_text_or_fail(fpath)?
             let msg = match try std.json.decode<cohors_feedback.WorkerMessage>(txt) {

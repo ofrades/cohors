@@ -1,0 +1,319 @@
+namespace cohors_replica
+
+// Private digest-addressed blob staging, chunk resumption, SHA-256 verification,
+// durable atomic rename, and safe attachment linking. Never uses peer filenames as paths.
+
+/// Directory holding finalized content-addressed blobs under `<data_dir>/blobs`.
+pub fn blobs_dir(db_path: str) -> str {
+    std.path.join(data_dir_of(db_path), "blobs")
+}
+
+/// Directory holding in-progress blob staging files under `<data_dir>/blobs/staging`.
+pub fn staging_dir(db_path: str) -> str {
+    std.path.join(blobs_dir(db_path), "staging")
+}
+
+/// Final content-addressed path for a validated SHA-256 hex digest.
+pub fn final_blob_path(db_path: str, digest: str) -> str fails { cohors_core.CohorsError } {
+    if !is_valid_sha256_hex(digest) {
+        fail cohors_core.CohorsError.invalid_input("invalid blob SHA-256 digest: $digest")
+    }
+    std.path.join(blobs_dir(db_path), digest)
+}
+
+/// Staging file path for a validated SHA-256 hex digest.
+priv fn staging_blob_path(db_path: str, digest: str) -> str fails { cohors_core.CohorsError } {
+    if !is_valid_sha256_hex(digest) {
+        fail cohors_core.CohorsError.invalid_input("invalid blob SHA-256 digest: $digest")
+    }
+    std.path.join(staging_dir(db_path), "$digest.part")
+}
+
+/// Ensures private blob directories exist with mode `0700`.
+priv fn ensure_blob_dirs(db_path: str) needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    let bdir = blobs_dir(db_path)
+    let sdir = staging_dir(db_path)
+    let b_exists = try { std.sys.Fs.exists(bdir)? } catch { e =>
+        fail cohors_store.io_fail("cannot inspect $bdir", e)
+    }
+    if !b_exists {
+        let _ = try { std.sys.Fs.make_dir_all(data_dir_of(db_path))? } catch { e =>
+            fail cohors_store.io_fail("cannot create data dir", e)
+        }
+        let _ = try { std.sys.Fs.create_dir_mode(bdir, PRIVATE_DIR_MODE)? } catch { e =>
+            fail cohors_store.io_fail("cannot create $bdir", e)
+        }
+    }
+    let s_exists = try { std.sys.Fs.exists(sdir)? } catch { e =>
+        fail cohors_store.io_fail("cannot inspect $sdir", e)
+    }
+    if !s_exists {
+        let _ = try { std.sys.Fs.create_dir_mode(sdir, PRIVATE_DIR_MODE)? } catch { e =>
+            fail cohors_store.io_fail("cannot create $sdir", e)
+        }
+    }
+}
+
+/// Returns the verified on-disk byte length of a staging file (`0` if absent).
+priv fn verified_staging_len(path: str) -> i64 needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { e =>
+        fail cohors_store.io_fail("cannot inspect $path", e)
+    }
+    if !exists {
+        return 0
+    }
+    let st = try { std.sys.Fs.stat(path)? } catch { e =>
+        fail cohors_store.io_fail("cannot stat $path", e)
+    }
+    st.len.to_i64()
+}
+
+/// Registers a blob digest as pending in `blobs` (idempotent; preserves complete blobs).
+pub fn register_pending_blob_in_tx(
+    mut store: cohors_store.Store,
+    digest: str,
+    size_bytes: i64,
+) needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    if !is_valid_sha256_hex(digest) {
+        fail cohors_core.CohorsError.invalid_input("invalid blob SHA-256 digest: $digest")
+    }
+    if size_bytes < 0 || size_bytes.to_u64() > MAX_BLOB_BYTES {
+        fail cohors_core.CohorsError.invalid_input("blob size out of bounds: $size_bytes")
+    }
+    let _ = store.exec_params(
+        "INSERT OR IGNORE INTO blobs(digest, size_bytes, bytes_received, state, error) VALUES (?, ?, 0, 'pending', NULL)",
+        [bsqlite.OwnedVal.text(digest), bsqlite.OwnedVal.Int(size_bytes)],
+    )?
+}
+
+/// Lists all blobs that are not yet `complete`, ordered by digest.
+/// Reconciles `bytes_received` with the verified staging file length on disk so callers
+/// always resume from the exact durable offset.
+pub fn pending_blobs(mut store: cohors_store.Store) -> Vec<BlobStatus>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let rows = store.query(
+        "SELECT digest, size_bytes, bytes_received, state, error FROM blobs WHERE state <> 'complete' ORDER BY digest",
+    )?
+    let out: Vec<BlobStatus> = []
+    for i in 0..rows.len() {
+        let digest = if rows.cell(i, 0) is .Some(v) { v.as_str() ?? "" } else { "" }
+        let size_bytes = if rows.cell(i, 1) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+        let state = if rows.cell(i, 3) is .Some(v) { v.as_str() ?? "pending" } else { "pending" }
+        let error: Option<str> = if rows.cell(i, 4) is .Some(v) { v.as_str() } else { .None }
+        let stage_path = staging_blob_path(store.path, digest)?
+        let verified_len = verified_staging_len(stage_path)?
+        out.push(BlobStatus {
+            digest,
+            size_bytes,
+            bytes_received: verified_len,
+            state,
+            error,
+        })
+    }
+    out
+}
+
+/// Returns the status of one blob digest, or `.None` if untracked.
+pub fn blob_status(mut store: cohors_store.Store, digest: str) -> Option<BlobStatus>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    if !is_valid_sha256_hex(digest) {
+        fail cohors_core.CohorsError.invalid_input("invalid blob SHA-256 digest: $digest")
+    }
+    let rows = store.query_params(
+        "SELECT digest, size_bytes, bytes_received, state, error FROM blobs WHERE digest = ?",
+        [bsqlite.OwnedVal.text(digest)],
+    )?
+    if rows.len() == 0 {
+        return .None
+    }
+    let size_bytes = if rows.cell(0, 1) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+    let bytes_received = if rows.cell(0, 2) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+    let state = if rows.cell(0, 3) is .Some(v) { v.as_str() ?? "pending" } else { "pending" }
+    let error: Option<str> = if rows.cell(0, 4) is .Some(v) { v.as_str() } else { .None }
+    .Some(BlobStatus {
+        digest: digest.clone(),
+        size_bytes,
+        bytes_received,
+        state,
+        error,
+    })
+}
+
+/// Accepts one chunk of a content-addressed blob into the private staging directory.
+///
+/// Enforces:
+/// - `digest` is a valid 64-char lowercase hex SHA-256 (never uses peer filenames as paths).
+/// - `total_size <= MAX_BLOB_BYTES`, `offset >= 0`, `offset + bytes.len() <= total_size`.
+/// - `offset` MUST equal the verified staging file length on disk (resume from verified length).
+/// - On completion (`offset + bytes.len() == total_size`), checks exact size and SHA-256,
+///   fsyncs, atomically renames into `<data_dir>/blobs/<digest>`, syncs the directory,
+///   marks `blobs.state = 'complete'`, and links `attachments.blob_path` only where the
+///   attachment's parent (`task_id` or `comment_id`) already exists.
+/// - On SHA-256 mismatch, deletes the corrupt staging file, marks `state = 'corrupt'`,
+///   and fails with `CohorsError.Conflict`.
+pub fn accept_chunk(
+    mut store: cohors_store.Store,
+    digest: str,
+    total_size: i64,
+    offset: i64,
+    bytes: [u8],
+) -> BlobStatus
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    if !is_valid_sha256_hex(digest) {
+        fail cohors_core.CohorsError.invalid_input("invalid blob SHA-256 digest: $digest")
+    }
+    if total_size < 0 || total_size.to_u64() > MAX_BLOB_BYTES {
+        fail cohors_core.CohorsError.invalid_input("blob size out of bounds: $total_size")
+    }
+    if offset < 0 {
+        fail cohors_core.CohorsError.invalid_input("negative blob chunk offset: $offset")
+    }
+    let chunk_len = bytes.len().to_i64()
+    if offset + chunk_len > total_size {
+        fail cohors_core.CohorsError.invalid_input(
+            "blob chunk exceeds declared total_size ($offset + $chunk_len > $total_size)",
+        )
+    }
+
+    ensure_blob_dirs(store.path)?
+    let final_path = final_blob_path(store.path, digest)?
+    let stage_path = staging_blob_path(store.path, digest)?
+
+    // If already complete on disk and in DB, verify size match and return idempotently.
+    if blob_status(mut store, digest)? is .Some(existing) {
+        if existing.state == "complete" {
+            if existing.size_bytes != total_size {
+                fail cohors_core.CohorsError.conflict(
+                    "blob $digest already complete with size ${existing.size_bytes}, got $total_size",
+                )
+            }
+            return existing
+        }
+        if existing.size_bytes != total_size && existing.state != "corrupt" && existing.bytes_received > 0 {
+            fail cohors_core.CohorsError.conflict(
+                "blob $digest size mismatch: tracked ${existing.size_bytes}, got $total_size",
+            )
+        }
+    }
+
+    // Resume strictly from verified file length on disk.
+    let verified_len = verified_staging_len(stage_path)?
+    if offset != verified_len {
+        fail cohors_core.CohorsError.conflict(
+            "blob $digest offset mismatch: resume from verified length $verified_len, got $offset",
+        )
+    }
+
+    // Open staging file with 0600 permissions and write chunk at verified offset.
+    let fd = try {
+        std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(stage_path),
+            std.sys.OpenHow.ReadWriteCreate,
+            PRIVATE_FILE_MODE,
+        )?
+    } catch { e => fail cohors_store.io_fail("cannot open staging blob $stage_path", e) }
+    let write_res = try {
+        if bytes.len() > 0 {
+            let _ = std.sys.Fs.write_at(fd, offset.to_u64(), bytes)?
+        }
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match write_res {
+        .Err(e) => fail cohors_store.io_fail("cannot write staging blob $stage_path", e)
+        .Ok(_) => ()
+    }
+
+    let new_len = offset + chunk_len
+    if new_len < total_size {
+        let _ = store.transaction_immediate<(), cohors_core.CohorsError> { tx =>
+            let _ = tx.exec_params(
+                "INSERT OR REPLACE INTO blobs(digest, size_bytes, bytes_received, state, error) VALUES (?, ?, ?, 'staging', NULL)",
+                [
+                    bsqlite.OwnedVal.text(digest),
+                    bsqlite.OwnedVal.Int(total_size),
+                    bsqlite.OwnedVal.Int(new_len),
+                ],
+            )?
+        }?
+        return BlobStatus {
+            digest: digest.clone(),
+            size_bytes: total_size,
+            bytes_received: new_len,
+            state: "staging",
+            error: .None,
+        }
+    }
+
+    // Full blob received: verify exact size and SHA-256 before atomic rename.
+    let staged_bytes = try { std.sys.Fs.read(stage_path)? } catch { e =>
+        fail cohors_store.io_fail("cannot read staged blob $stage_path", e)
+    }
+    let actual_len = staged_bytes.len().to_i64()
+    let actual_digest = sha256_hex(staged_bytes.view_of())
+    if actual_len != total_size || actual_digest != digest {
+        let still_there = try { std.sys.Fs.exists(stage_path)? } catch { e =>
+            fail cohors_store.io_fail("cannot inspect corrupt staging blob $stage_path", e)
+        }
+        if still_there {
+            let _ = try { std.sys.Fs.remove(stage_path)? } catch { e =>
+                fail cohors_store.io_fail("cannot remove corrupt staging blob $stage_path", e)
+            }
+        }
+        let reason = "blob verification failed: expected $digest ($total_size B), got $actual_digest ($actual_len B)"
+        let _ = store.transaction_immediate<(), cohors_core.CohorsError> { tx =>
+            let _ = tx.exec_params(
+                "INSERT OR REPLACE INTO blobs(digest, size_bytes, bytes_received, state, error) VALUES (?, ?, 0, 'corrupt', ?)",
+                [
+                    bsqlite.OwnedVal.text(digest),
+                    bsqlite.OwnedVal.Int(total_size),
+                    bsqlite.OwnedVal.text(reason),
+                ],
+            )?
+        }?
+        fail cohors_core.CohorsError.conflict(reason)
+    }
+
+    // Atomic rename into final content-addressed location + parent directory sync.
+    let _ = try { std.sys.Fs.rename(stage_path, final_path)? } catch { e =>
+        fail cohors_store.io_fail("cannot publish blob $final_path", e)
+    }
+    let _ = try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(blobs_dir(store.path)))? } catch { e =>
+        fail cohors_store.io_fail("cannot sync blobs dir", e)
+    }
+
+    let _ = store.transaction_immediate<(), cohors_core.CohorsError> { tx =>
+        let _ = tx.exec_params(
+            "INSERT OR REPLACE INTO blobs(digest, size_bytes, bytes_received, state, error) VALUES (?, ?, ?, 'complete', NULL)",
+            [
+                bsqlite.OwnedVal.text(digest),
+                bsqlite.OwnedVal.Int(total_size),
+                bsqlite.OwnedVal.Int(total_size),
+            ],
+        )?
+        // Link only attachments whose parent (task or comment) already exists.
+        let _ = tx.exec_params(
+            """
+            UPDATE attachments
+               SET blob_path = ?
+             WHERE digest = ?
+               AND (
+                     (task_id IS NOT NULL AND EXISTS (SELECT 1 FROM tasks WHERE id = attachments.task_id))
+                  OR (comment_id IS NOT NULL AND EXISTS (SELECT 1 FROM comments WHERE id = attachments.comment_id))
+               )
+            """,
+            [bsqlite.OwnedVal.text(final_path), bsqlite.OwnedVal.text(digest)],
+        )?
+    }?
+
+    BlobStatus {
+        digest: digest.clone(),
+        size_bytes: total_size,
+        bytes_received: total_size,
+        state: "complete",
+        error: .None,
+    }
+}

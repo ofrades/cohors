@@ -1,0 +1,353 @@
+namespace cohors_replica
+
+// Membership pinning, verification, monotonic revision storage, and kv_meta
+// helpers for local replica identity and authority checks.
+
+/// `kv_meta` keys for local-only replica state.
+pub const META_CLUSTER_ID: str = "replica.cluster_id"
+pub const META_NODE_ID: str = "replica.node_id"
+pub const META_ORIGIN: str = "replica.origin"
+pub const META_PUBLIC_KEY_HEX: str = "replica.public_key_hex"
+pub const META_AUTHORITY_NODE_ID: str = "replica.authority_node_id"
+pub const META_AUTHORITY_PUBKEY_HEX: str = "replica.authority_public_key_hex"
+pub const META_RECOVERY_MODE: str = "replica.recovery_mode"
+pub const META_RETIRED_ORIGIN: str = "replica.retired_origin"
+pub const META_RECOVERY_REASON: str = "replica.recovery_reason"
+
+/// Reads one local `kv_meta` value.
+pub fn meta_get(mut store: cohors_store.Store, key: str) -> Option<str>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let rows = store.query_params(
+        "SELECT value FROM kv_meta WHERE key = ?",
+        [bsqlite.OwnedVal.text(key)],
+    )?
+    if rows.cell(0, 0) is .Some(v) {
+        v.as_str()
+    } else {
+        .None
+    }
+}
+
+/// Writes or replaces one local `kv_meta` value.
+pub fn meta_set(mut store: cohors_store.Store, key: str, value: str)
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    let now = "${std.sys.Clock.wall().ns}"
+    let _ = store.exec_params(
+        "INSERT OR REPLACE INTO kv_meta(key, value, updated_at) VALUES (?, ?, ?)",
+        [bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(value), bsqlite.OwnedVal.text(now)],
+    )?
+}
+
+/// Deletes one local `kv_meta` value.
+pub fn meta_remove(mut store: cohors_store.Store, key: str)
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let _ = store.exec_params(
+        "DELETE FROM kv_meta WHERE key = ?",
+        [bsqlite.OwnedVal.text(key)],
+    )?
+}
+
+/// Decodes a lowercase hex string into bytes.
+pub fn hex_decode(s: str) -> Vec<u8> fails { cohors_core.CohorsError } {
+    if s.len() % 2 != 0 {
+        fail cohors_core.CohorsError.invalid_input("hex string has odd length")
+    }
+    let out: Vec<u8> = Vec.with_capacity(s.len() / 2)
+    let i: u64 = 0
+    while i < s.len() {
+        let hi = hex_nibble(s.byte(i))?
+        let lo = hex_nibble(s.byte(i + 1))?
+        out.push((hi * 16 + lo).to_u8())
+        i += 2
+    }
+    out
+}
+
+priv fn hex_nibble(b: u8) -> u64 fails { cohors_core.CohorsError } {
+    if b >= '0' && b <= '9' {
+        return (b - '0').to_u64()
+    }
+    if b >= 'a' && b <= 'f' {
+        return (b - 'a').to_u64() + 10
+    }
+    if b >= 'A' && b <= 'F' {
+        return (b - 'A').to_u64() + 10
+    }
+    fail cohors_core.CohorsError.invalid_input("invalid hex digit")
+}
+
+/// Returns the latest stored membership revision, or `0` if none has been applied.
+pub fn latest_membership_revision(mut store: cohors_store.Store) -> i64
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    store.scalar_i64("SELECT coalesce(max(revision), 0) FROM membership_log")? ?? 0
+}
+
+/// Loads the latest `SignedMembership` from `membership_log`.
+pub fn latest_membership(mut store: cohors_store.Store) -> Option<SignedMembership>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let rows = store.query(
+        "SELECT revision, document, signature FROM membership_log ORDER BY revision DESC LIMIT 1",
+    )?
+    if rows.len() == 0 {
+        return .None
+    }
+    let rev = if rows.cell(0, 0) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+    let doc: Vec<u8> = if rows.cell(0, 1) is .Some(v) {
+        if v.as_blob() is .Some(b) { b.to_vec() } else { [] }
+    } else { [] }
+    let sig: Vec<u8> = if rows.cell(0, 2) is .Some(v) {
+        if v.as_blob() is .Some(b) { b.to_vec() } else { [] }
+    } else { [] }
+    .Some(SignedMembership { revision: rev, document: doc, signature: sig })
+}
+
+/// Loads and decodes the latest stored `MembershipDocument` (already verified when stored).
+pub fn latest_membership_doc(mut store: cohors_store.Store) -> Option<MembershipDocument>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let .Some(sm) = latest_membership(mut store)? else { return .None }
+    let text = try { std.text.from_utf8(sm.document)? } catch { _ =>
+        fail cohors_core.CohorsError.storage("corrupt stored membership document")
+    }
+    let doc = try { std.json.decode<MembershipDocument>(text)? } catch { e =>
+        fail cohors_core.CohorsError.storage("cannot decode stored membership document: $e")
+    }
+    .Some(doc)
+}
+
+/// Verifies and applies a `SignedMembership` inside an active transaction (or standalone).
+/// Enforces: pinned authority key, cluster ID match, monotonic revision, no same-revision
+/// forks, no reuse of a revoked origin, and valid member fields.
+pub fn apply_membership_in_tx(mut store: cohors_store.Store, sm: SignedMembership) -> MembershipDocument
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let .Some(pinned_cluster) = meta_get(mut store, META_CLUSTER_ID)? else {
+        fail cohors_core.CohorsError.guard_denied("replica is not initialized with a cluster pin")
+    }
+    let .Some(pinned_auth_hex) = meta_get(mut store, META_AUTHORITY_PUBKEY_HEX)? else {
+        fail cohors_core.CohorsError.guard_denied("replica has no pinned authority public key")
+    }
+    let authority_pk = hex_decode(pinned_auth_hex)?
+    let doc = verify_and_decode_membership(sm, authority_pk.view_of())?
+    if doc.cluster_id != pinned_cluster {
+        fail cohors_core.CohorsError.guard_denied(
+            "membership cluster mismatch: expected $pinned_cluster, got ${doc.cluster_id}",
+        )
+    }
+    if doc.authority_public_key != authority_pk {
+        fail cohors_core.CohorsError.guard_denied("membership authority public key does not match pin")
+    }
+
+    // Check existing record at this revision for exact duplicate or same-revision fork.
+    let existing = store.query_params(
+        "SELECT document, signature FROM membership_log WHERE revision = ?",
+        [bsqlite.OwnedVal.Int(sm.revision)],
+    )?
+    if existing.len() > 0 {
+        let old_doc: Vec<u8> = if existing.cell(0, 0) is .Some(v) {
+            if v.as_blob() is .Some(b) { b.to_vec() } else { [] }
+        } else { [] }
+        let old_sig: Vec<u8> = if existing.cell(0, 1) is .Some(v) {
+            if v.as_blob() is .Some(b) { b.to_vec() } else { [] }
+        } else { [] }
+        if old_doc == sm.document && old_sig == sm.signature {
+            return doc
+        }
+        fail cohors_core.CohorsError.conflict("membership fork detected at revision ${sm.revision}")
+    }
+
+    let current_rev = latest_membership_revision(mut store)?
+    if sm.revision < current_rev {
+        fail cohors_core.CohorsError.guard_denied(
+            "membership rollback refused: revision ${sm.revision} < current $current_rev",
+        )
+    }
+
+    // Validate every member entry and check that no previously revoked origin is reused.
+    let seen_nodes: Set<str> = Set.new()
+    let seen_origins: Set<str> = Set.new()
+    for m in doc.members {
+        if m.node_id.len() == 0 || m.user_id.len() == 0 {
+            fail cohors_core.CohorsError.invalid_input("member has empty node_id or user_id")
+        }
+        if !seen_nodes.insert(m.node_id.clone()) {
+            fail cohors_core.CohorsError.invalid_input("duplicate node_id in membership: ${m.node_id}")
+        }
+        if m.role != "replica" && m.role != "web" {
+            fail cohors_core.CohorsError.invalid_input("invalid member role: ${m.role}")
+        }
+        if m.role == "replica" {
+            let .Some(orig) = m.origin else {
+                fail cohors_core.CohorsError.invalid_input("replica member ${m.node_id} missing origin")
+            }
+            if orig.len() == 0 {
+                fail cohors_core.CohorsError.invalid_input("replica member ${m.node_id} has empty origin")
+            }
+            let .Some(pk) = m.public_key else {
+                fail cohors_core.CohorsError.invalid_input("replica member ${m.node_id} missing public_key")
+            }
+            if pk.len() != 32 {
+                fail cohors_core.CohorsError.invalid_input("replica member ${m.node_id} public_key must be 32 bytes")
+            }
+            if !seen_origins.insert(orig.clone()) {
+                fail cohors_core.CohorsError.invalid_input("duplicate origin in membership: $orig")
+            }
+        }
+    }
+
+    // Check against previously revoked origins in `members`.
+    let prev_revoked = store.query("SELECT node_id, origin FROM members WHERE revoked IS NOT NULL AND origin IS NOT NULL")?
+    for i in 0..prev_revoked.len() {
+        let old_node = if prev_revoked.cell(i, 0) is .Some(v) { v.as_str() ?? "" } else { "" }
+        let old_origin = if prev_revoked.cell(i, 1) is .Some(v) { v.as_str() ?? "" } else { "" }
+        for m in doc.members {
+            if m.origin == .Some(old_origin.clone()) {
+                if m.revoked is .None || m.node_id != old_node {
+                    fail cohors_core.CohorsError.guard_denied(
+                        "revoked origin $old_origin cannot be reused or un-revoked",
+                    )
+                }
+            }
+        }
+    }
+
+    let _ = store.exec_params(
+        "INSERT INTO membership_log(revision, document, signature) VALUES (?, ?, ?)",
+        [
+            bsqlite.OwnedVal.Int(sm.revision),
+            bsqlite.OwnedVal.Blob(sm.document.clone()),
+            bsqlite.OwnedVal.Blob(sm.signature.clone()),
+        ],
+    )?
+
+    // Project members table from the verified monotonic document.
+    for m in doc.members {
+        let origin_val = match m.origin {
+            .Some(o) => bsqlite.OwnedVal.text(o)
+            .None => bsqlite.OwnedVal.Null
+        }
+        let pk_val = match m.public_key {
+            .Some(pk) => bsqlite.OwnedVal.Blob(pk.clone())
+            .None => bsqlite.OwnedVal.Null
+        }
+        let rev_val = match m.revoked {
+            .Some(r) => bsqlite.OwnedVal.Int(r)
+            .None => bsqlite.OwnedVal.Null
+        }
+        let _ = store.exec_params(
+            "INSERT OR REPLACE INTO members(node_id, user_id, role, origin, public_key, joined, revoked) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                bsqlite.OwnedVal.text(m.node_id),
+                bsqlite.OwnedVal.text(m.user_id),
+                bsqlite.OwnedVal.text(m.role),
+                origin_val,
+                pk_val,
+                bsqlite.OwnedVal.Int(m.joined),
+                rev_val,
+            ],
+        )?
+    }
+    doc
+}
+
+/// Applies a signed membership revision inside its own `BEGIN IMMEDIATE` transaction.
+pub fn apply_membership(mut store: cohors_store.Store, sm: SignedMembership) -> MembershipDocument
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    store.transaction_immediate<MembershipDocument, cohors_core.CohorsError> { tx =>
+        apply_membership_in_tx(mut tx, sm)?
+    }?
+}
+
+/// Looks up a member by replication `origin`.
+pub fn member_by_origin(mut store: cohors_store.Store, origin: str) -> Option<cohors_core.Member>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let rows = store.query_params(
+        "SELECT node_id, user_id, role, origin, public_key, joined, revoked FROM members WHERE origin = ?",
+        [bsqlite.OwnedVal.text(origin)],
+    )?
+    if rows.len() == 0 {
+        return .None
+    }
+    let node_id = if rows.cell(0, 0) is .Some(v) { v.as_str() ?? "" } else { "" }
+    let user_id = if rows.cell(0, 1) is .Some(v) { v.as_str() ?? "" } else { "" }
+    let role = if rows.cell(0, 2) is .Some(v) { v.as_str() ?? "" } else { "" }
+    let orig: Option<str> = if rows.cell(0, 3) is .Some(v) { v.as_str() } else { .None }
+    let pk: Option<Vec<u8>> = if rows.cell(0, 4) is .Some(v) {
+        if v.as_blob() is .Some(b) { .Some(b.to_vec()) } else { .None }
+    } else { .None }
+    let joined = if rows.cell(0, 5) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+    let revoked: Option<i64> = if rows.cell(0, 6) is .Some(v) { v.as_i64() } else { .None }
+    .Some(cohors_core.Member {
+        node_id,
+        user_id,
+        role,
+        origin: orig,
+        public_key: pk,
+        joined,
+        revoked,
+    })
+}
+
+/// Checks whether `origin` is authorized to have signed change `(origin, seq)` at `revision`.
+/// Returns the member's 32-byte public key and `node_id` on success.
+/// Revoked origins remain valid ONLY for their trusted prefix (`seq <= revoked_last_seq`).
+pub fn verify_member_for_change(
+    mut store: cohors_store.Store,
+    origin: str,
+    seq: i64,
+    change_revision: i64,
+) -> (Vec<u8>, str)
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let current_rev = latest_membership_revision(mut store)?
+    if change_revision > current_rev {
+        fail cohors_core.CohorsError.guard_denied(
+            "change references unknown membership revision $change_revision (local $current_rev)",
+        )
+    }
+    let .Some(doc) = latest_membership_doc(mut store)? else {
+        fail cohors_core.CohorsError.guard_denied("no membership document loaded")
+    }
+    for m in doc.members {
+        if m.origin != .Some(origin.clone()) {
+            continue
+        }
+        if m.role != "replica" {
+            fail cohors_core.CohorsError.guard_denied("origin $origin does not have replica role")
+        }
+        let .Some(pk) = m.public_key else {
+            fail cohors_core.CohorsError.guard_denied("origin $origin has no pinned public key")
+        }
+        if m.revoked is .Some(rev_at) {
+            // Historical prefix up to revoked_last_seq remains verifiable; anything after is rejected.
+            let limit = m.revoked_last_seq ?? 0
+            if seq > limit {
+                fail cohors_core.CohorsError.guard_denied(
+                    "origin $origin was revoked at revision $rev_at (max trusted seq $limit, got $seq)",
+                )
+            }
+        }
+        return (pk.clone(), m.node_id.clone())
+    }
+    fail cohors_core.CohorsError.guard_denied("unknown replica origin: $origin")
+}
+
+/// Returns `true` if `origin` belongs to the pinned cluster authority node.
+pub fn is_authority_origin(mut store: cohors_store.Store, origin: str) -> bool
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let .Some(auth_node) = meta_get(mut store, META_AUTHORITY_NODE_ID)? else {
+        return false
+    }
+    let .Some(m) = member_by_origin(mut store, origin)? else {
+        return false
+    }
+    m.node_id == auth_node && m.revoked is .None
+}

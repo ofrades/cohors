@@ -349,14 +349,14 @@ priv fn run_daemon_tick(
     if clock_trusted && now_ms >= sched.last_dux_ms + DUX_TICK_INTERVAL_MS {
         sched.last_dux_ms = now_ms
         let pending = std.sync.Shared.with_mutex(shared, { mut st =>
-            try cohors_domain.next_review_delivery(mut st.store, st.host_id)
+            try cohors_domain.claim_review_delivery(mut st.store, st.host_id, std.sys.Clock.wall().ns / 1_000_000_000)
         })
         if pending is .Ok(.Some(job)) {
             // CLI work must never hold the store mutex.
             let error = cohors_domain.send_review_delivery(job)
             std.sync.Shared.with_mutex(shared, { mut st =>
                 let caller = make_caller(st, IpcCallerMeta {})
-                if (try cohors_domain.finish_review_delivery(mut st.store, caller, job, error)) is .Ok(_) {
+                if (try cohors_domain.finish_review_delivery(mut st.store, caller, job, error, std.sys.Clock.wall().ns / 1_000_000_000)) is .Ok(_) {
                     st.commit_epoch += 1u64
                 }
             })

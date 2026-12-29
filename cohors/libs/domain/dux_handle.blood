@@ -459,6 +459,7 @@ pub fn dux_catch_up_with_sender(
           FROM handoff_notices h
           JOIN tasks t ON t.id = h.task_id
          WHERE h.delivered_at IS NULL AND t.home_id = ?
+           AND NOT EXISTS (SELECT 1 FROM kv_meta WHERE key = 'dux.review.active' AND value = h.id)
          ORDER BY h.created_at ASC, h.id ASC
         """,
         [bsqlite.OwnedVal.text(caller.host_id)],
@@ -703,12 +704,17 @@ priv fn record_handoff_delivery(mut store: cohors_store.Store, caller: CallerCon
         caller.to_actor("rex"),
         request_id,
     )?
+    cohors_replica.meta_remove(mut store, "dux.review.retry.$hid")?
 }
+
+priv const ACTIVE_REVIEW: str = "dux.review.active"
 
 /// Establish the upgrade boundary once per local replica, before accepting writes.
 pub fn initialize_review_delivery(mut store: cohors_store.Store, origin: str)
     needs { std.sys.Fs, std.sys.Clock }
     fails { cohors_core.CohorsError } {
+    // The exclusive daemon lock guarantees no previous sender is still running.
+    cohors_replica.meta_remove(mut store, ACTIVE_REVIEW)?
     let _ = store.exec_params(
         """
         INSERT OR IGNORE INTO kv_meta(key, value, updated_at)
@@ -726,8 +732,8 @@ pub struct ReviewDelivery {
 }
 
 /// One job per serialized daemon tick. Manual catch-up remains available for older rows.
-pub fn next_review_delivery(mut store: cohors_store.Store, host_id: str) -> Option<ReviewDelivery>
-    needs { std.sys.Fs }
+pub fn claim_review_delivery(mut store: cohors_store.Store, host_id: str, now_secs: i64) -> Option<ReviewDelivery>
+    needs { std.sys.Fs, std.sys.Clock }
     fails { cohors_core.CohorsError } {
     let .Some(h) = read_dux_handle(mut store)? else { return .None }
     if h.host != "t3" { return .None }
@@ -738,15 +744,21 @@ pub fn next_review_delivery(mut store: cohors_store.Store, host_id: str) -> Opti
         JOIN kv_meta k ON k.key = 'dux.review.start.' || c.origin
         JOIN handoff_notices h ON h.id = c.entity_id
         JOIN tasks t ON t.id = h.task_id
+        LEFT JOIN kv_meta retry ON retry.key = 'dux.review.retry.' || h.id
         WHERE c.origin = ? AND c.seq > CAST(k.value AS INTEGER)
           AND c.kind = 'handoff_notice_add' AND t.home_id = ?
           AND h.event = 'moved to in_review' AND h.delivered_at IS NULL
-        ORDER BY h.delivery_note IS NOT NULL, c.seq LIMIT 1
+          AND NOT EXISTS (SELECT 1 FROM kv_meta WHERE key = 'dux.review.active')
+          AND (retry.value IS NULL OR CAST(retry.value AS INTEGER) <= CAST(? AS INTEGER))
+        ORDER BY coalesce(CAST(retry.value AS INTEGER), CAST(? AS INTEGER)), c.seq LIMIT 1
         """,
-        [bsqlite.OwnedVal.text(ident.origin), bsqlite.OwnedVal.text(host_id)],
+        [bsqlite.OwnedVal.text(ident.origin), bsqlite.OwnedVal.text(host_id),
+         bsqlite.OwnedVal.text("$now_secs"), bsqlite.OwnedVal.text("$now_secs")],
     )?
     if rows.len() == 0 { return .None }
-    .Some(ReviewDelivery { id: col_str(rows, 0, 0), thread_id: h.thread_id, message: col_str(rows, 0, 1) })
+    let id = col_str(rows, 0, 0)
+    cohors_replica.meta_set(mut store, ACTIVE_REVIEW, id)?
+    .Some(ReviewDelivery { id, thread_id: h.thread_id, message: col_str(rows, 0, 1) })
 }
 
 pub fn send_review_delivery(job: ReviewDelivery) -> Option<str>
@@ -760,10 +772,16 @@ pub fn send_review_delivery(job: ReviewDelivery) -> Option<str>
 }
 
 pub fn finish_review_delivery(mut store: cohors_store.Store, caller: CallerContext,
-    job: ReviewDelivery, error: Option<str>)
+    job: ReviewDelivery, error: Option<str>, now_secs: i64)
     needs { std.sys.Fs, std.sys.Clock }
     fails { cohors_core.CohorsError } {
+    // Finish and release under the same store mutex as manual catch-up.
+    if cohors_replica.meta_get(mut store, ACTIVE_REVIEW)? != .Some(job.id.clone()) {
+        fail cohors_core.CohorsError.storage("review delivery claim lost")
+    }
+    cohors_replica.meta_remove(mut store, ACTIVE_REVIEW)?
     if error is .Some(note) {
+        cohors_replica.meta_set(mut store, "dux.review.retry.${job.id}", "${now_secs + 30}")?
         let _ = store.exec_params(
             "UPDATE handoff_notices SET delivery_note = ? WHERE id = ? AND delivered_at IS NULL",
             [bsqlite.OwnedVal.text(clip_note(note)), bsqlite.OwnedVal.text(job.id)],

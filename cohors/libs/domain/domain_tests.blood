@@ -872,21 +872,22 @@ test "automatic review delivery preserves backlog and retries across startup" {
             let _ = update_task(mut s, desktop_owner(), t.key, UpdateTaskInput { status: .Some("in_review") }, "review-$name")?
             initialize_review_delivery(mut s, ident.origin)?
         }
-        assert next_review_delivery(mut s, "laptop")? is .None
-        let .Some(job) = next_review_delivery(mut s, "desktop")? else {
+        assert claim_review_delivery(mut s, "laptop", 100)? is .None
+        let .Some(job) = claim_review_delivery(mut s, "desktop", 100)? else {
             assert false
             return
         }
         assert job.message.contains("HOM-2")
-        finish_review_delivery(mut s, desktop_owner(), job, .Some("offline"))?
+        finish_review_delivery(mut s, desktop_owner(), job, .Some("offline"), 100)?
         initialize_review_delivery(mut s, ident.origin)?
-        let .Some(retry) = next_review_delivery(mut s, "desktop")? else {
+        assert claim_review_delivery(mut s, "desktop", 129)? is .None
+        let .Some(retry) = claim_review_delivery(mut s, "desktop", 130)? else {
             assert false
             return
         }
         assert retry.id == job.id
-        finish_review_delivery(mut s, desktop_owner(), retry, .None)?
-        assert next_review_delivery(mut s, "desktop")? is .None
+        finish_review_delivery(mut s, desktop_owner(), retry, .None, 130)?
+        assert claim_review_delivery(mut s, "desktop", 130)? is .None
         assert s.scalar_i64("SELECT count(*) FROM handoff_notices WHERE delivered_at IS NULL")? == .Some(1)
         assert s.scalar_i64("SELECT count(*) FROM comments WHERE delivered_at IS NOT NULL")? == .Some(0)
     }
@@ -905,5 +906,71 @@ test "automatic review delivery fake CLI" {
                 _ => assert error is .None
             }
         }
+    }
+}
+
+priv fn require_review(mut s: cohors_store.Store, at_secs: i64) -> ReviewDelivery
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    let .Some(job) = claim_review_delivery(mut s, "desktop", at_secs)? else {
+        fail cohors_core.CohorsError.storage("expected a due review at $at_secs")
+    }
+    job
+}
+
+test "automatic review delivery excludes manual sends and recovers after crash" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors-claim")?
+        defer close_tmp(move tmp)
+        let s = setup_single_node(tmp.path())?
+        defer cohors_store.Store.close(move s)
+        let ident = cohors_replica.local_identity(mut s)?
+        initialize_review_delivery(mut s, ident.origin)?
+        let _ = dux_login(mut s, "fake-review", "t3", .None, .None)?
+        let _ = create_project(mut s, desktop_owner(), CreateProjectInput { name: "Home", prefix: "HOM" }, "p1")?
+        let t = create_task(mut s, desktop_owner(), CreateTaskInput { project: "HOM", title: "claimed" }, "t1")?
+        let _ = add_comment(mut s, desktop_owner(), t.key, AddCommentInput { body: "Contract:\nRigor: low" }, "c1")?
+        let _ = update_task(mut s, desktop_owner(), t.key, UpdateTaskInput { status: .Some("in_review") }, "u1")?
+        let job = require_review(mut s, 100)?
+        assert claim_review_delivery(mut s, "desktop", 101)? is .None
+        let manual = dux_catch_up_with_sender(mut s, desktop_owner(), "manual",
+            { _tid => (true, .None) }, { _tid, _msg => .Ok(()) })?
+        assert manual.handoffs == 0
+        // Simulate process loss before the CLI result was persisted.
+        initialize_review_delivery(mut s, ident.origin)?
+        let recovered = require_review(mut s, 102)?
+        assert recovered.id == job.id
+        finish_review_delivery(mut s, desktop_owner(), recovered, .None, 102)?
+        assert claim_review_delivery(mut s, "desktop", 103)? is .None
+    }
+}
+
+test "automatic review delivery backs off and rotates persistent failures" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors-fair")?
+        defer close_tmp(move tmp)
+        let s = setup_single_node(tmp.path())?
+        defer cohors_store.Store.close(move s)
+        let ident = cohors_replica.local_identity(mut s)?
+        initialize_review_delivery(mut s, ident.origin)?
+        let _ = dux_login(mut s, "fake-review", "t3", .None, .None)?
+        let _ = create_project(mut s, desktop_owner(), CreateProjectInput { name: "Home", prefix: "HOM" }, "p1")?
+        for name in ["first", "second"] {
+            let t = create_task(mut s, desktop_owner(), CreateTaskInput { project: "HOM", title: name.clone() }, "task-$name")?
+            let _ = add_comment(mut s, desktop_owner(), t.key, AddCommentInput { body: "Contract:\nRigor: low" }, "comment-$name")?
+            let _ = update_task(mut s, desktop_owner(), t.key, UpdateTaskInput { status: .Some("in_review") }, "review-$name")?
+        }
+        let first = require_review(mut s, 100)?
+        finish_review_delivery(mut s, desktop_owner(), first, .Some("offline"), 100)?
+        let second = require_review(mut s, 105)?
+        assert second.id != first.id
+        finish_review_delivery(mut s, desktop_owner(), second, .Some("offline"), 105)?
+        assert claim_review_delivery(mut s, "desktop", 129)? is .None
+        let retry = require_review(mut s, 140)?
+        assert retry.id == first.id
+        finish_review_delivery(mut s, desktop_owner(), retry, .Some("permanent"), 140)?
+        let later = require_review(mut s, 180)?
+        assert later.id == second.id
+        finish_review_delivery(mut s, desktop_owner(), later, .None, 180)?
     }
 }

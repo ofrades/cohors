@@ -1,0 +1,187 @@
+namespace cohors_peers
+
+// A deliberately narrow HTTP/1.1 profile for daemon-to-daemon traffic. Exact
+// framing excludes browser requests, proxy headers, chunking and pipelining.
+priv fn ready(fd: std.os.Fd, interest: std.sys.Interest, end: u64)
+    needs { std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, cohors_core.CohorsError } {
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller)?
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, interest)?
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(2u64)
+    let now = std.sys.Clock.now()
+    if now >= end || std.sys.Poll.wait(mut poller, mut events, .Some(end - now))? == 0 {
+        fail cohors_core.CohorsError.storage("peer deadline exceeded")
+    }
+}
+
+priv fn send_frame(fd: std.os.Fd, line: str, body: str, end: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, cohors_core.CohorsError } {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("$line\r\nHost: cohors-peer\r\nContent-Length: ${body.len()}\r\n\r\n")
+    buf.push_str(body)
+    let sent: u64 = 0
+    while sent < buf.len() {
+        ready(fd, std.sys.Interest.of(.Writable), end)?
+        let n = std.sys.Net.send_from(fd, buf, sent)?
+        if n == 0 { fail cohors_core.CohorsError.storage("peer write stalled") }
+        sent += n
+    }
+}
+
+priv fn receive(fd: std.os.Fd, end: u64) -> (str, str)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, cohors_core.CohorsError } {
+    let rx = std.bytes.Bytes.new()
+    let length: u64 = 0
+    let start: u64 = 0
+    let line = ""
+    loop {
+        ready(fd, std.sys.Interest.of(.Readable), end)?
+        let cap = if start == 0 { 1024u64 } else { start + length - rx.len() }
+        if std.sys.Net.recv_upto(fd, mut rx, cap)? == 0 { fail cohors_core.CohorsError.storage("peer disconnected") }
+        if start == 0 {
+            let raw = rx.to_str() ?? ""
+            let .Ok(offset) = try raw.find("\r\n\r\n") else {
+                if rx.len() >= 1024 { fail cohors_core.CohorsError.invalid_input("oversize header") }
+                continue
+            }
+            let lines = raw[0..offset].clone().split("\r\n")
+            line = lines.get_cloned(0) ?? ""
+            let header = lines.get_cloned(2) ?? ""
+            length = std.num.parse_u64(header.replace("Content-Length: ", "")) ?? 9999999u64
+            start = offset + 4
+            if lines.len() != 3 || lines.get_cloned(1) != .Some("Host: cohors-peer") ||
+                header != "Content-Length: $length" || length > 2_110_000 || rx.len() > start + length {
+                fail cohors_core.CohorsError.invalid_input("invalid peer framing")
+            }
+        }
+        if rx.len() == start + length {
+            let raw = try { rx.to_str()? } catch { std.Malformed { .. } => fail cohors_core.CohorsError.invalid_input("invalid UTF-8") }
+            return (line, raw[start..raw.len()].clone())
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct Packet {
+    signature: Vec<u8>
+    body: str
+}
+
+priv const OK: str = "HTTP/1.1 200 OK"
+
+/// Serve one challenge and exactly one signed operation on an admitted stream.
+pub fn serve_one(mut db: cohors_store.Store, fd: std.os.Fd, client: str, owner: str)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError, cohors_core.CohorsError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let end = std.sys.Clock.now() + 5_000_000_000u64
+    let me = cohors_replica.local_identity(mut db)?
+    let ticket = issue(membership(mut db)?, client, me.node_id, owner, std.sys.Clock.now() / 1000000)?
+    let (line, empty) = receive(fd, end)?
+    if line != "POST /v1/challenge HTTP/1.1" || !empty.is_empty() {
+        fail cohors_core.CohorsError.guard_denied("challenge required")
+    }
+    send_frame(fd, OK, ticket.nonce, end)?
+    let (request, payload) = receive(fd, end)?
+    let path = request.split(" ").get_cloned(1) ?? ""
+    if request != "POST $path HTTP/1.1" { fail cohors_core.CohorsError.invalid_input("invalid method") }
+    let packet = decode<Packet>(payload)?
+    let result = dispatch(mut db, mut ticket, client, owner, std.sys.Clock.now() / 1000000,
+        .None, "POST", path, packet.body, packet.signature)?
+    send_frame(fd, OK, result, end)?
+}
+
+priv fn call(mut db: cohors_store.Store, fd: std.os.Fd, server: str, path: str, body: str) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs }
+    fails { std.sys.IoError, cohors_core.CohorsError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let end = std.sys.Clock.now() + 5_000_000_000u64
+    let me = cohors_replica.local_identity(mut db)?
+    send_frame(fd, "POST /v1/challenge HTTP/1.1", "", end)?
+    let (status, nonce) = receive(fd, end)?
+    if status != OK || nonce.len() != 32 { fail cohors_core.CohorsError.guard_denied("invalid peer challenge") }
+    let bytes = request_bytes(me.cluster_id, me.node_id, server, nonce, "POST", path, body)
+    let seed = cohors_replica.load_private_key(cohors_replica.key_path_of(db.path))?
+    let packet = Packet { signature: cohors_replica.sign_bytes(seed.view_of(), bytes.view_of())?, body: body.clone() }
+    send_frame(fd, "POST $path HTTP/1.1", std.json.encode(packet), end)?
+    let (reply, result) = receive(fd, end)?
+    if reply != OK { fail cohors_core.CohorsError.storage("peer request failed") }
+    result
+}
+
+@derive(Eq, Show)
+pub struct Destination {
+    pub node: str
+    pub ip: str
+    pub port: u16
+}
+
+priv fn rpc(mut db: cohors_store.Store, dest: Destination, path: str, body: str) -> str
+    needs { TailIdentity, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs }
+    fails { std.sys.IoError, cohors_core.CohorsError } {
+    let local = TailIdentity.status()
+    let me = cohors_replica.local_identity(mut db)?
+    let doc = membership(mut db)?
+    if !local.online || local.node_id != me.node_id || me.node_id == dest.node ||
+        !admit(doc, me.node_id, local.user_id, true) || !admit(doc, dest.node, local.user_id, true) ||
+        TailIdentity.lookup(dest.ip) != .Some(dest.node.clone()) {
+        fail cohors_core.CohorsError.guard_denied("unverified destination")
+    }
+    let .Ok(addr) = try std.sys.Ipv4Addr.parse(dest.ip) else { fail cohors_core.CohorsError.invalid_input("invalid destination") }
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(addr, dest.port), .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    if TailIdentity.lookup(dest.ip) != .Some(dest.node.clone()) {
+        fail cohors_core.CohorsError.guard_denied("destination changed")
+    }
+    call(mut db, fd, dest.node, path, body)?
+}
+
+pub fn exchange(mut db: cohors_store.Store, dest: Destination) -> PeerManagerReport
+    needs { TailIdentity, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs }
+    fails { std.sys.IoError, cohors_core.CohorsError } {
+    let .Some(sm) = cohors_replica.latest_membership(mut db)? else { fail cohors_core.CohorsError.guard_denied("unpaired") }
+    let remote = decode<cohors_replica.SignedMembership>(rpc(mut db, dest, "/v1/membership", std.json.encode(sm))?)?
+    let doc = install(mut db, remote)?
+    let report = PeerManagerReport {}
+    for member in doc.members {
+        if member.revoked.is_some() { report.revoked_nodes.push(member.node_id.clone()) }
+    }
+    let me = cohors_replica.local_identity(mut db)?
+    let owner = TailIdentity.status().user_id
+    if !admit(doc, me.node_id, owner, true) || !admit(doc, dest.node, owner, true) {
+        report.error = .Some("revoked during synchronization")
+        return report
+    }
+    let theirs = decode<Vec<cohors_core.Frontier>>(rpc(mut db, dest, "/v1/frontier", "")?)?
+    let outgoing = cohors_replica.missing(mut db, theirs, cohors_replica.SyncLimits.default())?
+    let ack = decode<cohors_replica.IngestResult>(rpc(mut db, dest, "/v1/ingest", std.json.encode(outgoing))?)?
+    let ours = cohors_replica.frontier(mut db)?
+    let incoming = decode<cohors_replica.SyncPage>(rpc(mut db, dest, "/v1/missing", std.json.encode(ours))?)?
+    let result = cohors_replica.ingest(mut db, incoming, .None)?
+    report.ingested_changes = result.applied
+    if result.held + ack.held > 0 || result.quarantined + ack.quarantined > 0 {
+        report.error = .Some("missing dependencies or quarantined writes")
+    }
+    let pending = cohors_replica.pending_blobs(mut db)?
+    if pending.get_cloned(0) is .Some(blob) {
+        let req = BlobRange { digest: blob.digest.clone(), offset: blob.bytes_received }
+        let bytes = decode<Vec<u8>>(rpc(mut db, dest, "/v1/blob", std.json.encode(req))?)?
+        if bytes.len() > 65536 || (bytes.is_empty() && blob.bytes_received < blob.size_bytes) {
+            fail cohors_core.CohorsError.invalid_input("stalled blob transfer")
+        }
+        let _ = cohors_replica.accept_chunk(mut db, blob.digest, blob.size_bytes, blob.bytes_received, bytes.view_of())?
+    }
+    report
+}
+
+pub fn serve_accepted(mut db: cohors_store.Store, fd: std.os.Fd)
+    needs { TailIdentity, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Random, std.os.Libc }
+    fails { std.sys.IoError, cohors_core.CohorsError } {
+    let ip = kernel_ip(fd) ?? ""
+    let local = TailIdentity.status()
+    let .Some(client) = TailIdentity.lookup(ip) else { fail cohors_core.CohorsError.guard_denied("unknown socket peer") }
+    if !local.online || local.node_id != cohors_replica.local_identity(mut db)?.node_id {
+        fail cohors_core.CohorsError.guard_denied("local identity changed")
+    }
+    serve_one(mut db, fd, client, local.user_id)?
+}

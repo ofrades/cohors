@@ -1,5 +1,6 @@
 Package {
     name: "cohors_peers"
+    ffi: Ffi { symbols: ["getpeername"] }
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [

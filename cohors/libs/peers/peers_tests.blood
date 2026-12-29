@@ -59,3 +59,131 @@ test "desktop proof, recovery pins, web-only admission and offline revocation su
         assert (try membership(mut b)).is_err()
     }
 }
+
+priv layer Loopback(local: str, remote: str): TailIdentity {
+    fn status() -> TailStatus {
+        TailStatus { online: true, ipv4: .Some("127.0.0.1"), node_id: local.clone(), user_id: "42", tailnet: "test" }
+    }
+    fn lookup(ip: str) -> Option<str> {
+        if ip == "127.0.0.1" { .Some(remote.clone()) } else { .None }
+    }
+}
+
+priv fn project(mut db: cohors_store.Store, node: str, name: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { cohors_core.CohorsError } {
+    let _ = cohors_replica.record(mut db, cohors_replica.Mutation {
+        kind: "project_create", entity_id: name.clone(),
+        payload_json: std.json.encode(cohors_replica.ProjectCreatePayload {
+            name: name.clone(), prefix: name.clone(), next_task_number: 1, color: "#3366ff",
+            folder_id: .None, created_at: "2026-01-01T00:00:00Z",
+        }),
+    }, cohors_replica.Observed.empty(), cohors_replica.Actor {
+        node_id: node.clone(), user_id: "42", is_owner: true, thread_id: .None,
+    }, name)?
+}
+
+priv fn round_trip(mut db: cohors_store.Store, dir: str, local: str, remote: str)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc } fails { std.tasks.NoError, std.sys.IoError, cohors_core.CohorsError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    let result = scope {
+        let client = fork {
+            provide { Loopback(remote, local) } {
+                try {
+                    let peer = cohors_store.Store.open("$dir/$remote/db")?
+                    defer cohors_store.Store.close(move peer)
+                    let report = exchange(mut peer, Destination { node: local.clone(), ip: "127.0.0.1", port })?
+                    report.error.is_none()
+                } catch { _ => {
+                    std.sys.Stdio.eprintln("exchange failed")
+                    false
+                } }
+            }
+        }
+        let served = provide { Loopback(local, remote) } {
+            try {
+                for _i in 0..4 {
+                    ready(listener, std.sys.Interest.of(.Readable), std.sys.Clock.now() + 6_000_000_000u64)?
+                    let fd = std.sys.Net.accept(listener)?
+                    defer std.sys.Net.close_quiet(move fd)
+                    serve_accepted(mut db, fd)?
+                }
+                true
+            } catch { _ => {
+                std.sys.Stdio.eprintln("serve failed")
+                false
+            } }
+        }
+        let done = client.join()?
+        served && done
+    }
+    if !result { fail cohors_core.CohorsError.storage("loopback exchange failed") }
+}
+
+test "signed HTTP two-way catch-up, third-node relay and offline removal" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors-http-sync")?
+        defer cleanup(move tmp)
+        let dir = tmp.path()
+        let a = desktop(dir)?
+        defer cohors_store.Store.close(move a)
+        {
+            let b = cohors_store.Store.open("$dir/b/db")?
+            defer cohors_store.Store.close(move b)
+            pair(mut a, mut b, "b")?
+            let c = cohors_store.Store.open("$dir/c/db")?
+            defer cohors_store.Store.close(move c)
+            pair(mut a, mut c, "c")?
+            project(mut a, "a", "AAA")?
+            project(mut b, "b", "BBB")?
+        }
+        round_trip(mut a, dir, "a", "b")?
+        assert a.scalar_i64("SELECT count(*) FROM projects")? == .Some(2)
+        let relay = cohors_store.Store.open("$dir/b/db")?
+        defer cohors_store.Store.close(move relay)
+        assert relay.scalar_i64("SELECT count(*) FROM projects")? == .Some(2)
+        round_trip(mut relay, dir, "b", "c")?
+        let _ = remove(mut a, "b")?
+        round_trip(mut a, dir, "a", "c")?
+        let third = cohors_store.Store.open("$dir/c/db")?
+        defer cohors_store.Store.close(move third)
+        assert third.scalar_i64("SELECT count(*) FROM projects")? == .Some(2)
+        let doc = membership(mut third)?
+        assert !admit(doc, "b", "42", true)
+        assert admit(membership(mut relay)?, "b", "42", true)
+        let id = cohors_replica.local_identity(mut relay)?
+        let cutoff = prefix(mut third, id.origin, 1)?
+        assert doc.members[1].revoked_last_seq == .Some(1)
+        assert doc.members[1].revoked_prefix_digest == .Some(cutoff)
+    }
+}
+
+test "single use challenge rejects replay, Origin, altered content and revoked membership" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors-challenge")?
+        defer cleanup(move tmp)
+        let dir = tmp.path()
+        let a = desktop(dir)?
+        defer cohors_store.Store.close(move a)
+        let b = cohors_store.Store.open("$dir/b/db")?
+        defer cohors_store.Store.close(move b)
+        pair(mut a, mut b, "b")?
+        let doc = membership(mut a)?
+        let seed = cohors_replica.load_private_key(cohors_replica.key_path_of(b.path))?
+        let _ = remove(mut a, "b")?
+        let revoked = membership(mut a)?
+        for scenario in 0..5 {
+            let ticket = issue(doc, "b", "a", "42", 0)?
+            let bytes = request_bytes("cluster", "b", "a", ticket.nonce, "POST", "/v1/frontier", "")
+            let sig = cohors_replica.sign_bytes(seed.view_of(), bytes.view_of())?
+            let origin: Option<str> = if scenario == 1 { .Some("https://example.invalid") } else { .None }
+            let body = if scenario == 2 { "changed" } else { "" }
+            let current = if scenario == 3 { revoked.clone() } else { doc.clone() }
+            let now: u64 = if scenario == 4 { 5000 } else { 1 }
+            assert authorize(mut ticket, current, "b", "a", "42", now, origin, "POST", "/v1/frontier", body, sig) == (scenario == 0)
+            assert !authorize(mut ticket, doc, "b", "a", "42", 2, .None, "POST", "/v1/frontier", "", sig)
+        }
+    }
+}

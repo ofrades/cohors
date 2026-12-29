@@ -1,0 +1,93 @@
+namespace cohors_peers
+
+/// One outstanding nonce per accepted connection. Consume before any validation.
+pub struct Challenge {
+    pub nonce: str
+    client: str
+    server: str
+    expires: u64
+    used: bool
+}
+
+pub fn issue(doc: cohors_replica.MembershipDocument, client: str, server: str, owner: str, now: u64) -> Challenge
+    needs { std.sys.Random } fails { cohors_core.CohorsError } {
+    if client == server || !admit(doc, client, owner, true) || !admit(doc, server, owner, true) {
+        fail cohors_core.CohorsError.guard_denied("inactive replica")
+    }
+    Challenge { nonce: cohors_replica.generate_origin()?, client: client.clone(), server: server.clone(),
+        expires: now + 5000, used: false }
+}
+
+pub fn request_bytes(cluster: str, client: str, server: str, nonce: str, method: str, path: str, body: str) -> Vec<u8> {
+    std.bytes.of_str(std.json.encode<Vec<str>>(["cohors-sync-v1", cluster.clone(), client.clone(),
+        server.clone(), nonce.clone(), method.clone(), path.clone(), cohors_replica.sha256_hex(std.bytes.of_str(body).view_of())]))
+}
+
+pub fn authorize(mut ticket: Challenge, doc: cohors_replica.MembershipDocument, client: str, server: str,
+    owner: str, now: u64, origin: Option<str>, method: str, path: str, body: str, signature: Vec<u8>) -> bool {
+    if ticket.used { return false }
+    ticket.used = true
+    if origin.is_some() || now >= ticket.expires || client != ticket.client || server != ticket.server ||
+        method != "POST" || body.len() > 2_100_000 || !admit(doc, client, owner, true) || !admit(doc, server, owner, true) {
+        return false
+    }
+    for m in doc.members {
+        if m.node_id != client { continue }
+        let .Some(pk) = m.public_key else { return false }
+        let bytes = request_bytes(doc.cluster_id, client, server, ticket.nonce, method, path, body)
+        return cohors_replica.verify_bytes(pk.view_of(), bytes.view_of(), signature.view_of())
+    }
+    false
+}
+
+priv fn decode<T: std.Json>(body: str) -> T fails { cohors_core.CohorsError } {
+    try { std.json.decode<T>(body)? } catch { e => fail cohors_core.CohorsError.invalid_input("invalid peer payload: $e") }
+}
+
+@derive(std.Json)
+pub struct BlobRange {
+    pub digest: str
+    pub offset: i64
+}
+
+priv fn read_range(mut db: cohors_store.Store, req: BlobRange) -> str
+    needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    let .Some(blob) = cohors_replica.blob_status(mut db, req.digest)? else {
+        fail cohors_core.CohorsError.invalid_input("unknown blob")
+    }
+    if blob.state != "complete" || req.offset < 0 || req.offset > blob.size_bytes {
+        fail cohors_core.CohorsError.invalid_input("unavailable range")
+    }
+    let path = cohors_replica.final_blob_path(db.path, req.digest)?
+    let bytes = try { std.sys.Fs.read(path)? } catch { e => fail cohors_store.io_fail("read blob", e) }
+    if bytes.len().to_i64() != blob.size_bytes { fail cohors_core.CohorsError.conflict("blob size mismatch") }
+    let start = req.offset.to_u64()
+    std.json.encode(bytes.slice(start, std.num.min(start + 65536, bytes.len())))
+}
+
+/// Called with a fresh kernel/WhoIs identity for this connection. The caller
+/// sends the response only after this returns and all SQLite transactions end.
+pub fn dispatch(mut db: cohors_store.Store, mut ticket: Challenge, client: str, owner: str,
+    now: u64, origin: Option<str>, method: str, path: str, body: str, signature: Vec<u8>) -> str
+    needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    let me = cohors_replica.local_identity(mut db)?
+    let doc = membership(mut db)?
+    if !authorize(mut ticket, doc, client, me.node_id, owner, now, origin, method, path, body, signature) {
+        fail cohors_core.CohorsError.guard_denied("invalid sync challenge")
+    }
+    match path {
+        "/v1/membership" => {
+            let incoming = decode<cohors_replica.SignedMembership>(body)?
+            if incoming.revision >= doc.revision { let _ = install(mut db, incoming)? }
+            let .Some(sm) = cohors_replica.latest_membership(mut db)? else {
+                fail cohors_core.CohorsError.guard_denied("unpaired")
+            }
+            std.json.encode(sm)
+        }
+        "/v1/frontier" => std.json.encode(cohors_replica.frontier(mut db)?)
+        "/v1/missing" => std.json.encode(cohors_replica.missing(mut db, decode<Vec<cohors_core.Frontier>>(body)?, cohors_replica.SyncLimits.default())?)
+        "/v1/ingest" => std.json.encode(cohors_replica.ingest(mut db, decode<cohors_replica.SyncPage>(body)?, .None)?)
+        "/v1/blob" => read_range(mut db, decode<BlobRange>(body)?)?
+        _ => fail cohors_core.CohorsError.invalid_input("unsupported peer route or version")
+    }
+}

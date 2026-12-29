@@ -1,0 +1,927 @@
+namespace cohors_board_web
+
+// Comprehensive test suite for `cohors_board_web`:
+// - SSR shell (`data-bw-theme-init`, `data-bw-theme`, light/dark & phone-width CSS, `sid`, escaping)
+// - `handle_event`: tab switching, task drawer (visible-only read receipts, `#N` jump, multipart CSRF),
+//   status guards, inbox resolution (including `Conflict` on wrong `merge_approval` head SHA)
+// - `broadcast_refresh`: remote task ingestion emits minimal `BWOP` diffs without overwriting drafts
+// - Session cap eviction: 33rd tab cleanly evicts oldest idle tab (bounded at 32)
+// - Duplicate task keys & comment numbers: qualified display + stable IDs in forms/URLs
+// - Queued remote reply (`Pending — waiting for desktop`) persisting across reload + owner receipt
+// - Conflicts: side-by-side machines, stale head refusal, and tombstone restore / confirm-delete
+// - Peer disconnect status & attachment blob readiness
+// - Cross-principal `sid` reuse refusal & principal revocation during SSE refresh
+
+const SHA_A: str = "1111111111111111111111111111111111111111"
+const SHA_WRONG: str = "2222222222222222222222222222222222222222"
+const NOW_1: str = "2026-12-29T10:00:00Z"
+
+priv fn assert_bwop_magic(b64: str) {
+    let raw = decode_base64(b64)
+    assert raw.len() >= 16u64
+    let .Some(b0) = raw.get_cloned(0u64) else { assert false; return () }
+    let .Some(b1) = raw.get_cloned(1u64) else { assert false; return () }
+    let .Some(b2) = raw.get_cloned(2u64) else { assert false; return () }
+    let .Some(b3) = raw.get_cloned(3u64) else { assert false; return () }
+    assert b0 == 0x42u8 // 'B'
+    assert b1 == 0x57u8 // 'W'
+    assert b2 == 0x4fu8 // 'O'
+    assert b3 == 0x50u8 // 'P'
+}
+
+priv fn desktop_principal() -> Principal {
+    Principal.local("desktop", "rex")
+}
+
+priv fn laptop_principal() -> Principal {
+    Principal.local("laptop", "rex")
+}
+
+priv fn phone_principal() -> Principal {
+    Principal.remote_web("phone-1", "rex", true)
+}
+
+priv fn setup_single_desktop(mut store: cohors_store.Store) -> (cohors_replica.LocalIdentity, Vec<u8>, cohors_replica.SignedMembership)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { cohors_core.CohorsError } {
+    let (ident, auth_seed, sm) = cohors_replica.init_authority_replica(
+        mut store, "cohors-ui-test", "desktop", "rex",
+    )?
+    let caller = desktop_principal().to_caller_context("desktop")
+    let _ = cohors_domain.create_project(
+        mut store,
+        caller,
+        cohors_domain.CreateProjectInput { name: "Home", prefix: "HOM" },
+        "seed:proj",
+    )?
+    (ident, auth_seed, sm)
+}
+
+priv fn open_replica_db(root: str, name: str) -> cohors_store.Store
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { cohors_core.CohorsError } {
+    let dir = std.path.join(root, name)
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { e =>
+        fail cohors_core.CohorsError.storage("mkdir failed: $e")
+    }
+    cohors_store.Store.open(std.path.join(dir, "cohors.db"))?
+}
+
+priv fn pub_from_seed(seed: [u8]) -> Vec<u8> fails { cohors_core.CohorsError } {
+    let arr = cohors_replica.slice_to_array32(seed)?
+    let p = std.crypto.ed25519_public(arr)
+    let out: Vec<u8> = Vec.with_capacity(32)
+    for b in p {
+        out.push(b)
+    }
+    out
+}
+
+priv fn setup_two_replicas(
+    mut desktop: cohors_store.Store,
+    mut laptop: cohors_store.Store,
+) -> (Vec<u8>, cohors_replica.SignedMembership)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { cohors_core.CohorsError } {
+    let (d_ident, auth_seed, sm1) = cohors_replica.init_authority_replica(
+        mut desktop, "cohors-ui-pair", "desktop", "rex",
+    )?
+    let auth_pub = pub_from_seed(auth_seed.view_of())?
+    let l_ident = cohors_replica.init_replica(
+        mut laptop, "cohors-ui-pair", "laptop", "desktop", auth_pub.view_of(),
+    )?
+    let sm2 = cohors_replica.sign_membership(
+        cohors_replica.MembershipDocument {
+            revision: 2,
+            cluster_id: "cohors-ui-pair",
+            authority_node_id: "desktop",
+            authority_public_key: auth_pub,
+            members: [
+                cohors_replica.MemberEntry {
+                    node_id: "desktop",
+                    user_id: "rex",
+                    role: "replica",
+                    origin: .Some(d_ident.origin.clone()),
+                    public_key: .Some(d_ident.public_key.clone()),
+                    joined: 1,
+                    revoked: .None,
+                    revoked_last_seq: .None,
+                    revoked_prefix_digest: .None,
+                },
+                cohors_replica.MemberEntry {
+                    node_id: "laptop",
+                    user_id: "rex",
+                    role: "replica",
+                    origin: .Some(l_ident.origin.clone()),
+                    public_key: .Some(l_ident.public_key.clone()),
+                    joined: 2,
+                    revoked: .None,
+                    revoked_last_seq: .None,
+                    revoked_prefix_digest: .None,
+                },
+                cohors_replica.MemberEntry {
+                    node_id: "phone-1",
+                    user_id: "rex",
+                    role: "web",
+                    origin: .None,
+                    public_key: .None,
+                    joined: 2,
+                    revoked: .None,
+                    revoked_last_seq: .None,
+                    revoked_prefix_digest: .None,
+                },
+            ],
+        },
+        auth_seed.view_of(),
+    )?
+    let _ = sm1
+    let _ = cohors_replica.apply_membership(mut desktop, sm2)?
+    let _ = cohors_replica.apply_membership(mut laptop, sm2)?
+
+    let caller = desktop_principal().to_caller_context("desktop")
+    let _ = cohors_domain.create_project(
+        mut desktop,
+        caller,
+        cohors_domain.CreateProjectInput { name: "Home", prefix: "HOM" },
+        "seed:proj",
+    )?
+    sync_one_way(mut desktop, mut laptop)?
+    (auth_seed, sm2)
+}
+
+priv fn sync_one_way(mut src: cohors_store.Store, mut dst: cohors_store.Store)
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    loop {
+        let f = cohors_replica.frontier(mut dst)?
+        let page = cohors_replica.missing(mut src, f, cohors_replica.SyncLimits.default())?
+        if page.envelopes.is_empty() {
+            break
+        }
+        let _ = cohors_replica.ingest(mut dst, page, .None)?
+    }
+}
+
+priv fn dispatch_msg(
+    mut hub: BoardUiHub,
+    mut store: cohors_store.Store,
+    principal: Principal,
+    sid: str,
+    msg: UiMsg,
+    kind: u8,
+    value: str,
+) -> Result<UiActionResult, cohors_core.CohorsError>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Some(slot) = hub.find_slot(sid, msg) else {
+        return .Err(cohors_core.CohorsError.not_found("slot", "$msg"))
+    }
+    hub.handle_event(mut store, principal, sid, slot, kind, value)
+}
+
+test "SSR renders theme hooks, responsive CSS tokens, sections, per-tab sid, and escapes HTML" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors_ui_ssr")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let store = cohors_store.Store.open(std.path.join(tmp.path(), "cohors.db"))?
+        defer cohors_store.Store.close(move store)
+        let _ = setup_single_desktop(mut store)?
+
+        let caller = desktop_principal().to_caller_context("desktop")
+        let _ = cohors_domain.create_task(
+            mut store,
+            caller,
+            cohors_domain.CreateTaskInput {
+                project: "HOM",
+                title: "XSS <script>alert(1)</script> check",
+            },
+            "t1",
+        )?
+
+        let hub = BoardUiHub.new(store.sip_key())
+        let sid = BoardUiHub.mint_sid()?
+        let html = hub.render_initial_page(mut store, desktop_principal(), sid, "/")?
+
+        assert html.contains("data-bw-theme-init")
+        assert html.contains("data-bw-theme")
+        assert html.contains("name=\"viewport\"")
+        assert html.contains("/assets/base.css")
+        assert html.contains("connectLive('/events?sid=$sid','/event?sid=$sid'")
+        assert html.contains("Overview")
+        assert html.contains("Board")
+        assert html.contains("Rex Inbox")
+        assert html.contains("Dux Runs")
+        assert html.contains("Settings")
+        assert html.contains("Service reachable: desktop")
+        // Escaped title, never raw script tag
+        assert html.contains("&lt;script&gt;alert(1)&lt;/script&gt;")
+        assert !html.contains("<script>alert(1)</script>")
+
+        // Verify initial resume frame is valid BWOP
+        let .Some((ev_id, b64)) = hub.initial_resume_frame(sid) else {
+            assert false
+            return ()
+        }
+        assert ev_id == "1"
+        assert_bwop_magic(b64)
+
+        // Verify vendored base.css has light/dark tokens and phone-width responsive rules
+        let css = std.sys.Fs.read_text("libs/board_web/assets/base.css")?
+        assert css.contains("@media (prefers-color-scheme: dark)")
+        assert css.contains("[data-theme=\"dark\"]")
+        assert css.contains("[data-theme=\"light\"]")
+        assert css.contains("@media (max-width: 640px)")
+        assert css.contains("min-height: 44px")
+    }
+}
+
+test "handle_event switches views, opens drawer marking only visible comments read, jumps #N, and binds multipart CSRF" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors_ui_drawer")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let store = cohors_store.Store.open(std.path.join(tmp.path(), "cohors.db"))?
+        defer cohors_store.Store.close(move store)
+        let _ = setup_single_desktop(mut store)?
+
+        let caller = desktop_principal().to_caller_context("desktop")
+        let t = cohors_domain.create_task(
+            mut store,
+            caller,
+            cohors_domain.CreateTaskInput { project: "HOM", title: "Drawer task" },
+            "t1",
+        )?
+        let c1 = cohors_domain.add_comment(
+            mut store,
+            caller,
+            t.key,
+            cohors_domain.AddCommentInput { body: "First comment body" },
+            "c1",
+        )?
+        let _ = cohors_domain.add_comment(
+            mut store,
+            caller,
+            t.key,
+            cohors_domain.AddCommentInput { body: "Follow-up referencing #1" },
+            "c2",
+        )?
+
+        let hub = BoardUiHub.new(store.sip_key())
+        let sid = BoardUiHub.mint_sid()?
+        let _ = hub.render_initial_page(mut store, desktop_principal(), sid, "/")?
+
+        // Switch to Board tab
+        let res_board = dispatch_msg(
+            mut hub, mut store, desktop_principal(), sid,
+            .SelectTab { tab: .Board }, web.EVENT_CLICK, "",
+        )
+        let .Ok(act_board) = res_board else { assert false; return () }
+        assert act_board.frames.len() == 1u64
+        let .Some((_, _, b64_board)) = act_board.frames.get_cloned(0u64) else { assert false; return () }
+        assert_bwop_magic(b64_board)
+
+        // Open task drawer — marks c1 and c2 read
+        let res_open = dispatch_msg(
+            mut hub, mut store, desktop_principal(), sid,
+            .OpenTask { task_idx: 0u64 }, web.EVENT_CLICK, "",
+        )
+        let .Ok(act_open) = res_open else { assert false; return () }
+        assert act_open.mutated_store
+        let .Some((_, _, b64_open)) = act_open.frames.get_cloned(0u64) else { assert false; return () }
+        assert_bwop_magic(b64_open)
+
+        let unread_after = cohors_domain.unread_counts(mut store)?
+        assert (unread_after.get_cloned(t.id) ?? 0u64) == 0u64
+
+        // Add a 3rd comment AFTER opening the drawer — must remain unread!
+        let _ = cohors_domain.add_comment(
+            mut store,
+            caller,
+            t.key,
+            cohors_domain.AddCommentInput { body: "Arrived after drawer opened" },
+            "c3",
+        )?
+        let unread_new = cohors_domain.unread_counts(mut store)?
+        assert (unread_new.get_cloned(t.id) ?? 0u64) == 1u64
+
+        // Verify multipart attachment form uses stable task_id and valid CSRF nonce
+        let .Some(html_drawer) = hub.render_current_html(sid) else { assert false; return () }
+        let .Some(csrf) = hub.session_csrf(sid) else { assert false; return () }
+        assert html_drawer.contains("enctype=\"multipart/form-data\"")
+        assert html_drawer.contains("action=\"/api/task/${t.id}/attach\"")
+        assert html_drawer.contains("name=\"csrf_token\"")
+        assert html_drawer.contains(csrf)
+        assert hub.verify_csrf(desktop_principal(), sid, csrf)
+        assert !hub.verify_csrf(desktop_principal(), sid, "wrong-csrf")
+        assert !hub.verify_csrf(phone_principal(), sid, csrf)
+
+        // Click #1 citation jump button on comment index 1 (c2)
+        let res_jump = dispatch_msg(
+            mut hub, mut store, desktop_principal(), sid,
+            .JumpToComment { comment_idx: 1u64, ref_idx: 0u64 }, web.EVENT_CLICK, "",
+        )
+        let .Ok(act_jump) = res_jump else { assert false; return () }
+        let .Some((_, _, b64_jump)) = act_jump.frames.get_cloned(0u64) else { assert false; return () }
+        assert_bwop_magic(b64_jump)
+        let .Some(html_jumped) = hub.render_current_html(sid) else { assert false; return () }
+        assert html_jumped.contains("id=\"comment-${c1.comment.id}\"")
+        assert html_jumped.contains("cohors-comment-focused")
+    }
+}
+
+test "handle_event enforces status guards and returns Conflict on wrong merge_approval head SHA" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors_ui_guards")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let store = cohors_store.Store.open(std.path.join(tmp.path(), "cohors.db"))?
+        defer cohors_store.Store.close(move store)
+        let _ = setup_single_desktop(mut store)?
+
+        let caller = desktop_principal().to_caller_context("desktop")
+        let t = cohors_domain.create_task(
+            mut store,
+            caller,
+            cohors_domain.CreateTaskInput { project: "HOM", title: "Guarded task" },
+            "t1",
+        )?
+
+        let hub = BoardUiHub.new(store.sip_key())
+        let sid = BoardUiHub.mint_sid()?
+        let _ = hub.render_initial_page(mut store, desktop_principal(), sid, "/board")?
+
+        // Advancing todo -> in_progress WITHOUT Spec:/Contract: must be denied by guard
+        let denied = dispatch_msg(
+            mut hub, mut store, desktop_principal(), sid,
+            .MoveTaskStatus { task_idx: 0u64, status: .InProgress }, web.EVENT_CLICK, "",
+        )
+        assert denied is .Err(cohors_core.CohorsError.GuardDenied { .. })
+
+        // Add Spec: comment, refresh, then todo -> in_progress succeeds
+        let _ = cohors_domain.add_comment(
+            mut store,
+            caller,
+            t.key,
+            cohors_domain.AddCommentInput { body: "Spec: rigor=low\nReady to execute." },
+            "spec1",
+        )?
+        let _ = hub.broadcast_refresh(mut store)?
+        let ok_move = dispatch_msg(
+            mut hub, mut store, desktop_principal(), sid,
+            .MoveTaskStatus { task_idx: 0u64, status: .InProgress }, web.EVENT_CLICK, "",
+        )
+        let .Ok(act_mv) = ok_move else { assert false; return () }
+        assert act_mv.mutated_store
+        let .Some((_, _, b64_mv)) = act_mv.frames.get_cloned(0u64) else { assert false; return () }
+        assert_bwop_magic(b64_mv)
+
+        // Seed repo assignment + workflow_run in await_merge at SHA_A for merge_approval
+        let actor = desktop_principal().to_inbox_caller().to_actor()
+        let _ = cohors_replica.record(
+            mut store,
+            cohors_replica.Mutation {
+                kind: "assignment_set",
+                entity_id: "repo:cohors",
+                payload_json: std.json.encode(cohors_replica.AssignmentSetPayload {
+                    owner_id: "desktop",
+                    epoch: 1,
+                }),
+            },
+            cohors_replica.Observed.empty(),
+            actor,
+            "seed:assign",
+        )?
+        let _ = cohors_replica.record(
+            mut store,
+            cohors_replica.Mutation {
+                kind: "workflow_run_upsert",
+                entity_id: "run_merge_1",
+                payload_json: std.json.encode(cohors_replica.WorkflowRunUpsertPayload {
+                    request_id: "req_merge_1",
+                    host_id: "desktop",
+                    epoch: 1,
+                    repo_id: "cohors",
+                    workspace_id: "ws:desktop:HOM",
+                    project_path: "/tmp/fake-repo",
+                    task_id: t.id.clone(),
+                    task_key: .Some(t.key.clone()),
+                    base_ref: "main",
+                    branch: "feat/hom-1",
+                    head_sha: .Some(SHA_A),
+                    phase: "await_merge",
+                    generation: 1,
+                    active_thread_id: .None,
+                    deadline_at: .None,
+                    payload_json: .None,
+                    result_json: .None,
+                    error: .None,
+                    created_at: NOW_1,
+                    updated_at: NOW_1,
+                }),
+            },
+            cohors_replica.Observed.empty(),
+            actor,
+            "seed:run_merge",
+        )?
+
+        // Create a merge_approval inbox item
+        let item = cohors_rex_inbox.create_item(
+            mut store,
+            desktop_principal().to_inbox_caller(),
+            cohors_rex_inbox.CreateInboxItemInput {
+                owner_id: "desktop",
+                generation: 1,
+                kind: .MergeApproval,
+                task_id: .Some(t.id.clone()),
+                task_key: .Some(t.key.clone()),
+                run_id: .Some("run_merge_1"),
+                ask_name: .Some("merge"),
+                expected_head_sha: .Some(SHA_A),
+                title: "Approve merge for HOM-1",
+                summary: "Verified branch ready to push.",
+                choices: ["approve", "reject"],
+            },
+            "ask:merge1",
+            NOW_1,
+        )?
+        let _ = item
+        let _ = dispatch_msg(
+            mut hub, mut store, desktop_principal(), sid,
+            .SelectTab { tab: .Inbox }, web.EVENT_CLICK, "",
+        )
+
+        // Type WRONG head SHA and click approve -> must return Conflict!
+        let _ = dispatch_msg(
+            mut hub, mut store, desktop_principal(), sid,
+            .UpdateInboxHeadSha { item_idx: 0u64 }, web.EVENT_INPUT, SHA_WRONG,
+        )
+        let bad_sha = dispatch_msg(
+            mut hub, mut store, desktop_principal(), sid,
+            .ResolveInboxChoice { item_idx: 0u64, choice_idx: 0u64 }, web.EVENT_CLICK, "",
+        )
+        assert bad_sha is .Err(cohors_core.CohorsError.Conflict { .. })
+
+        // Type CORRECT head SHA and click approve -> Accepted + valid BWOP frame!
+        let _ = dispatch_msg(
+            mut hub, mut store, desktop_principal(), sid,
+            .UpdateInboxHeadSha { item_idx: 0u64 }, web.EVENT_INPUT, SHA_A,
+        )
+        let good_sha = dispatch_msg(
+            mut hub, mut store, desktop_principal(), sid,
+            .ResolveInboxChoice { item_idx: 0u64, choice_idx: 0u64 }, web.EVENT_CLICK, "",
+        )
+        let .Ok(act_ok) = good_sha else { assert false; return () }
+        assert act_ok.resolve_outcome is .Some(cohors_rex_inbox.ResolveOutcome.Accepted { .. })
+        let .Some((_, _, b64_acc)) = act_ok.frames.get_cloned(0u64) else { assert false; return () }
+        assert_bwop_magic(b64_acc)
+    }
+}
+
+test "broadcast_refresh emits minimal BWOP diff on remote ingest and preserves unsent drafts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors_ui_bcast")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let desktop = open_replica_db(tmp.path(), "desktop")?
+        defer cohors_store.Store.close(move desktop)
+        let laptop = open_replica_db(tmp.path(), "laptop")?
+        defer cohors_store.Store.close(move laptop)
+        let _ = setup_two_replicas(mut desktop, mut laptop)?
+
+        let hub = BoardUiHub.new(desktop.sip_key())
+        let sid1 = BoardUiHub.mint_sid()?
+        let sid2 = BoardUiHub.mint_sid()?
+        let _ = hub.render_initial_page(mut desktop, desktop_principal(), sid1, "/inbox")?
+        let _ = hub.render_initial_page(mut desktop, desktop_principal(), sid2, "/board")?
+
+        // User types an unsent private feedback draft in tab 1
+        let _ = dispatch_msg(
+            mut hub, mut desktop, desktop_principal(), sid1,
+            .UpdatePrivateFeedbackDraft, web.EVENT_INPUT, "Unsent private note",
+        )
+        let .Some(pre_html) = hub.render_current_html(sid1) else { assert false; return () }
+        assert pre_html.contains("Unsent — private draft not yet delivered to collector")
+
+        // Laptop creates a task and syncs it to desktop
+        let l_caller = laptop_principal().to_caller_context("laptop")
+        let _ = cohors_domain.create_task(
+            mut laptop,
+            l_caller,
+            cohors_domain.CreateTaskInput { project: "HOM", title: "Remote laptop task" },
+            "laptop:t1",
+        )?
+        sync_one_way(mut laptop, mut desktop)?
+
+        // broadcast_refresh emits valid BWOP frames to BOTH active tabs
+        let frames = hub.broadcast_refresh(mut desktop)?
+        assert frames.len() == 2u64
+        for i in 0..frames.len() {
+            let .Some((_, _, b64)) = frames.get_cloned(i) else { assert false; return () }
+            assert_bwop_magic(b64)
+        }
+
+        // Tab 2 now shows the remote task AND its host ("laptop")
+        let .Some(html2) = hub.render_current_html(sid2) else { assert false; return () }
+        assert html2.contains("Remote laptop task")
+        assert html2.contains("Host: laptop")
+
+        // Tab 1 STILL preserves the unsent private feedback draft after SSE refresh!
+        let .Some(post_html1) = hub.render_current_html(sid1) else { assert false; return () }
+        assert post_html1.contains("Unsent private note")
+        assert post_html1.contains("Unsent — private draft not yet delivered to collector")
+    }
+}
+
+test "session cap evicts oldest idle tab when opening 33 tabs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors_ui_cap")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let store = cohors_store.Store.open(std.path.join(tmp.path(), "cohors.db"))?
+        defer cohors_store.Store.close(move store)
+        let _ = setup_single_desktop(mut store)?
+
+        let hub = BoardUiHub.new(store.sip_key())
+        let first_sid = "sid-tab-0"
+        let _ = hub.render_initial_page(mut store, desktop_principal(), first_sid, "/")?
+        for i in 1..33 {
+            let sid = "sid-tab-$i"
+            let _ = hub.render_initial_page(mut store, desktop_principal(), sid, "/")?
+        }
+
+        assert hub.session_count() == MAX_SESSIONS
+        assert !hub.has_session(first_sid)
+        assert hub.has_session("sid-tab-1")
+        assert hub.has_session("sid-tab-32")
+    }
+}
+
+test "duplicate task keys and comment numbers render qualified labels and bind stable IDs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors_ui_dup")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let desktop = open_replica_db(tmp.path(), "desktop")?
+        defer cohors_store.Store.close(move desktop)
+        let laptop = open_replica_db(tmp.path(), "laptop")?
+        defer cohors_store.Store.close(move laptop)
+        let _ = setup_two_replicas(mut desktop, mut laptop)?
+
+        // Both machines independently create HOM-1 while partitioned
+        let d_t = cohors_domain.create_task(
+            mut desktop,
+            desktop_principal().to_caller_context("desktop"),
+            cohors_domain.CreateTaskInput { project: "HOM", title: "Desktop HOM-1" },
+            "d:t1",
+        )?
+        let l_t = cohors_domain.create_task(
+            mut laptop,
+            laptop_principal().to_caller_context("laptop"),
+            cohors_domain.CreateTaskInput { project: "HOM", title: "Laptop HOM-1" },
+            "l:t1",
+        )?
+        sync_one_way(mut laptop, mut desktop)?
+        sync_one_way(mut desktop, mut laptop)?
+
+        // Both machines independently add comment #1 on d_t while partitioned
+        let d_key = cohors_replica.display_task_key(mut desktop, d_t.id)?
+        let l_key = cohors_replica.display_task_key(mut laptop, d_t.id)?
+        assert d_key.contains("@")
+        assert l_key.contains("@")
+
+        let _ = cohors_domain.add_comment(
+            mut desktop,
+            desktop_principal().to_caller_context("desktop"),
+            d_key,
+            cohors_domain.AddCommentInput { body: "Desktop comment 1" },
+            "d:c1",
+        )?
+        let _ = cohors_domain.add_comment(
+            mut laptop,
+            laptop_principal().to_caller_context("laptop"),
+            l_key,
+            cohors_domain.AddCommentInput { body: "Laptop comment 1" },
+            "l:c1",
+        )?
+        sync_one_way(mut laptop, mut desktop)?
+
+        let hub = BoardUiHub.new(desktop.sip_key())
+        let sid = BoardUiHub.mint_sid()?
+        let html = hub.render_initial_page(mut desktop, desktop_principal(), sid, "/task/${d_t.id}")?
+
+        // Qualified duplicate keys appear on the board/drawer AND stable task_id is used in form action
+        let l_disp = cohors_replica.display_task_key(mut desktop, l_t.id)?
+        assert html.contains(d_key)
+        assert html.contains(l_disp)
+        assert html.contains("action=\"/api/task/${d_t.id}/attach\"")
+        // Duplicate comment seq #1 is qualified with @origin:seq
+        assert html.contains("#1@")
+    }
+}
+
+test "queued remote reply persists across reload and updates when owner receipt syncs back" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors_ui_pending")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let desktop = open_replica_db(tmp.path(), "desktop")?
+        defer cohors_store.Store.close(move desktop)
+        let laptop = open_replica_db(tmp.path(), "laptop")?
+        defer cohors_store.Store.close(move laptop)
+        let _ = setup_two_replicas(mut desktop, mut laptop)?
+
+        let t = cohors_domain.create_task(
+            mut desktop,
+            desktop_principal().to_caller_context("desktop"),
+            cohors_domain.CreateTaskInput { project: "HOM", title: "Owner decision task" },
+            "d:t1",
+        )?
+        let _ = cohors_rex_inbox.create_item(
+            mut desktop,
+            desktop_principal().to_inbox_caller(),
+            cohors_rex_inbox.CreateInboxItemInput {
+                owner_id: "desktop",
+                generation: 1,
+                kind: .Decision,
+                task_id: .Some(t.id),
+                task_key: .Some(t.key),
+                title: "Ship release?",
+                summary: "Choose target option.",
+                choices: ["ship", "hold"],
+            },
+            "d:ask1",
+            NOW_1,
+        )?
+        sync_one_way(mut desktop, mut laptop)?
+
+        // Laptop renders Inbox and submits "ship" -> Pending — waiting for desktop
+        let l_hub = BoardUiHub.new(laptop.sip_key())
+        let sid1 = BoardUiHub.mint_sid()?
+        let _ = l_hub.render_initial_page(mut laptop, laptop_principal(), sid1, "/inbox")?
+        let res = dispatch_msg(
+            mut l_hub, mut laptop, laptop_principal(), sid1,
+            .ResolveInboxChoice { item_idx: 0u64, choice_idx: 0u64 }, web.EVENT_CLICK, "",
+        )
+        let .Ok(act) = res else { assert false; return () }
+        assert act.resolve_outcome is .Some(cohors_rex_inbox.ResolveOutcome.Pending { .. })
+
+        // Duplicate submission is refused while pending
+        let dup = dispatch_msg(
+            mut l_hub, mut laptop, laptop_principal(), sid1,
+            .ResolveInboxChoice { item_idx: 0u64, choice_idx: 0u64 }, web.EVENT_CLICK, "",
+        )
+        assert dup is .Err(cohors_core.CohorsError.Conflict { .. })
+
+        // Simulate full browser reload with a brand-new sid -> still shows Pending — waiting for desktop
+        let sid_reload = BoardUiHub.mint_sid()?
+        let reloaded_html = l_hub.render_initial_page(mut laptop, laptop_principal(), sid_reload, "/inbox")?
+        assert reloaded_html.contains("Pending — waiting for desktop")
+        assert reloaded_html.contains("disabled")
+
+        // Sync pending answer to desktop, desktop processes it, sync receipt back to laptop
+        sync_one_way(mut laptop, mut desktop)?
+        let outcomes = cohors_rex_inbox.process_pending_answers(
+            mut desktop,
+            desktop_principal().to_inbox_caller(),
+            NOW_1,
+            true,
+            { _ => Option.None },
+        )?
+        assert outcomes.len() == 1u64
+        sync_one_way(mut desktop, mut laptop)?
+
+        let _ = l_hub.broadcast_refresh(mut laptop)?
+        let .Some(final_html) = l_hub.render_current_html(sid_reload) else { assert false; return () }
+        assert final_html.contains("Accepted: ship")
+    }
+}
+
+test "conflicts display both machines side-by-side, reject stale resolution, and show tombstone actions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors_ui_conflict")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let desktop = open_replica_db(tmp.path(), "desktop")?
+        defer cohors_store.Store.close(move desktop)
+        let laptop = open_replica_db(tmp.path(), "laptop")?
+        defer cohors_store.Store.close(move laptop)
+        let _ = setup_two_replicas(mut desktop, mut laptop)?
+
+        let t = cohors_domain.create_task(
+            mut desktop,
+            desktop_principal().to_caller_context("desktop"),
+            cohors_domain.CreateTaskInput { project: "HOM", title: "Original title" },
+            "d:t1",
+        )?
+        sync_one_way(mut desktop, mut laptop)?
+
+        // Concurrent edits on title from desktop and laptop
+        let _ = cohors_domain.update_task(
+            mut desktop,
+            desktop_principal().to_caller_context("desktop"),
+            t.key,
+            cohors_domain.UpdateTaskInput { title: .Some("Desktop title") },
+            "d:u1",
+        )?
+        let _ = cohors_domain.update_task(
+            mut laptop,
+            laptop_principal().to_caller_context("laptop"),
+            t.key,
+            cohors_domain.UpdateTaskInput { title: .Some("Laptop title") },
+            "l:u1",
+        )?
+        sync_one_way(mut laptop, mut desktop)?
+
+        let hub = BoardUiHub.new(desktop.sip_key())
+        let sid = BoardUiHub.mint_sid()?
+        let html = hub.render_initial_page(mut desktop, desktop_principal(), sid, "/conflicts")?
+        assert html.contains("Machine: desktop")
+        assert html.contains("Machine: laptop")
+        assert html.contains("Desktop title")
+        assert html.contains("Laptop title")
+
+        // Before the user clicks resolve, a third concurrent edit arrives (making rendered heads stale)
+        let _ = cohors_domain.update_task(
+            mut laptop,
+            laptop_principal().to_caller_context("laptop"),
+            t.key,
+            cohors_domain.UpdateTaskInput { title: .Some("Laptop title v2") },
+            "l:u2",
+        )?
+        sync_one_way(mut laptop, mut desktop)?
+
+        // Stale conflict resolution (with only the 2 old heads) MUST fail!
+        let stale_res = dispatch_msg(
+            mut hub, mut desktop, desktop_principal(), sid,
+            .ResolveFieldConflict { conflict_idx: 0u64, head_idx: 0u64 }, web.EVENT_CLICK, "",
+        )
+        assert stale_res is .Err(_)
+
+        // After refresh, resolving with all observed heads succeeds
+        let _ = hub.broadcast_refresh(mut desktop)?
+        let fresh_res = dispatch_msg(
+            mut hub, mut desktop, desktop_principal(), sid,
+            .ResolveFieldConflict { conflict_idx: 0u64, head_idx: 0u64 }, web.EVENT_CLICK, "",
+        )
+        assert fresh_res is .Ok(_)
+        assert cohors_domain.list_conflicts(mut desktop)?.is_empty()
+
+        // Delete vs edit conflict surfaces Restore task and Confirm delete buttons
+        let t2 = cohors_domain.create_task(
+            mut desktop,
+            desktop_principal().to_caller_context("desktop"),
+            cohors_domain.CreateTaskInput { project: "HOM", title: "Delete vs edit" },
+            "d:t2",
+        )?
+        sync_one_way(mut desktop, mut laptop)?
+        let _ = cohors_domain.delete_task(
+            mut desktop,
+            desktop_principal().to_caller_context("desktop"),
+            t2.key,
+            .Some("obsolete"),
+            "d:del2",
+        )?
+        let _ = cohors_domain.update_task(
+            mut laptop,
+            laptop_principal().to_caller_context("laptop"),
+            t2.key,
+            cohors_domain.UpdateTaskInput { title: .Some("Surviving laptop edit") },
+            "l:ed2",
+        )?
+        sync_one_way(mut laptop, mut desktop)?
+
+        let _ = hub.broadcast_refresh(mut desktop)?
+        let .Some(lc_html) = hub.render_current_html(sid) else { assert false; return () }
+        assert lc_html.contains("Restore task")
+        assert lc_html.contains("Confirm delete")
+    }
+}
+
+test "peer disconnect status and attachment blob readiness render visibly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors_ui_peer_blob")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let desktop = open_replica_db(tmp.path(), "desktop")?
+        defer cohors_store.Store.close(move desktop)
+        let laptop = open_replica_db(tmp.path(), "laptop")?
+        defer cohors_store.Store.close(move laptop)
+        let _ = setup_two_replicas(mut desktop, mut laptop)?
+
+        let d_ident = cohors_replica.local_identity(mut desktop)?
+        let t = cohors_domain.create_task(
+            mut desktop,
+            desktop_principal().to_caller_context("desktop"),
+            cohors_domain.CreateTaskInput { project: "HOM", title: "Attachment task" },
+            "d:t1",
+        )?
+
+        // Simulate peer disconnect in peer_progress
+        let _ = desktop.exec_params(
+            """
+            INSERT INTO peer_progress(peer_id, origin, confirmed, last_seen, error)
+            VALUES (?, ?, 0, ?, ?)
+            """,
+            [
+                bsqlite.OwnedVal.text("laptop"),
+                bsqlite.OwnedVal.text(d_ident.origin),
+                bsqlite.OwnedVal.text(NOW_1),
+                bsqlite.OwnedVal.text("peer unreachable: dial timeout"),
+            ],
+        )?
+
+        // Insert an attachment with a pending blob download
+        let digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let _ = desktop.exec_params(
+            """
+            INSERT INTO attachments(id, task_id, comment_id, file_name, mime, size_bytes, digest, blob_path, is_image, created_at)
+            VALUES ('att_1', ?, NULL, 'spec.pdf', 'application/pdf', 2048, ?, 'blobs/pending', 0, ?)
+            """,
+            [
+                bsqlite.OwnedVal.text(t.id),
+                bsqlite.OwnedVal.text(digest),
+                bsqlite.OwnedVal.text(NOW_1),
+            ],
+        )?
+        let _ = desktop.exec_params(
+            """
+            INSERT INTO blobs(digest, size_bytes, bytes_received, state, error)
+            VALUES (?, 2048, 512, 'pending', NULL)
+            """,
+            [bsqlite.OwnedVal.text(digest)],
+        )?
+
+        let hub = BoardUiHub.new(desktop.sip_key())
+        hub.set_collection_gap_warning(.Some("Worker offline 2h"))
+        let sid = BoardUiHub.mint_sid()?
+        let html = hub.render_initial_page(mut desktop, desktop_principal(), sid, "/task/${t.id}")?
+
+        assert html.contains("Service reachable: desktop")
+        assert html.contains("Peer laptop [offline]")
+        assert html.contains("Pending attachments: 1")
+        assert html.contains("Collection gap: Worker offline 2h")
+        assert html.contains("pending (512/2048 bytes)")
+
+        // Mark blob ready and broadcast refresh -> drawer shows ready
+        let _ = desktop.exec_params(
+            "UPDATE blobs SET bytes_received = 2048, state = 'ready' WHERE digest = ?",
+            [bsqlite.OwnedVal.text(digest)],
+        )?
+        let _ = hub.broadcast_refresh(mut desktop)?
+        let .Some(ready_html) = hub.render_current_html(sid) else { assert false; return () }
+        assert ready_html.contains("ready")
+        assert !ready_html.contains("pending (512/2048 bytes)")
+    }
+}
+
+test "cross-principal sid reuse is refused and revocation expires sessions during SSE" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors_ui_sec")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let desktop = open_replica_db(tmp.path(), "desktop")?
+        defer cohors_store.Store.close(move desktop)
+        let laptop = open_replica_db(tmp.path(), "laptop")?
+        defer cohors_store.Store.close(move laptop)
+        let _ = setup_two_replicas(mut desktop, mut laptop)?
+
+        let hub = BoardUiHub.new(desktop.sip_key())
+        let sid_phone = BoardUiHub.mint_sid()?
+        let sid_desk = BoardUiHub.mint_sid()?
+        let _ = hub.render_initial_page(mut desktop, phone_principal(), sid_phone, "/")?
+        let _ = hub.render_initial_page(mut desktop, desktop_principal(), sid_desk, "/")?
+
+        // Desktop principal tries to reuse phone's sid -> GuardDenied
+        let reuse_ev = dispatch_msg(
+            mut hub, mut desktop, desktop_principal(), sid_phone,
+            .SelectTab { tab: .Board }, web.EVENT_CLICK, "",
+        )
+        assert reuse_ev is .Err(cohors_core.CohorsError.GuardDenied { .. })
+
+        let reuse_sse = try {
+            let _ = hub.initial_resume_frame_for(mut desktop, desktop_principal(), sid_phone)?
+            false
+        } catch {
+            cohors_core.CohorsError.GuardDenied { .. } => true
+            e => fail e
+        }
+        assert reuse_sse
+
+        // Phone session is still intact for phone_principal
+        assert hub.has_session(sid_phone)
+
+        // Revoke phone-1 in members table -> broadcast_refresh expires phone's SSE session
+        // and emits a frame ONLY for the non-revoked desktop session!
+        let _ = desktop.exec("UPDATE members SET revoked = 3 WHERE node_id = 'phone-1'")?
+        let frames = hub.broadcast_refresh(mut desktop)?
+        assert frames.len() == 1u64
+        let .Some((kept_sid, _, _)) = frames.get_cloned(0u64) else { assert false; return () }
+        assert kept_sid == sid_desk
+        assert !hub.has_session(sid_phone)
+
+        // Revoked phone principal can no longer open a new session
+        let reopen_denied = try {
+            let _ = hub.render_initial_page(mut desktop, phone_principal(), "sid-new", "/")?
+            false
+        } catch {
+            cohors_core.CohorsError.GuardDenied { .. } => true
+            e => fail e
+        }
+        assert reopen_denied
+
+        // Explicit revoke_node evicts remaining sessions for that node immediately
+        let evicted = hub.revoke_node("desktop")
+        assert evicted.len() == 1u64
+        assert !hub.has_session(sid_desk)
+    }
+}

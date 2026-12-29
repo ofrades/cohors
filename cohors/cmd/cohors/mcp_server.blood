@@ -1,0 +1,293 @@
+namespace cohors
+
+// Built-in stdio-only MCP server (`cohors mcp [--read-only]`) on Blood `pkg/mcp` + `pkg/mcp/stdio`.
+// Supports MCP protocol versions `2025-06-18`, `2025-11-25`, and `2026-07-28`.
+// Attaches strictly to `ctl.sock` (never opens the DB directly) and never writes non-protocol
+// output to stdout. Write tools always run with `is_owner = false`, `source = "mcp"`.
+// Peer administration and `inbox.resolve` are never exposed over MCP.
+
+// --- MCP Tool Argument Structs ---
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpTaskListArgs {
+    project: Option<str> = .None
+    status: Option<str> = .None
+    priority: Option<str> = .None
+    label: Option<str> = .None
+    search: Option<str> = .None
+    limit: Option<i64> = .None
+    all: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpTaskShowArgs {
+    key: str
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpEmptyArgs {}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpOverviewArgs {
+    project: Option<str> = .None
+    all: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpInboxListArgs {
+    state: Option<str> = .None
+    kind: Option<str> = .None
+    task_id: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpTaskNewArgs {
+    project: str
+    title: str
+    description: Option<str> = .None
+    priority: Option<str> = .None
+    status: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpTaskMoveArgs {
+    key: str
+    status: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpTaskCommentArgs {
+    key: str
+    body: str
+    author: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpInboxAskArgs {
+    request_id: str
+    title: str
+    summary: str = ""
+    kind: str = "decision"
+    task_key: Option<str> = .None
+    choices: Vec<str> = []
+}
+
+// --- Catalog & Session Builder ---
+
+pub fn build_mcp_catalog(read_only: bool) -> mcp.Catalog fails { mcp.Error } {
+    let tools: Vec<mcp.Tool> = [
+        mcp.Tool.new(
+            "cohors_task_list",
+            "List tasks from the Cohors board via the local service.",
+            move mcp.Schema.parse(r#"{"type":"object","properties":{"project":{"type":"string"},"status":{"type":"string"},"priority":{"type":"string"},"label":{"type":"string"},"search":{"type":"string"},"limit":{"type":"integer"},"all":{"type":"boolean"}}}"#)?,
+        ),
+        mcp.Tool.new(
+            "cohors_task_show",
+            "Show full details, comments, subtasks, and attachments for a task key.",
+            move mcp.Schema.parse(r#"{"type":"object","properties":{"key":{"type":"string"}},"required":["key"]}"#)?,
+        ),
+        mcp.Tool.new(
+            "cohors_counts",
+            "Return per-project and total task counts by status.",
+            move mcp.Schema.empty_object(),
+        ),
+        mcp.Tool.new(
+            "cohors_overview",
+            "Return the grouped board overview.",
+            move mcp.Schema.parse(r#"{"type":"object","properties":{"project":{"type":"string"},"all":{"type":"boolean"}}}"#)?,
+        ),
+        mcp.Tool.new(
+            "cohors_inbox_list",
+            "List Rex decision inbox items.",
+            move mcp.Schema.parse(r#"{"type":"object","properties":{"state":{"type":"string"},"kind":{"type":"string"},"task_id":{"type":"string"}}}"#)?,
+        ),
+        mcp.Tool.new(
+            "cohors_run_list",
+            "List Blood dux workflow runs.",
+            move mcp.Schema.empty_object(),
+        ),
+    ]
+
+    if !read_only {
+        tools.push(mcp.Tool.new(
+            "cohors_task_new",
+            "Create a new task (non-owner agent caller).",
+            move mcp.Schema.parse(r#"{"type":"object","properties":{"project":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"priority":{"type":"string"},"status":{"type":"string"}},"required":["project","title"]}"#)?,
+        ))
+        tools.push(mcp.Tool.new(
+            "cohors_task_move",
+            "Move a task to a new status (guards enforced, non-owner agent caller).",
+            move mcp.Schema.parse(r#"{"type":"object","properties":{"key":{"type":"string"},"status":{"type":"string"}},"required":["key","status"]}"#)?,
+        ))
+        tools.push(mcp.Tool.new(
+            "cohors_task_comment",
+            "Add an agent comment to a task.",
+            move mcp.Schema.parse(r#"{"type":"object","properties":{"key":{"type":"string"},"body":{"type":"string"},"author":{"type":"string"}},"required":["key","body"]}"#)?,
+        ))
+        tools.push(mcp.Tool.new(
+            "cohors_inbox_ask",
+            "Submit a decision request to the Rex inbox (cannot resolve).",
+            move mcp.Schema.parse(r#"{"type":"object","properties":{"request_id":{"type":"string"},"title":{"type":"string"},"summary":{"type":"string"},"kind":{"type":"string"},"task_key":{"type":"string"},"choices":{"type":"array","items":{"type":"string"}}},"required":["request_id","title"]}"#)?,
+        ))
+    }
+
+    mcp.Catalog.new(mcp.Catalog.Spec { tools: move tools })?
+}
+
+pub fn build_mcp_session(read_only: bool) -> mcp.Session fails { mcp.Error } {
+    let catalog = build_mcp_catalog(read_only)?
+    mcp.Session.new(mcp.Session.Config.new("cohors", "0.1.0"), move catalog)?
+}
+
+priv fn mcp_caller_json() -> str {
+    r#"{"is_owner":false,"source":"mcp"}"#
+}
+
+priv fn mcp_ipc_result(res: Result<str, cohors_core.CohorsError>) -> mcp.Tool.Result {
+    match res {
+        .Ok(data) => mcp.Tool.Result.text(data.clone())
+        .Err(e) => mcp.Tool.Result.error(e.text())
+    }
+}
+
+/// Executes one MCP tool call strictly through `ctl_sock` (never opens the DB).
+pub fn dispatch_mcp_tool(
+    call: mcp.Tool.Call,
+    read_only: bool,
+    ctl_sock: str,
+) -> mcp.Tool.Result
+    needs { std.sys.Unix, std.sys.Net } {
+    let name = call.name
+
+    if name == "cohors_task_list" {
+        let args = match try call.decode<McpTaskListArgs>() {
+            .Ok(a) => a
+            .Err(bad) => return mcp.Tool.Result.error(bad.format())
+        }
+        let statuses: Vec<str> = if args.status is .Some(s) { [s] } else { [] }
+        let params = "{\"project\":${std.json.encode(args.project)},\"statuses\":${std.json.encode(statuses)},\"priority\":${std.json.encode(args.priority)},\"label\":${std.json.encode(args.label)},\"search\":${std.json.encode(args.search)},\"limit\":${std.json.encode(args.limit)},\"all\":${args.all}}"
+        return mcp_ipc_result(cohors_server.ipc_call(ctl_sock, "task.list", params))
+    }
+
+    if name == "cohors_task_show" {
+        let args = match try call.decode<McpTaskShowArgs>() {
+            .Ok(a) => a
+            .Err(bad) => return mcp.Tool.Result.error(bad.format())
+        }
+        let params = "{\"key\":${std.json.encode(args.key)}}"
+        return mcp_ipc_result(cohors_server.ipc_call(ctl_sock, "task.show", params))
+    }
+
+    if name == "cohors_counts" {
+        if (try call.decode<McpEmptyArgs>()) is .Err(bad) {
+            return mcp.Tool.Result.error(bad.format())
+        }
+        return mcp_ipc_result(cohors_server.ipc_call(ctl_sock, "counts", "{}"))
+    }
+
+    if name == "cohors_overview" {
+        let args = match try call.decode<McpOverviewArgs>() {
+            .Ok(a) => a
+            .Err(bad) => return mcp.Tool.Result.error(bad.format())
+        }
+        let params = "{\"project\":${std.json.encode(args.project)},\"all\":${args.all}}"
+        return mcp_ipc_result(cohors_server.ipc_call(ctl_sock, "overview", params))
+    }
+
+    if name == "cohors_inbox_list" {
+        let args = match try call.decode<McpInboxListArgs>() {
+            .Ok(a) => a
+            .Err(bad) => return mcp.Tool.Result.error(bad.format())
+        }
+        let params = "{\"state\":${std.json.encode(args.state)},\"kind\":${std.json.encode(args.kind)},\"task_id\":${std.json.encode(args.task_id)}}"
+        return mcp_ipc_result(cohors_server.ipc_call(ctl_sock, "inbox.list", params))
+    }
+
+    if name == "cohors_run_list" {
+        if (try call.decode<McpEmptyArgs>()) is .Err(bad) {
+            return mcp.Tool.Result.error(bad.format())
+        }
+        return mcp_ipc_result(cohors_server.ipc_call(ctl_sock, "run.list", "{}"))
+    }
+
+    if read_only {
+        return mcp.Tool.Result.error("tool $name is disabled in --read-only mode")
+    }
+
+    if name == "cohors_task_new" {
+        let args = match try call.decode<McpTaskNewArgs>() {
+            .Ok(a) => a
+            .Err(bad) => return mcp.Tool.Result.error(bad.format())
+        }
+        let params = "{\"project\":${std.json.encode(args.project)},\"title\":${std.json.encode(args.title)},\"description\":${std.json.encode(args.description)},\"priority\":${std.json.encode(args.priority)},\"status\":${std.json.encode(args.status)},\"caller\":${mcp_caller_json()}}"
+        return mcp_ipc_result(cohors_server.ipc_call(ctl_sock, "task.create", params))
+    }
+
+    if name == "cohors_task_move" {
+        let args = match try call.decode<McpTaskMoveArgs>() {
+            .Ok(a) => a
+            .Err(bad) => return mcp.Tool.Result.error(bad.format())
+        }
+        let params = "{\"key\":${std.json.encode(args.key)},\"status\":${std.json.encode(args.status)},\"force\":false,\"caller\":${mcp_caller_json()}}"
+        return mcp_ipc_result(cohors_server.ipc_call(ctl_sock, "task.move", params))
+    }
+
+    if name == "cohors_task_comment" {
+        let args = match try call.decode<McpTaskCommentArgs>() {
+            .Ok(a) => a
+            .Err(bad) => return mcp.Tool.Result.error(bad.format())
+        }
+        let params = "{\"key\":${std.json.encode(args.key)},\"body\":${std.json.encode(args.body)},\"kind\":\"agent\",\"author\":${std.json.encode(args.author)},\"caller\":${mcp_caller_json()}}"
+        return mcp_ipc_result(cohors_server.ipc_call(ctl_sock, "task.comment", params))
+    }
+
+    if name == "cohors_inbox_ask" {
+        let args = match try call.decode<McpInboxAskArgs>() {
+            .Ok(a) => a
+            .Err(bad) => return mcp.Tool.Result.error(bad.format())
+        }
+        let params = "{\"request_id\":${std.json.encode(args.request_id)},\"kind\":${std.json.encode(args.kind)},\"title\":${std.json.encode(args.title)},\"summary\":${std.json.encode(args.summary)},\"task_key\":${std.json.encode(args.task_key)},\"choices\":${std.json.encode(args.choices)},\"caller\":${mcp_caller_json()}}"
+        return mcp_ipc_result(cohors_server.ipc_call(ctl_sock, "inbox.ask", params))
+    }
+
+    mcp.Tool.Result.error("unknown or forbidden MCP tool: $name")
+}
+
+/// Runs the stdio-only MCP server loop. Writes protocol frames to stdout only;
+/// errors go exclusively to stderr.
+pub fn run_mcp_stdio(read_only: bool, ctl_sock: str) -> u8
+    needs { std.sys.Stdio, std.sys.Unix, std.sys.Net } {
+    try {
+        let session = build_mcp_session(read_only)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            match move event {
+                .CallTool(call) => {
+                    let id = call.id
+                    let out = dispatch_mcp_tool(call, read_only, ctl_sock)
+                    let _ = session.reply_tool(id, move out)
+                }
+                _ => ()
+            }
+        }
+        0u8
+    } catch {
+        mcp.Error { message, .. } => {
+            std.sys.Stdio.eprintln("cohors mcp: $message")
+            1u8
+        }
+        mcp.stdio.Error { message, .. } => {
+            std.sys.Stdio.eprintln("cohors mcp: $message")
+            1u8
+        }
+    }
+}

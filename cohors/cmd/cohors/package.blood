@@ -1,0 +1,23 @@
+/// Single release binary `cohors`: clean CLI + attach-to-daemon via `ctl.sock` + stdio `pkg/mcp`.
+Package {
+    name: "cohors"
+    entry: "cohors.main"
+    ffi: Ffi { symbols: ["getpeername"] }
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "cohors_core", caps: [] }
+        Dep { name: "cohors_replica", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "cohors_domain", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+        Dep { name: "cohors_rex_inbox", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+        Dep { name: "cohors_dux", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+        Dep { name: "cohors_feedback", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "cohors_notify", caps: [.Env, .Fs, .Net, .Process] }
+        Dep { name: "cohors_peers", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "cohors_board_web", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+        Dep { name: "cohors_server", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "mcp", source: .Blood, caps: [] }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+    ]
+}

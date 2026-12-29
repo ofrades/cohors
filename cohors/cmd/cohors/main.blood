@@ -1,0 +1,1498 @@
+namespace cohors
+
+// Single release binary `cohors`:
+// - Clean command router with strict per-command `ALLOWED_FLAGS` refusal
+// - Attach-to-daemon via `$XDG_RUNTIME_DIR/cohors/ctl.sock` only (never opens `cohors.sqlite3`)
+// - On socket miss (non-isolated profile only): `systemctl --user start cohors.service`,
+//   wait up to 5s, retry once, then exit 1 with one clear line
+// - Built-in stdio-only MCP server (`cohors mcp [--read-only]`)
+// - Daemon entry (`cohors serve` and `cohors serve --bootstrap`)
+
+pub const SERVICE_UNIT_NAME: str = "cohors.service"
+pub const AUTOSTART_WAIT_MS: u64 = 5_000u64
+pub const AUTOSTART_POLL_NS: u64 = 50_000_000u64
+
+// --- Strict flag parser ---
+
+pub struct ParsedArgs {
+    pub positionals: Vec<str>
+    pub flags: Map<str, Vec<str>>
+    pub bools: Set<str>
+}
+
+pub fn parse_strict_args(
+    args: Vec<str>,
+    value_flags: [str],
+    bool_flags: [str],
+) -> ParsedArgs fails { cohors_core.CohorsError } {
+    let positionals: Vec<str> = []
+    let flags: Map<str, Vec<str>> = Map.new()
+    let bools: Set<str> = Set.new()
+
+    let i = 0u64
+    let stop_flags = false
+    while i < args.len() {
+        let .Some(tok) = args.get_cloned(i) else { break }
+        if !stop_flags && tok == "--" {
+            stop_flags = true
+            i += 1u64
+            continue
+        }
+        if !stop_flags && tok.starts_with("-") && tok.len() > 1u64 {
+            // Support `--flag=value` syntax.
+            let flag_name = tok.clone()
+            let inline_val: Option<str> = .None
+            if tok.starts_with("--") {
+                if (try tok.find("=")) is .Ok(eq_pos) {
+                    let k = tok[..eq_pos].clone()
+                    let v = tok[(eq_pos + 1u64)..].clone()
+                    flag_name = k
+                    inline_val = .Some(v)
+                }
+            }
+            let is_bool = slice_contains(bool_flags, flag_name)
+            let is_val = slice_contains(value_flags, flag_name)
+            if !is_bool && !is_val {
+                let allowed = format_allowed_flags(value_flags, bool_flags)
+                fail cohors_core.CohorsError.invalid_input("unknown flag '$flag_name' (allowed: $allowed)")
+            }
+            if is_bool {
+                if inline_val is .Some(_) {
+                    fail cohors_core.CohorsError.invalid_input("flag '$flag_name' does not take a value")
+                }
+                let _ = bools.insert(flag_name)
+                i += 1u64
+                continue
+            }
+            let val = if inline_val is .Some(v) {
+                v
+            } else {
+                if i + 1u64 >= args.len() {
+                    fail cohors_core.CohorsError.invalid_input("flag '$flag_name' requires a value")
+                }
+                i += 1u64
+                args.get_cloned(i) ?? ""
+            }
+            let existing = flags.lookup(flag_name) ?? []
+            existing.push(val)
+            flags.insert(flag_name, existing)
+            i += 1u64
+            continue
+        }
+        positionals.push(tok)
+        i += 1u64
+    }
+
+    ParsedArgs { positionals, flags, bools }
+}
+
+priv fn slice_contains(items: [str], target: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn format_allowed_flags(value_flags: [str], bool_flags: [str]) -> str {
+    let all: Vec<str> = []
+    for i in 0..value_flags.len() {
+        all.push(value_flags[i].clone())
+    }
+    for i in 0..bool_flags.len() {
+        all.push(bool_flags[i].clone())
+    }
+    if all.is_empty() {
+        "(none)"
+    } else {
+        std.text.join(all, ", ")
+    }
+}
+
+priv fn flag_opt(p: ParsedArgs, name: str) -> Option<str> {
+    if p.flags.lookup(name) is .Some(vs) {
+        if !vs.is_empty() {
+            return vs.get_cloned(vs.len() - 1u64)
+        }
+    }
+    .None
+}
+
+priv fn flag_all(p: ParsedArgs, name: str) -> Vec<str> {
+    p.flags.lookup(name) ?? []
+}
+
+priv fn flag_bool(p: ParsedArgs, name: str) -> bool {
+    p.bools.contains(name)
+}
+
+priv fn require_flag(p: ParsedArgs, name: str) -> str fails { cohors_core.CohorsError } {
+    if flag_opt(p, name) is .Some(v) {
+        if !v.trim().is_empty() {
+            return v
+        }
+    }
+    fail cohors_core.CohorsError.invalid_input("missing required flag $name")
+}
+
+priv fn require_pos(p: ParsedArgs, idx: u64, label: str) -> str fails { cohors_core.CohorsError } {
+    if p.positionals.get_cloned(idx) is .Some(v) {
+        if !v.trim().is_empty() {
+            return v
+        }
+    }
+    fail cohors_core.CohorsError.invalid_input("missing required argument <$label>")
+}
+
+priv fn tail_args(args: Vec<str>, from: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = from
+    while i < args.len() {
+        if args.get_cloned(i) is .Some(a) {
+            out.push(a)
+        }
+        i += 1u64
+    }
+    out
+}
+
+// --- Environment & Runtime Paths (zero legacy HOME_TASKS_* env vars) ---
+
+pub fn is_isolated_profile() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("COHORS_RUNTIME_DIR") is .Some(v) {
+        if !v.trim().is_empty() {
+            return true
+        }
+    }
+    if std.sys.Env.var("COHORS_NO_AUTOSTART") is .Some(v) {
+        if v.trim() == "1" || v.trim() == "true" {
+            return true
+        }
+    }
+    false
+}
+
+pub fn default_runtime_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("COHORS_RUNTIME_DIR") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() {
+            return t
+        }
+    }
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() {
+            return "$t/cohors"
+        }
+    }
+    "/tmp/cohors-runtime"
+}
+
+pub fn default_ctl_sock() -> str needs { std.sys.Env } {
+    "${default_runtime_dir()}/ctl.sock"
+}
+
+pub fn default_data_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("COHORS_DATA") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() {
+            return t
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    "$home/.local/share/cohors"
+}
+
+pub fn default_assets_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("COHORS_ASSETS_DIR") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() {
+            return t
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    "$home/.local/share/cohors/assets"
+}
+
+priv fn cli_caller_meta() -> cohors_server.IpcCallerMeta needs { std.sys.Env } {
+    let agent = cohors_domain.agent_context()
+    let is_owner = agent is .None
+    let thread_id = cohors_domain.current_thread_id()
+    let source = if is_owner { "cli" } else { "agent" }
+    cohors_server.IpcCallerMeta { is_owner, thread_id, source }
+}
+
+priv fn caller_meta_json() -> str needs { std.sys.Env } {
+    std.json.encode(cli_caller_meta())
+}
+
+// --- Service-only IPC attach with optional systemd user autostart ---
+
+priv fn is_connect_failure(e: cohors_core.CohorsError) -> bool {
+    match e {
+        .External { message } => message.contains("failed to connect to")
+        _ => false
+    }
+}
+
+priv fn call_service(
+    ctl_sock: str,
+    op: str,
+    params_json: str,
+    allow_autostart: bool,
+) -> Result<str, cohors_core.CohorsError>
+    needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let first = cohors_server.ipc_call(ctl_sock, op, params_json)
+    match first {
+        .Ok(data) => return .Ok(data)
+        .Err(e) => {
+            if !is_connect_failure(e) {
+                return .Err(e)
+            }
+            if !allow_autostart || is_isolated_profile() {
+                return .Err(cohors_core.CohorsError.external(
+                    "cohors service is not reachable at $ctl_sock (start cohors serve or systemctl --user start $SERVICE_UNIT_NAME)",
+                ))
+            }
+        }
+    }
+
+    // Attempt once to start the configured user unit via `systemctl --user start cohors.service`.
+    let cmd = std.sys.command("systemctl")
+    std.sys.arg(mut cmd, "--user")
+    std.sys.arg(mut cmd, "start")
+    std.sys.arg(mut cmd, SERVICE_UNIT_NAME)
+    let _started: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+
+    // Wait up to 5 seconds for `ctl_sock` to answer, then retry once.
+    let deadline_ns = std.sys.Clock.now() + AUTOSTART_WAIT_MS * 1_000_000u64
+    while std.sys.Clock.now() < deadline_ns {
+        if (try std.sys.Unix.connect(ctl_sock)) is .Ok(fd) {
+            std.sys.Net.close_quiet(move fd)
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(50i64))
+    }
+
+    match cohors_server.ipc_call(ctl_sock, op, params_json) {
+        .Ok(data) => .Ok(data)
+        .Err(e) => {
+            if is_connect_failure(e) {
+                .Err(cohors_core.CohorsError.external(
+                    "cohors service did not answer at $ctl_sock after starting $SERVICE_UNIT_NAME",
+                ))
+            } else {
+                .Err(e)
+            }
+        }
+    }
+}
+
+// --- Base64 encoder for file attachments ---
+
+priv const B64_ALPHABET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+pub fn encode_base64(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(((bytes.len() + 2u64) / 3u64) * 4u64)
+    let i = 0u64
+    while i < bytes.len() {
+        let b0 = bytes[i].to_u64()
+        let has1 = i + 1u64 < bytes.len()
+        let has2 = i + 2u64 < bytes.len()
+        let b1 = if has1 { bytes[i + 1u64].to_u64() } else { 0u64 }
+        let b2 = if has2 { bytes[i + 2u64].to_u64() } else { 0u64 }
+        let triple = (b0 << 16u64) | (b1 << 8u64) | b2
+        out.push_byte(B64_ALPHABET.byte((triple >> 18u64) & 63u64))
+        out.push_byte(B64_ALPHABET.byte((triple >> 12u64) & 63u64))
+        if has1 {
+            out.push_byte(B64_ALPHABET.byte((triple >> 6u64) & 63u64))
+        } else {
+            out.push_byte('=')
+        }
+        if has2 {
+            out.push_byte(B64_ALPHABET.byte(triple & 63u64))
+        } else {
+            out.push_byte('=')
+        }
+        i += 3u64
+    }
+    match try out.to_str() {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+priv fn parse_heads_set(raw: str) -> Vec<cohors_replica.ChangeId> fails { cohors_core.CohorsError } {
+    let parts = raw.split(",")
+    let out: Vec<cohors_replica.ChangeId> = []
+    for i in 0..parts.len() {
+        let .Some(part) = parts.get_cloned(i) else { continue }
+        let trimmed = part.trim()
+        if trimmed.is_empty() { continue }
+        let colon = match try trimmed.find(":") {
+            .Ok(pos) => pos
+            .Err(_) => fail cohors_core.CohorsError.invalid_input("invalid head '$trimmed' (expected origin:seq)")
+        }
+        let origin = trimmed[..colon].clone()
+        let seq_s = trimmed[(colon + 1u64)..].clone()
+        let seq_opt: Option<i64> = try std.num.parse_i64(seq_s)
+        let .Some(seq) = seq_opt else {
+            fail cohors_core.CohorsError.invalid_input("invalid head seq in '$trimmed'")
+        }
+        out.push(cohors_replica.ChangeId { origin, seq })
+    }
+    if out.is_empty() {
+        fail cohors_core.CohorsError.invalid_input("--heads must contain at least one origin:seq entry")
+    }
+    out
+}
+
+priv fn stable_conflict_request_id(id: str, field: Option<str>, heads_raw: str, choice: str) -> str {
+    let f = field ?? ""
+    let raw = "conflict-resolve|$id|$f|$heads_raw|$choice"
+    let bytes = std.bytes.of_str(raw)
+    "cr-${cohors_replica.sha256_hex(bytes.view_of())}"
+}
+
+// --- Help text ---
+
+pub fn help_text() -> str {
+    """
+    cohors — single-binary task tracker, dux gate engine, peer sync & MCP server
+
+    Usage:
+      cohors task <list|show|new|edit|move|comment|attach> [args...]
+      cohors overview [--project P] [--all] [--json]
+      cohors board [--project P] [--include-done] [--json]
+      cohors counts [--json]
+      cohors project <list|new|rm> [args...]
+      cohors label <list|new> [args...]
+      cohors dux <status|login|catch-up|logout|group> [args...]
+      cohors run <start|list|show|cancel> [args...]
+      cohors inbox <ask|list|show|resolve|wait> [args...]
+      cohors feedback <status|show|pull|triage|reply> [args...]
+      cohors config <onboarding pending|onboarding clear|models> [args...]
+      cohors peer <add NODE [--web]|remove NODE|status> [args...]
+      cohors conflict <list|resolve ID --heads SET --choice VALUE> [args...]
+      cohors serve [--port 4680] [--peer-port 4682] [--open] [--local-only] [--bootstrap] [--data-dir DIR] [--assets-dir DIR]
+      cohors open [KEY]
+      cohors init
+      cohors backup <PATH>
+      cohors mcp [--read-only]
+      cohors help
+    """
+}
+
+// --- Command Handlers (returning `(exit_code, stdout_text, stderr_text)`) ---
+
+priv fn ok_out(text: str) -> (u8, str, str) {
+    if text.is_empty() || text.ends_with("\n") {
+        (0u8, text.clone(), "")
+    } else {
+        (0u8, "$text\n", "")
+    }
+}
+
+priv fn err_out(msg: str) -> (u8, str, str) {
+    (1u8, "", "cohors: $msg\n")
+}
+
+priv fn handle_task(args: Vec<str>, ctl_sock: str, allow_autostart: bool) -> (u8, str, str)
+    needs { std.sys.Host } {
+    if args.is_empty() {
+        return err_out("usage: cohors task <list|show|new|edit|move|comment|attach>")
+    }
+    let sub = args.get_cloned(0u64) ?? ""
+    let rest = tail_args(args, 1u64)
+
+    if sub == "list" {
+        let p = match try parse_strict_args(
+            rest,
+            ["--project", "--status", "--priority", "--label", "--search", "--limit"],
+            ["--all", "--json"],
+        ) {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let statuses: Vec<str> = []
+        let raw_st = flag_all(p, "--status")
+        for i in 0..raw_st.len() {
+            let .Some(s) = raw_st.get_cloned(i) else { continue }
+            let parts = s.split(",")
+            for j in 0..parts.len() {
+                let .Some(pt) = parts.get_cloned(j) else { continue }
+                let tr = pt.trim()
+                if !tr.is_empty() { statuses.push(tr) }
+            }
+        }
+        let limit: Option<i64> = if flag_opt(p, "--limit") is .Some(ls) {
+            let parsed_l: Option<i64> = try std.num.parse_i64(ls)
+            if parsed_l is .Some(n) { .Some(n) } else { return err_out("invalid --limit value: $ls") }
+        } else { .None }
+        let params = "{\"project\":${std.json.encode(flag_opt(p, "--project"))},\"statuses\":${std.json.encode(statuses)},\"priority\":${std.json.encode(flag_opt(p, "--priority"))},\"label\":${std.json.encode(flag_opt(p, "--label"))},\"search\":${std.json.encode(flag_opt(p, "--search"))},\"limit\":${std.json.encode(limit)},\"all\":${flag_bool(p, "--all")}}"
+        return match call_service(ctl_sock, "task.list", params, allow_autostart) {
+            .Ok(data) => {
+                if flag_bool(p, "--json") {
+                    ok_out(data)
+                } else {
+                    match try std.json.decode<Vec<cohors_core.TaskSummary>>(data) {
+                        .Ok(tasks) => ok_out(cohors_domain.format_list(tasks))
+                        .Err(_) => ok_out(data)
+                    }
+                }
+            }
+            .Err(e) => err_out(e.text())
+        }
+    }
+
+    if sub == "show" {
+        let p = match try parse_strict_args(rest, [], ["--json"]) {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let key = match try require_pos(p, 0u64, "KEY") {
+            .Ok(k) => k
+            .Err(e) => return err_out(e.text())
+        }
+        let params = "{\"key\":${std.json.encode(key)}}"
+        return match call_service(ctl_sock, "task.show", params, allow_autostart) {
+            .Ok(data) => {
+                if flag_bool(p, "--json") {
+                    ok_out(data)
+                } else {
+                    match try std.json.decode<cohors_core.ShowTask>(data) {
+                        .Ok(t) => ok_out(cohors_domain.format_show(t))
+                        .Err(_) => ok_out(data)
+                    }
+                }
+            }
+            .Err(e) => err_out(e.text())
+        }
+    }
+
+    if sub == "new" {
+        let p = match try parse_strict_args(
+            rest,
+            ["--project", "--title", "--description", "--priority", "--status", "--due", "--parent", "--label", "--workspace", "--home", "--repo", "--request-id"],
+            ["--json"],
+        ) {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let project = match try require_flag(p, "--project") {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let title = match try require_flag(p, "--title") {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let params = "{\"project\":${std.json.encode(project)},\"title\":${std.json.encode(title)},\"description\":${std.json.encode(flag_opt(p, "--description"))},\"priority\":${std.json.encode(flag_opt(p, "--priority"))},\"status\":${std.json.encode(flag_opt(p, "--status"))},\"due_date\":${std.json.encode(flag_opt(p, "--due"))},\"parent\":${std.json.encode(flag_opt(p, "--parent"))},\"labels\":${std.json.encode(flag_all(p, "--label"))},\"workspace_id\":${std.json.encode(flag_opt(p, "--workspace"))},\"home_id\":${std.json.encode(flag_opt(p, "--home"))},\"repo_id\":${std.json.encode(flag_opt(p, "--repo"))},\"request_id\":${std.json.encode(flag_opt(p, "--request-id"))},\"caller\":${caller_meta_json()}}"
+        return match call_service(ctl_sock, "task.create", params, allow_autostart) {
+            .Ok(data) => {
+                if flag_bool(p, "--json") {
+                    ok_out(data)
+                } else {
+                    match try std.json.decode<cohors_core.TaskSummary>(data) {
+                        .Ok(t) => ok_out("${t.key}  ${t.title}")
+                        .Err(_) => ok_out(data)
+                    }
+                }
+            }
+            .Err(e) => err_out(e.text())
+        }
+    }
+
+    if sub == "edit" {
+        let p = match try parse_strict_args(
+            rest,
+            ["--title", "--description", "--status", "--priority", "--due", "--parent", "--add-label", "--remove-label", "--request-id"],
+            ["--clear-due", "--clear-parent", "--force", "--json"],
+        ) {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let key = match try require_pos(p, 0u64, "KEY") {
+            .Ok(k) => k
+            .Err(e) => return err_out(e.text())
+        }
+        let params = "{\"key\":${std.json.encode(key)},\"title\":${std.json.encode(flag_opt(p, "--title"))},\"description\":${std.json.encode(flag_opt(p, "--description"))},\"status\":${std.json.encode(flag_opt(p, "--status"))},\"priority\":${std.json.encode(flag_opt(p, "--priority"))},\"due_date\":${std.json.encode(flag_opt(p, "--due"))},\"clear_due_date\":${flag_bool(p, "--clear-due")},\"parent\":${std.json.encode(flag_opt(p, "--parent"))},\"clear_parent\":${flag_bool(p, "--clear-parent")},\"add_labels\":${std.json.encode(flag_all(p, "--add-label"))},\"remove_labels\":${std.json.encode(flag_all(p, "--remove-label"))},\"force\":${flag_bool(p, "--force")},\"request_id\":${std.json.encode(flag_opt(p, "--request-id"))},\"caller\":${caller_meta_json()}}"
+        return match call_service(ctl_sock, "task.edit", params, allow_autostart) {
+            .Ok(data) => ok_out(data)
+            .Err(e) => err_out(e.text())
+        }
+    }
+
+    if sub == "move" {
+        let p = match try parse_strict_args(rest, ["--request-id"], ["--force", "--json"]) {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let key = match try require_pos(p, 0u64, "KEY") {
+            .Ok(k) => k
+            .Err(e) => return err_out(e.text())
+        }
+        let status = match try require_pos(p, 1u64, "STATUS") {
+            .Ok(s) => s
+            .Err(e) => return err_out(e.text())
+        }
+        let params = "{\"key\":${std.json.encode(key)},\"status\":${std.json.encode(status)},\"force\":${flag_bool(p, "--force")},\"request_id\":${std.json.encode(flag_opt(p, "--request-id"))},\"caller\":${caller_meta_json()}}"
+        return match call_service(ctl_sock, "task.move", params, allow_autostart) {
+            .Ok(data) => ok_out(data)
+            .Err(e) => err_out(e.text())
+        }
+    }
+
+    if sub == "comment" {
+        let p = match try parse_strict_args(
+            rest,
+            ["--body", "--kind", "--author", "--role", "--request-id"],
+            ["--json"],
+        ) {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let key = match try require_pos(p, 0u64, "KEY") {
+            .Ok(k) => k
+            .Err(e) => return err_out(e.text())
+        }
+        let body = match try require_flag(p, "--body") {
+            .Ok(b) => b
+            .Err(e) => return err_out(e.text())
+        }
+        let params = "{\"key\":${std.json.encode(key)},\"body\":${std.json.encode(body)},\"kind\":${std.json.encode(flag_opt(p, "--kind"))},\"author\":${std.json.encode(flag_opt(p, "--author"))},\"role_name\":${std.json.encode(flag_opt(p, "--role"))},\"request_id\":${std.json.encode(flag_opt(p, "--request-id"))},\"caller\":${caller_meta_json()}}"
+        return match call_service(ctl_sock, "task.comment", params, allow_autostart) {
+            .Ok(data) => ok_out(data)
+            .Err(e) => err_out(e.text())
+        }
+    }
+
+    if sub == "attach" {
+        let p = match try parse_strict_args(
+            rest,
+            ["--file", "--comment", "--mime", "--request-id"],
+            ["--json"],
+        ) {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let key = match try require_pos(p, 0u64, "KEY") {
+            .Ok(k) => k
+            .Err(e) => return err_out(e.text())
+        }
+        let file_path = match try require_flag(p, "--file") {
+            .Ok(f) => f
+            .Err(e) => return err_out(e.text())
+        }
+        let raw = match try std.sys.Fs.read(file_path) {
+            .Ok(b) => b
+            .Err(e) => return err_out("cannot read attachment file $file_path: ${e.kind}")
+        }
+        let parts = file_path.split("/")
+        let fname = if parts.is_empty() { file_path } else { parts.get_cloned(parts.len() - 1u64) ?? file_path }
+        let b64 = encode_base64(raw.view_of())
+        let comment_id = flag_opt(p, "--comment")
+        let key_opt: Option<str> = if comment_id is .Some { .None } else { .Some(key) }
+        let params = "{\"key\":${std.json.encode(key_opt)},\"comment_id\":${std.json.encode(comment_id)},\"file_name\":${std.json.encode(fname)},\"mime\":${std.json.encode(flag_opt(p, "--mime"))},\"data_b64\":${std.json.encode(b64)},\"request_id\":${std.json.encode(flag_opt(p, "--request-id"))},\"caller\":${caller_meta_json()}}"
+        return match call_service(ctl_sock, "task.attach", params, allow_autostart) {
+            .Ok(data) => ok_out(data)
+            .Err(e) => err_out(e.text())
+        }
+    }
+
+    err_out("unknown task subcommand '$sub' (expected: list, show, new, edit, move, comment, attach)")
+}
+
+priv fn handle_project(args: Vec<str>, ctl_sock: str, allow_autostart: bool) -> (u8, str, str)
+    needs { std.sys.Host } {
+    if args.is_empty() {
+        return err_out("usage: cohors project <list|new|rm>")
+    }
+    let sub = args.get_cloned(0u64) ?? ""
+    let rest = tail_args(args, 1u64)
+
+    if sub == "list" {
+        let p = match try parse_strict_args(rest, [], ["--json"]) {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        return match call_service(ctl_sock, "project.list", "{}", allow_autostart) {
+            .Ok(data) => {
+                if flag_bool(p, "--json") {
+                    ok_out(data)
+                } else {
+                    match try std.json.decode<Vec<cohors_core.ProjectRow>>(data) {
+                        .Ok(projs) => ok_out(cohors_domain.format_projects(projs))
+                        .Err(_) => ok_out(data)
+                    }
+                }
+            }
+            .Err(e) => err_out(e.text())
+        }
+    }
+
+    if sub == "new" {
+        let p = match try parse_strict_args(
+            rest,
+            ["--name", "--prefix", "--color", "--folder", "--request-id"],
+            ["--json"],
+        ) {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let name = match try require_flag(p, "--name") {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let prefix = match try require_flag(p, "--prefix") {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let params = "{\"name\":${std.json.encode(name)},\"prefix\":${std.json.encode(prefix)},\"color\":${std.json.encode(flag_opt(p, "--color"))},\"folder_id\":${std.json.encode(flag_opt(p, "--folder"))},\"request_id\":${std.json.encode(flag_opt(p, "--request-id"))},\"caller\":${caller_meta_json()}}"
+        return match call_service(ctl_sock, "project.create", params, allow_autostart) {
+            .Ok(data) => ok_out(data)
+            .Err(e) => err_out(e.text())
+        }
+    }
+
+    if sub == "rm" {
+        let p = match try parse_strict_args(rest, ["--reason", "--request-id"], ["--json"]) {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let target = match try require_pos(p, 0u64, "PREFIX_OR_ID") {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let params = "{\"prefix_or_id\":${std.json.encode(target)},\"reason\":${std.json.encode(flag_opt(p, "--reason"))},\"request_id\":${std.json.encode(flag_opt(p, "--request-id"))},\"caller\":${caller_meta_json()}}"
+        return match call_service(ctl_sock, "project.rm", params, allow_autostart) {
+            .Ok(data) => ok_out(data)
+            .Err(e) => err_out(e.text())
+        }
+    }
+
+    err_out("unknown project subcommand '$sub' (expected: list, new, rm)")
+}
+
+priv fn handle_label(args: Vec<str>, ctl_sock: str, allow_autostart: bool) -> (u8, str, str)
+    needs { std.sys.Host } {
+    if args.is_empty() {
+        return err_out("usage: cohors label <list|new>")
+    }
+    let sub = args.get_cloned(0u64) ?? ""
+    let rest = tail_args(args, 1u64)
+
+    if sub == "list" {
+        let p = match try parse_strict_args(rest, ["--project"], ["--json"]) {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let params = "{\"project\":${std.json.encode(flag_opt(p, "--project"))}}"
+        return match call_service(ctl_sock, "label.list", params, allow_autostart) {
+            .Ok(data) => ok_out(data)
+            .Err(e) => err_out(e.text())
+        }
+    }
+
+    if sub == "new" {
+        let p = match try parse_strict_args(
+            rest,
+            ["--project", "--name", "--color", "--request-id"],
+            ["--json"],
+        ) {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let project = match try require_flag(p, "--project") {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let name = match try require_flag(p, "--name") {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let params = "{\"project\":${std.json.encode(project)},\"name\":${std.json.encode(name)},\"color\":${std.json.encode(flag_opt(p, "--color"))},\"request_id\":${std.json.encode(flag_opt(p, "--request-id"))},\"caller\":${caller_meta_json()}}"
+        return match call_service(ctl_sock, "label.create", params, allow_autostart) {
+            .Ok(data) => ok_out(data)
+            .Err(e) => err_out(e.text())
+        }
+    }
+
+    err_out("unknown label subcommand '$sub' (expected: list, new)")
+}
+
+priv fn handle_dux(args: Vec<str>, ctl_sock: str, allow_autostart: bool) -> (u8, str, str)
+    needs { std.sys.Host } {
+    if args.is_empty() {
+        return err_out("usage: cohors dux <status|login|catch-up|logout|group>")
+    }
+    let sub = args.get_cloned(0u64) ?? ""
+    let rest = tail_args(args, 1u64)
+
+    if sub == "status" {
+        if (try parse_strict_args(rest, [], ["--json"])) is .Err(e) {
+            return err_out(e.text())
+        }
+        return match call_service(ctl_sock, "dux.status", "{}", allow_autostart) {
+            .Ok(d) => ok_out(d)
+            .Err(e) => err_out(e.text())
+        }
+    }
+    if sub == "login" {
+        let p = match try parse_strict_args(rest, ["--thread", "--host", "--link", "--title"], ["--json"]) {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let thread_id = match try require_flag(p, "--thread") {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let params = "{\"thread_id\":${std.json.encode(thread_id)},\"host\":${std.json.encode(flag_opt(p, "--host"))},\"link\":${std.json.encode(flag_opt(p, "--link"))},\"title\":${std.json.encode(flag_opt(p, "--title"))}}"
+        return match call_service(ctl_sock, "dux.login", params, allow_autostart) {
+            .Ok(d) => ok_out(d)
+            .Err(e) => err_out(e.text())
+        }
+    }
+    if sub == "catch-up" {
+        if (try parse_strict_args(rest, [], ["--json"])) is .Err(e) {
+            return err_out(e.text())
+        }
+        let params = "{\"caller\":${caller_meta_json()}}"
+        return match call_service(ctl_sock, "dux.catch_up", params, allow_autostart) {
+            .Ok(d) => ok_out(d)
+            .Err(e) => err_out(e.text())
+        }
+    }
+    if sub == "logout" {
+        if (try parse_strict_args(rest, [], ["--json"])) is .Err(e) {
+            return err_out(e.text())
+        }
+        return match call_service(ctl_sock, "dux.logout", "{}", allow_autostart) {
+            .Ok(d) => ok_out(d)
+            .Err(e) => err_out(e.text())
+        }
+    }
+    if sub == "group" {
+        if (try parse_strict_args(rest, [], ["--json"])) is .Err(e) {
+            return err_out(e.text())
+        }
+        return match call_service(ctl_sock, "dux.group", "{}", allow_autostart) {
+            .Ok(d) => ok_out(d)
+            .Err(e) => err_out(e.text())
+        }
+    }
+    err_out("unknown dux subcommand '$sub' (expected: status, login, catch-up, logout, group)")
+}
+
+priv fn handle_run(args: Vec<str>, ctl_sock: str, allow_autostart: bool) -> (u8, str, str)
+    needs { std.sys.Host } {
+    if args.is_empty() {
+        return err_out("usage: cohors run <start|list|show|cancel>")
+    }
+    let sub = args.get_cloned(0u64) ?? ""
+    let rest = tail_args(args, 1u64)
+
+    if sub == "start" {
+        let p = match try parse_strict_args(
+            rest,
+            ["--task", "--repo", "--path", "--base", "--rigor", "--merge-approval", "--spec", "--models", "--verify-cmd", "--question", "--merge-target", "--workspace", "--host", "--request-id"],
+            ["--json"],
+        ) {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let task = match try require_flag(p, "--task") {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let repo = match try require_flag(p, "--repo") {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let path = match try require_flag(p, "--path") {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let params = "{\"task_id\":${std.json.encode(task)},\"repo_id\":${std.json.encode(repo)},\"project_path\":${std.json.encode(path)},\"base_ref\":${std.json.encode(flag_opt(p, "--base") ?? "main")},\"rigor\":${std.json.encode(flag_opt(p, "--rigor") ?? "medium")},\"merge_approval\":${std.json.encode(flag_opt(p, "--merge-approval") ?? "required")},\"spec_text\":${std.json.encode(flag_opt(p, "--spec") ?? "")},\"models_json\":${std.json.encode(flag_opt(p, "--models") ?? "{}")},\"verify_cmd\":${std.json.encode(flag_opt(p, "--verify-cmd") ?? "")},\"research_question\":${std.json.encode(flag_opt(p, "--question"))},\"merge_target\":${std.json.encode(flag_opt(p, "--merge-target"))},\"workspace_id\":${std.json.encode(flag_opt(p, "--workspace"))},\"host_id\":${std.json.encode(flag_opt(p, "--host"))},\"request_id\":${std.json.encode(flag_opt(p, "--request-id"))},\"caller\":${caller_meta_json()}}"
+        return match call_service(ctl_sock, "run.start", params, allow_autostart) {
+            .Ok(d) => ok_out(d)
+            .Err(e) => err_out(e.text())
+        }
+    }
+    if sub == "list" {
+        if (try parse_strict_args(rest, [], ["--json"])) is .Err(e) {
+            return err_out(e.text())
+        }
+        return match call_service(ctl_sock, "run.list", "{}", allow_autostart) {
+            .Ok(d) => ok_out(d)
+            .Err(e) => err_out(e.text())
+        }
+    }
+    if sub == "show" {
+        let p = match try parse_strict_args(rest, [], ["--json"]) {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let id = match try require_pos(p, 0u64, "RUN_ID") {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        return match call_service(ctl_sock, "run.show", "{\"run_id\":${std.json.encode(id)}}", allow_autostart) {
+            .Ok(d) => ok_out(d)
+            .Err(e) => err_out(e.text())
+        }
+    }
+    if sub == "cancel" {
+        let p = match try parse_strict_args(rest, ["--reason"], ["--json"]) {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let id = match try require_pos(p, 0u64, "RUN_ID") {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let params = "{\"run_id\":${std.json.encode(id)},\"reason\":${std.json.encode(flag_opt(p, "--reason"))},\"caller\":${caller_meta_json()}}"
+        return match call_service(ctl_sock, "run.cancel", params, allow_autostart) {
+            .Ok(d) => ok_out(d)
+            .Err(e) => err_out(e.text())
+        }
+    }
+    err_out("unknown run subcommand '$sub' (expected: start, list, show, cancel)")
+}
+
+priv fn handle_inbox(args: Vec<str>, ctl_sock: str, allow_autostart: bool) -> (u8, str, str)
+    needs { std.sys.Host } {
+    if args.is_empty() {
+        return err_out("usage: cohors inbox <ask|list|show|resolve|wait>")
+    }
+    let sub = args.get_cloned(0u64) ?? ""
+    let rest = tail_args(args, 1u64)
+
+    if sub == "ask" {
+        let p = match try parse_strict_args(
+            rest,
+            ["--title", "--summary", "--kind", "--task", "--task-id", "--run", "--ask-name", "--reply-thread", "--expected-head", "--choice", "--expires", "--request-id"],
+            ["--json"],
+        ) {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let title = match try require_flag(p, "--title") {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let req_id = if flag_opt(p, "--request-id") is .Some(r) {
+            r
+        } else {
+            match try cohors_board_web.mint_random_token() {
+                .Ok(t) => "ask-$t"
+                .Err(_) => "ask-cli"
+            }
+        }
+        let params = "{\"request_id\":${std.json.encode(req_id)},\"kind\":${std.json.encode(flag_opt(p, "--kind") ?? "decision")},\"title\":${std.json.encode(title)},\"summary\":${std.json.encode(flag_opt(p, "--summary") ?? "")},\"task_id\":${std.json.encode(flag_opt(p, "--task-id"))},\"task_key\":${std.json.encode(flag_opt(p, "--task"))},\"run_id\":${std.json.encode(flag_opt(p, "--run"))},\"ask_name\":${std.json.encode(flag_opt(p, "--ask-name"))},\"reply_thread_id\":${std.json.encode(flag_opt(p, "--reply-thread"))},\"expected_head_sha\":${std.json.encode(flag_opt(p, "--expected-head"))},\"choices\":${std.json.encode(flag_all(p, "--choice"))},\"expires_at\":${std.json.encode(flag_opt(p, "--expires"))},\"caller\":${caller_meta_json()}}"
+        return match call_service(ctl_sock, "inbox.ask", params, allow_autostart) {
+            .Ok(d) => ok_out(d)
+            .Err(e) => err_out(e.text())
+        }
+    }
+
+    if sub == "list" {
+        let p = match try parse_strict_args(rest, ["--state", "--kind", "--task", "--run"], ["--json"]) {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let params = "{\"state\":${std.json.encode(flag_opt(p, "--state"))},\"kind\":${std.json.encode(flag_opt(p, "--kind"))},\"task_id\":${std.json.encode(flag_opt(p, "--task"))},\"run_id\":${std.json.encode(flag_opt(p, "--run"))}}"
+        return match call_service(ctl_sock, "inbox.list", params, allow_autostart) {
+            .Ok(d) => ok_out(d)
+            .Err(e) => err_out(e.text())
+        }
+    }
+
+    if sub == "show" {
+        let p = match try parse_strict_args(rest, [], ["--json"]) {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let id = match try require_pos(p, 0u64, "ID") {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        return match call_service(ctl_sock, "inbox.show", "{\"item_id\":${std.json.encode(id)}}", allow_autostart) {
+            .Ok(d) => ok_out(d)
+            .Err(e) => err_out(e.text())
+        }
+    }
+
+    if sub == "resolve" {
+        let p = match try parse_strict_args(
+            rest,
+            ["--choice", "--note", "--generation", "--expected-head", "--actual-head", "--request-id"],
+            ["--json"],
+        ) {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        // Refuse agent shells locally AND enforce on the service side.
+        if cohors_domain.agent_context() is .Some(ag) {
+            return err_out("inbox resolve is refused in agent shell (${ag.agent}); only the rex may resolve inbox items")
+        }
+        let id = match try require_pos(p, 0u64, "ID") {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let choice = match try require_flag(p, "--choice") {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let gen: Option<i64> = if flag_opt(p, "--generation") is .Some(gs) {
+            let parsed_g: Option<i64> = try std.num.parse_i64(gs)
+            if parsed_g is .Some(n) { .Some(n) } else { return err_out("invalid --generation value: $gs") }
+        } else { .None }
+        let req_id = if flag_opt(p, "--request-id") is .Some(r) {
+            r
+        } else {
+            match try cohors_board_web.mint_random_token() {
+                .Ok(t) => "res-$t"
+                .Err(_) => "res-cli"
+            }
+        }
+        let params = "{\"request_id\":${std.json.encode(req_id)},\"item_id\":${std.json.encode(id)},\"generation\":${std.json.encode(gen)},\"choice\":${std.json.encode(choice)},\"note\":${std.json.encode(flag_opt(p, "--note"))},\"expected_head_sha\":${std.json.encode(flag_opt(p, "--expected-head"))},\"actual_head_sha\":${std.json.encode(flag_opt(p, "--actual-head"))},\"caller\":${caller_meta_json()}}"
+        return match call_service(ctl_sock, "inbox.resolve", params, allow_autostart) {
+            .Ok(d) => ok_out(d)
+            .Err(e) => err_out(e.text())
+        }
+    }
+
+    if sub == "wait" {
+        let p = match try parse_strict_args(rest, ["--timeout-ms"], ["--json"]) {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let id = match try require_pos(p, 0u64, "ID") {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let timeout: Option<u64> = if flag_opt(p, "--timeout-ms") is .Some(ts) {
+            let parsed_t: Option<u64> = try std.num.parse_u64(ts)
+            if parsed_t is .Some(n) { .Some(n) } else { return err_out("invalid --timeout-ms value: $ts") }
+        } else { .None }
+        let params = "{\"item_id\":${std.json.encode(id)},\"timeout_ms\":${std.json.encode(timeout)}}"
+        return match call_service(ctl_sock, "inbox.wait", params, allow_autostart) {
+            .Ok(d) => ok_out(d)
+            .Err(e) => err_out(e.text())
+        }
+    }
+
+    err_out("unknown inbox subcommand '$sub' (expected: ask, list, show, resolve, wait)")
+}
+
+priv fn handle_feedback(args: Vec<str>, ctl_sock: str, allow_autostart: bool) -> (u8, str, str)
+    needs { std.sys.Host } {
+    if args.is_empty() {
+        return err_out("usage: cohors feedback <status|show|pull|triage|reply>")
+    }
+    let sub = args.get_cloned(0u64) ?? ""
+    let rest = tail_args(args, 1u64)
+
+    if sub == "status" {
+        if (try parse_strict_args(rest, [], ["--json"])) is .Err(e) {
+            return err_out(e.text())
+        }
+        return match call_service(ctl_sock, "feedback.status", "{}", allow_autostart) {
+            .Ok(d) => ok_out(d)
+            .Err(e) => err_out(e.text())
+        }
+    }
+    if sub == "show" {
+        let p = match try parse_strict_args(rest, [], ["--json"]) {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let key = match try require_pos(p, 0u64, "KEY") {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        return match call_service(ctl_sock, "feedback.show", "{\"task_key\":${std.json.encode(key)}}", allow_autostart) {
+            .Ok(d) => ok_out(d)
+            .Err(e) => err_out(e.text())
+        }
+    }
+    if sub == "pull" {
+        let p = match try parse_strict_args(rest, ["--env-file"], ["--no-triage", "--json"]) {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let params = "{\"run_triage\":${!flag_bool(p, "--no-triage")},\"env_path\":${std.json.encode(flag_opt(p, "--env-file"))},\"caller\":${caller_meta_json()}}"
+        return match call_service(ctl_sock, "feedback.pull", params, allow_autostart) {
+            .Ok(d) => ok_out(d)
+            .Err(e) => err_out(e.text())
+        }
+    }
+    if sub == "triage" {
+        let p = match try parse_strict_args(rest, ["--env-file"], ["--json"]) {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let key = match try require_pos(p, 0u64, "KEY") {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let params = "{\"task_key\":${std.json.encode(key)},\"env_path\":${std.json.encode(flag_opt(p, "--env-file"))},\"caller\":${caller_meta_json()}}"
+        return match call_service(ctl_sock, "feedback.triage", params, allow_autostart) {
+            .Ok(d) => ok_out(d)
+            .Err(e) => err_out(e.text())
+        }
+    }
+    if sub == "reply" {
+        let p = match try parse_strict_args(rest, ["--body", "--env-file", "--request-id"], ["--json"]) {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let key = match try require_pos(p, 0u64, "KEY") {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let body = match try require_flag(p, "--body") {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let params = "{\"task_key\":${std.json.encode(key)},\"body\":${std.json.encode(body)},\"env_path\":${std.json.encode(flag_opt(p, "--env-file"))},\"request_id\":${std.json.encode(flag_opt(p, "--request-id"))},\"caller\":${caller_meta_json()}}"
+        return match call_service(ctl_sock, "feedback.reply", params, allow_autostart) {
+            .Ok(d) => ok_out(d)
+            .Err(e) => err_out(e.text())
+        }
+    }
+    err_out("unknown feedback subcommand '$sub' (expected: status, show, pull, triage, reply)")
+}
+
+priv fn handle_config(args: Vec<str>, ctl_sock: str, allow_autostart: bool) -> (u8, str, str)
+    needs { std.sys.Host } {
+    if args.is_empty() {
+        return err_out("usage: cohors config <onboarding pending|onboarding clear|models>")
+    }
+    let sub = args.get_cloned(0u64) ?? ""
+    let rest = tail_args(args, 1u64)
+
+    if sub == "models" {
+        if (try parse_strict_args(rest, [], ["--json"])) is .Err(e) {
+            return err_out(e.text())
+        }
+        return match call_service(ctl_sock, "config.models", "{}", allow_autostart) {
+            .Ok(d) => ok_out(d)
+            .Err(e) => err_out(e.text())
+        }
+    }
+
+    if sub == "onboarding" {
+        if rest.is_empty() {
+            return err_out("usage: cohors config onboarding <pending|clear>")
+        }
+        let act = rest.get_cloned(0u64) ?? ""
+        let tail = tail_args(rest, 1u64)
+        if act == "pending" {
+            if (try parse_strict_args(tail, [], ["--json"])) is .Err(e) {
+                return err_out(e.text())
+            }
+            return match call_service(ctl_sock, "config.onboarding.pending", "{}", allow_autostart) {
+                .Ok(d) => ok_out(d)
+                .Err(e) => err_out(e.text())
+            }
+        }
+        if act == "clear" {
+            let p = match try parse_strict_args(tail, ["--scope"], ["--json"]) {
+                .Ok(v) => v
+                .Err(e) => return err_out(e.text())
+            }
+            let params = "{\"scope\":${std.json.encode(flag_opt(p, "--scope"))}}"
+            return match call_service(ctl_sock, "config.onboarding.clear", params, allow_autostart) {
+                .Ok(d) => ok_out(d)
+                .Err(e) => err_out(e.text())
+            }
+        }
+        return err_out("unknown config onboarding action '$act' (expected: pending, clear)")
+    }
+
+    err_out("unknown config subcommand '$sub' (expected: onboarding, models)")
+}
+
+priv fn handle_peer(args: Vec<str>, ctl_sock: str, allow_autostart: bool) -> (u8, str, str)
+    needs { std.sys.Host } {
+    if args.is_empty() {
+        return err_out("usage: cohors peer <add NODE [--web]|remove NODE|status>")
+    }
+    let sub = args.get_cloned(0u64) ?? ""
+    let rest = tail_args(args, 1u64)
+
+    if sub == "status" {
+        if (try parse_strict_args(rest, [], ["--json"])) is .Err(e) {
+            return err_out(e.text())
+        }
+        return match call_service(ctl_sock, "peer.status", "{}", allow_autostart) {
+            .Ok(d) => ok_out(d)
+            .Err(e) => err_out(e.text())
+        }
+    }
+
+    if sub == "add" {
+        let p = match try parse_strict_args(rest, [], ["--web", "--json"]) {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        if cohors_domain.agent_context() is .Some(ag) {
+            return err_out("peer add is owner-only (refused in agent shell ${ag.agent})")
+        }
+        let node = match try require_pos(p, 0u64, "NODE") {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let params = "{\"node_id\":${std.json.encode(node)},\"web\":${flag_bool(p, "--web")},\"caller\":${caller_meta_json()}}"
+        return match call_service(ctl_sock, "peer.add", params, allow_autostart) {
+            .Ok(d) => ok_out(d)
+            .Err(e) => err_out(e.text())
+        }
+    }
+
+    if sub == "remove" {
+        let p = match try parse_strict_args(rest, [], ["--json"]) {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        if cohors_domain.agent_context() is .Some(ag) {
+            return err_out("peer remove is owner-only (refused in agent shell ${ag.agent})")
+        }
+        let node = match try require_pos(p, 0u64, "NODE") {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let params = "{\"node_id\":${std.json.encode(node)},\"web\":false,\"caller\":${caller_meta_json()}}"
+        return match call_service(ctl_sock, "peer.remove", params, allow_autostart) {
+            .Ok(d) => ok_out(d)
+            .Err(e) => err_out(e.text())
+        }
+    }
+
+    err_out("unknown peer subcommand '$sub' (expected: add, remove, status)")
+}
+
+priv fn handle_conflict(args: Vec<str>, ctl_sock: str, allow_autostart: bool) -> (u8, str, str)
+    needs { std.sys.Host } {
+    if args.is_empty() {
+        return err_out("usage: cohors conflict <list|resolve ID --heads SET --choice VALUE>")
+    }
+    let sub = args.get_cloned(0u64) ?? ""
+    let rest = tail_args(args, 1u64)
+
+    if sub == "list" {
+        if (try parse_strict_args(rest, [], ["--json"])) is .Err(e) {
+            return err_out(e.text())
+        }
+        return match call_service(ctl_sock, "conflict.list", "{}", allow_autostart) {
+            .Ok(d) => ok_out(d)
+            .Err(e) => err_out(e.text())
+        }
+    }
+
+    if sub == "resolve" {
+        let p = match try parse_strict_args(
+            rest,
+            ["--heads", "--choice", "--field", "--request-id"],
+            ["--json"],
+        ) {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let id = match try require_pos(p, 0u64, "ID") {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let heads_raw = match try require_flag(p, "--heads") {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let heads = match try parse_heads_set(heads_raw) {
+            .Ok(h) => h
+            .Err(e) => return err_out(e.text())
+        }
+        let choice = match try require_flag(p, "--choice") {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let field = flag_opt(p, "--field")
+        let req_id = flag_opt(p, "--request-id") ?? stable_conflict_request_id(id, field, heads_raw, choice)
+        // Encode plain string choice as JSON string unless caller already passed a JSON literal.
+        let choice_json = if choice.starts_with("\"") || choice == "null" || choice == "true" || choice == "false" || choice.starts_with("{") || choice.starts_with("[") {
+            choice
+        } else {
+            std.json.encode(choice)
+        }
+        let params = "{\"id\":${std.json.encode(id)},\"field\":${std.json.encode(field)},\"heads\":${std.json.encode(heads)},\"choice_json\":${std.json.encode(choice_json)},\"request_id\":${std.json.encode(req_id)},\"caller\":${caller_meta_json()}}"
+        return match call_service(ctl_sock, "conflict.resolve", params, allow_autostart) {
+            .Ok(d) => {
+                if d.contains(r#""state":"refused""#) {
+                    (1u8, "$d\n", "")
+                } else {
+                    ok_out(d)
+                }
+            }
+            .Err(e) => err_out(e.text())
+        }
+    }
+
+    err_out("unknown conflict subcommand '$sub' (expected: list, resolve)")
+}
+
+priv fn handle_serve(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc } {
+    let p = match try parse_strict_args(
+        args,
+        ["--port", "--peer-port", "--data-dir", "--runtime-dir", "--assets-dir", "--desktop-pin"],
+        ["--open", "--local-only", "--bootstrap"],
+    ) {
+        .Ok(v) => v
+        .Err(e) => {
+            std.sys.Stdio.eprintln("cohors serve: ${e.text()}")
+            return 1u8
+        }
+    }
+
+    let data_dir = flag_opt(p, "--data-dir") ?? default_data_dir()
+    let runtime_dir = flag_opt(p, "--runtime-dir") ?? default_runtime_dir()
+
+    if flag_bool(p, "--bootstrap") {
+        return cohors_server.run_bootstrap_daemon(data_dir, runtime_dir)
+    }
+
+    let port: u16 = if flag_opt(p, "--port") is .Some(ps) {
+        let parsed_p: Option<u64> = try std.num.parse_u64(ps)
+        let .Some(n) = parsed_p else {
+            std.sys.Stdio.eprintln("cohors serve: invalid --port $ps")
+            return 1u8
+        }
+        if n > 65535u64 {
+            std.sys.Stdio.eprintln("cohors serve: invalid --port $ps")
+            return 1u8
+        }
+        n.to_u16()
+    } else { 4680u16 }
+
+    let peer_port: u16 = if flag_opt(p, "--peer-port") is .Some(ps) {
+        let parsed_pp: Option<u64> = try std.num.parse_u64(ps)
+        let .Some(n) = parsed_pp else {
+            std.sys.Stdio.eprintln("cohors serve: invalid --peer-port $ps")
+            return 1u8
+        }
+        if n > 65535u64 {
+            std.sys.Stdio.eprintln("cohors serve: invalid --peer-port $ps")
+            return 1u8
+        }
+        n.to_u16()
+    } else { 4682u16 }
+
+    let assets_dir = flag_opt(p, "--assets-dir") ?? default_assets_dir()
+    let tailscale = !flag_bool(p, "--local-only")
+    let cfg = cohors_server.DaemonConfig {
+        port,
+        data_dir,
+        runtime_dir,
+        web_assets_dir: assets_dir,
+        tailscale,
+        peer_port,
+        desktop_pin: flag_opt(p, "--desktop-pin"),
+        enable_dbus: true,
+    }
+
+    let stub_worker = cohors_feedback.StubWorkerClient.new()
+    defer cohors_feedback.StubWorkerClient.release(move stub_worker)
+
+    provide {
+        cohors_peers.TailIdentity.LocalOnly,
+        cohors_peers.PeerManager.None,
+        cohors_notify.DesktopNotifier.Dbus,
+        cohors_feedback.WorkerClient.Stub(stub_worker.share()),
+        cohors_feedback.TriageRunner.Live,
+        cohors_dux.T3Client.Live,
+        cohors_dux.VerifyAndGit.Live,
+        cohors_rex_inbox.ReplyDelivery.Live,
+    } {
+        cohors_server.run_daemon(cfg)
+    }
+}
+
+/// Core testable CLI dispatcher. Returns `(exit_code, stdout, stderr)`.
+pub fn dispatch_cli(
+    args: Vec<str>,
+    ctl_sock: str,
+    allow_autostart: bool,
+) -> (u8, str, str)
+    needs { std.sys.Host } {
+    if args.is_empty() {
+        return ok_out(help_text())
+    }
+    let cmd = args.get_cloned(0u64) ?? ""
+    let rest = tail_args(args, 1u64)
+
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        return ok_out(help_text())
+    }
+    if cmd == "task" {
+        return handle_task(rest, ctl_sock, allow_autostart)
+    }
+    if cmd == "overview" {
+        let p = match try parse_strict_args(rest, ["--project"], ["--all", "--json"]) {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let params = "{\"project\":${std.json.encode(flag_opt(p, "--project"))},\"all\":${flag_bool(p, "--all")}}"
+        return match call_service(ctl_sock, "overview", params, allow_autostart) {
+            .Ok(data) => {
+                if flag_bool(p, "--json") {
+                    ok_out(data)
+                } else {
+                    match try std.json.decode<cohors_server.OverviewReply>(data) {
+                        .Ok(r) => ok_out(r.text)
+                        .Err(_) => ok_out(data)
+                    }
+                }
+            }
+            .Err(e) => err_out(e.text())
+        }
+    }
+    if cmd == "board" {
+        let p = match try parse_strict_args(rest, ["--project"], ["--include-done", "--json"]) {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let params = "{\"project\":${std.json.encode(flag_opt(p, "--project"))},\"include_done\":${flag_bool(p, "--include-done")}}"
+        return match call_service(ctl_sock, "board", params, allow_autostart) {
+            .Ok(data) => {
+                if flag_bool(p, "--json") {
+                    ok_out(data)
+                } else {
+                    match try std.json.decode<cohors_server.BoardReply>(data) {
+                        .Ok(r) => ok_out(r.text)
+                        .Err(_) => ok_out(data)
+                    }
+                }
+            }
+            .Err(e) => err_out(e.text())
+        }
+    }
+    if cmd == "counts" {
+        let p = match try parse_strict_args(rest, [], ["--json"]) {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        return match call_service(ctl_sock, "counts", "{}", allow_autostart) {
+            .Ok(data) => {
+                if flag_bool(p, "--json") {
+                    ok_out(data)
+                } else {
+                    match try std.json.decode<cohors_domain.CountsSummary>(data) {
+                        .Ok(c) => ok_out(cohors_domain.format_counts(c))
+                        .Err(_) => ok_out(data)
+                    }
+                }
+            }
+            .Err(e) => err_out(e.text())
+        }
+    }
+    if cmd == "project" {
+        return handle_project(rest, ctl_sock, allow_autostart)
+    }
+    if cmd == "label" {
+        return handle_label(rest, ctl_sock, allow_autostart)
+    }
+    if cmd == "dux" {
+        return handle_dux(rest, ctl_sock, allow_autostart)
+    }
+    if cmd == "run" {
+        return handle_run(rest, ctl_sock, allow_autostart)
+    }
+    if cmd == "inbox" {
+        return handle_inbox(rest, ctl_sock, allow_autostart)
+    }
+    if cmd == "feedback" {
+        return handle_feedback(rest, ctl_sock, allow_autostart)
+    }
+    if cmd == "config" {
+        return handle_config(rest, ctl_sock, allow_autostart)
+    }
+    if cmd == "peer" {
+        return handle_peer(rest, ctl_sock, allow_autostart)
+    }
+    if cmd == "conflict" {
+        return handle_conflict(rest, ctl_sock, allow_autostart)
+    }
+    if cmd == "init" {
+        if (try parse_strict_args(rest, [], ["--json"])) is .Err(e) {
+            return err_out(e.text())
+        }
+        return match call_service(ctl_sock, "init", "{}", allow_autostart) {
+            .Ok(d) => ok_out(d)
+            .Err(e) => err_out(e.text())
+        }
+    }
+    if cmd == "backup" {
+        let p = match try parse_strict_args(rest, [], ["--json"]) {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let dest = match try require_pos(p, 0u64, "PATH") {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        return match call_service(ctl_sock, "backup", "{\"dest_path\":${std.json.encode(dest)}}", allow_autostart) {
+            .Ok(d) => ok_out(d)
+            .Err(e) => err_out(e.text())
+        }
+    }
+    if cmd == "open" {
+        let p = match try parse_strict_args(rest, [], ["--json"]) {
+            .Ok(v) => v
+            .Err(e) => return err_out(e.text())
+        }
+        let path = if p.positionals.get_cloned(0u64) is .Some(key) { "/task/$key" } else { "/" }
+        return match call_service(ctl_sock, "open.ticket", "{\"path\":${std.json.encode(path)}}", allow_autostart) {
+            .Ok(d) => ok_out(d)
+            .Err(e) => err_out(e.text())
+        }
+    }
+    err_out("unknown command '$cmd' (run `cohors --help` for usage)")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        let args = std.os.args()
+        if !args.is_empty() {
+            let cmd = args.get_cloned(0u64) ?? ""
+            let rest = tail_args(args, 1u64)
+            if cmd == "serve" {
+                return handle_serve(rest)
+            }
+            if cmd == "mcp" {
+                let p = match try parse_strict_args(rest, [], ["--read-only"]) {
+                    .Ok(v) => v
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("cohors mcp: ${e.text()}")
+                        return 1u8
+                    }
+                }
+                return run_mcp_stdio(flag_bool(p, "--read-only"), default_ctl_sock())
+            }
+        }
+        let (code, stdout_s, stderr_s) = dispatch_cli(args, default_ctl_sock(), !is_isolated_profile())
+        if !stdout_s.is_empty() {
+            match try std.sys.Stdio.write_out(std.bytes.of_str(stdout_s).view_of()) {
+                .Ok(_) => ()
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("cohors: stdout write failed: ${e.kind}")
+                    return 1u8
+                }
+            }
+        }
+        if !stderr_s.is_empty() {
+            std.sys.Stdio.eprintln(stderr_s.trim())
+        }
+        code
+    }
+}

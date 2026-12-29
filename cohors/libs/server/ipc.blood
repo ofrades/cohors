@@ -1059,7 +1059,7 @@ pub fn IpcServer.poll_once(
             evict_sse_conns(outcome.evict_conns)
         }
         if !outcome.frames.is_empty() {
-            publish_sse_frames(outcome.frames)
+            publish_sse_frames(shared, outcome.frames)
         }
         queue_ipc_reply(mut cli, outcome.resp, now_ms)
         // Attempt an immediate non-blocking write chunk so fast clients finish in one tick.

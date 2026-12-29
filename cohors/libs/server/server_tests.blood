@@ -189,7 +189,7 @@ test "SSR, static asset allowlist, ticket auth, and /api/* JSON routes work end-
         provide {
             cohors_dux.T3Client.Stub(t3.share()),
             http.SseHub.None,
-            BoardHttpExchange(shared, .None),
+            BoardHttpExchange(shared, .None, ""),
         } {
             // 1. SSR root page
             let r_root = http.call_exchange(http.TestReq.get("/?sid=tab1").header("Host", host))
@@ -335,7 +335,7 @@ test "CSRF guard returns 403 on missing/mismatched Origin or Sec-Fetch-Site: cro
         provide {
             cohors_dux.T3Client.Stub(t3.share()),
             http.SseHub.None,
-            BoardHttpExchange(shared, .None),
+            BoardHttpExchange(shared, .None, ""),
         } {
             let _ = http.call_exchange(http.TestReq.get("/?sid=tab1").header("Host", host))
 
@@ -488,7 +488,7 @@ test "/api/inbox/{id}/resolve enforces 409 conflict, idempotent retry, reused-id
         provide {
             cohors_dux.T3Client.Stub(t3.share()),
             http.SseHub.None,
-            BoardHttpExchange(shared, .None),
+            BoardHttpExchange(shared, .None, ""),
         } {
             // 1. First resolve succeeds -> 200
             let r1 = http.call_exchange(post_req(
@@ -569,7 +569,7 @@ test "adversarial malformed JSON, invalid UTF-8, and broken multipart never trap
         provide {
             cohors_dux.T3Client.Stub(t3.share()),
             http.SseHub.None,
-            BoardHttpExchange(shared, .None),
+            BoardHttpExchange(shared, .None, ""),
         } {
             let r1 = http.call_exchange(post_req("/api/tasks", host, origin, "{not valid json"))
             assert r1.status == 400u16
@@ -630,7 +630,7 @@ test "ClockGuard detects backward wall jump and >5s drift and surfaces degraded 
         provide {
             cohors_dux.T3Client.Stub(t3.share()),
             http.SseHub.None,
-            BoardHttpExchange(shared, .None),
+            BoardHttpExchange(shared, .None, ""),
         } {
             let r = http.call_exchange(http.TestReq.get("/api/health").header("Host", "127.0.0.1:18084"))
             assert r.status == 200u16
@@ -822,7 +822,7 @@ test "ephemeral-port BoundServer serves SSR, assets, and live bw-op SSE frames o
                     http.WorkerLane.None,
                     http.PipeLane.None,
                     http.SseHub.Memory(http.SseHubConfig {}),
-                    BoardHttpExchange(shared, .None),
+                    BoardHttpExchange(shared, .None, ""),
                 } {
                     let (srv, handle) = http.BoundServer.bind(http.ServerConfig {
                         addr: http.LOOPBACK,
@@ -1029,6 +1029,14 @@ test "private Unix bridge serves verified phone and closes after membership remo
                 if data.to_str()?.contains("event: bw-op") { break }
             }
             assert data.to_str()?.contains("event: bw-op")
+            publish_sse_frames(shared, [("phone-tab", "next", "after-registration")])
+            let until = std.sys.Clock.now() + 1000000000u64
+            while std.sys.Clock.now() < until {
+                tail_turn(mut sockets, shared, cfg, start + 80)
+                if std.sys.Net.readable(stream)? > 0 { let _ = std.sys.Net.recv(stream, mut data)? }
+                if data.to_str()?.contains("after-registration") { break }
+            }
+            assert data.to_str()?.contains("after-registration")
             std.sync.Shared.with_mutex(shared, { mut st =>
                 let _ = cohors_peers.remove(mut st.store, "phone")?
             })

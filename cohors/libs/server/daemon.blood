@@ -110,6 +110,7 @@ pub fn init_server_state(
         port: bound_port,
         sse_by_sid: Map.new(),
         sid_by_conn: Map.new(),
+        tail_streams: Map.new(),
         require_ticket_cookie: false,
         collection_gap_warning: .None,
         shutdown_requested: false,
@@ -179,7 +180,7 @@ priv fn handle_desktop_event(
                     }
                 })
                 if !frames.is_empty() {
-                    publish_sse_frames(frames)
+                    publish_sse_frames(shared, frames)
                 }
             } else {
                 // Ticketed inbox navigation (`cohors open <url>`).
@@ -270,7 +271,10 @@ priv fn run_daemon_tick(
             if current == .Some(t.address.clone()) {
                 tail_turn(mut t, shared, cfg, now_ms)
                 retained.push_linear(move t)
-            } else { close_tail(move t) }
+            } else {
+                std.sync.Shared.with_mutex(shared, { mut st => st.tail_streams = Map.new() })
+                close_tail(move t)
+            }
         })
         if retained.len() == 0 && current is .Some(ip) && cohors_peers.bindable(ip) {
             let port = std.sync.Shared.with_mutex(shared, { st => st.port })
@@ -343,7 +347,7 @@ priv fn run_daemon_tick(
                 }
             })
             if !frames.is_empty() {
-                publish_sse_frames(frames)
+                publish_sse_frames(shared, frames)
             }
         }
     }
@@ -391,7 +395,7 @@ priv fn run_daemon_tick(
             }
         })
         if !frames.is_empty() {
-            publish_sse_frames(frames)
+            publish_sse_frames(shared, frames)
         }
     }
 
@@ -448,7 +452,7 @@ priv fn run_daemon_tick(
             }
         }
         if !frames.is_empty() {
-            publish_sse_frames(frames)
+            publish_sse_frames(shared, frames)
         }
     }
 
@@ -495,7 +499,7 @@ priv fn run_daemon_tick(
                     }
                 })
                 if !frames.is_empty() {
-                    publish_sse_frames(frames)
+                    publish_sse_frames(shared, frames)
                 }
             }
         }
@@ -656,7 +660,7 @@ priv fn run_daemon_inner(cfg: DaemonConfig) -> u8
             http.PipeLane.None,
             http.SseHub.Memory(http.SseHubConfig {}),
             DaemonTicker(shared, sched_box, cfg),
-            BoardHttpExchange(shared, .None),
+            BoardHttpExchange(shared, .None, ""),
         } {
             let (srv, handle) = http.BoundServer.bind(server_cfg)?
             defer http.ServerHandle.release(move handle)
@@ -784,7 +788,7 @@ priv fn run_daemon_with_ready_inner(
             http.PipeLane.None,
             http.SseHub.Memory(http.SseHubConfig {}),
             DaemonTicker(shared, sched_box, cfg),
-            BoardHttpExchange(shared, .None),
+            BoardHttpExchange(shared, .None, ""),
         } {
             let (srv, handle) = http.BoundServer.bind(server_cfg)?
             defer http.ServerHandle.release(move handle)

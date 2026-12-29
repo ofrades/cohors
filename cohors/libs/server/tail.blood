@@ -1,5 +1,12 @@
 namespace cohors_server
 
+pub struct TailStream {
+    pub sid: str
+    pub conn: http.ConnId
+    pub pending: Vec<http.SseFrame> = []
+    pub overflow: bool = false
+}
+
 priv struct Backlog {
     bytes: std.bytes.Bytes
     offset: u64 = 0
@@ -26,6 +33,7 @@ priv fn pump(src: std.os.Fd, dst: std.os.Fd, mut buf: Backlog) -> str needs { st
 // One private, mode-0600 listener per admitted stream. A reactor can only
 // dispatch to its captured principal, including subsequent keep-alive requests.
 priv linear struct Bridge {
+    key: str
     external: std.os.Fd
     internal: std.os.Fd
     listener: std.os.Fd
@@ -61,7 +69,7 @@ priv fn bridge(move external: std.os.Fd, path: str, ip: str, principal: cohors_b
     std.sys.Net.set_nonblocking(internal, true)?
     let reactor = http.Reactor.open(http.Config { queue_at_cap: true, idle_ms: 15000, read_progress_ms: 5000, write_ms: 10000 },
         listener.borrow().raw_fd(), 1)?
-    Bridge { external: move external, internal: move internal, listener: move listener, reactor,
+    Bridge { key: path.clone(), external: move external, internal: move internal, listener: move listener, reactor,
         session: http.ExchangeSession.new(), principal: principal.clone(), ip: ip.clone(), recheck: now + 2000,
         inbound: Backlog { bytes: std.bytes.Bytes.new() }, outbound: Backlog { bytes: std.bytes.Bytes.new() } }
 }
@@ -149,16 +157,31 @@ priv fn tail_turn(mut sockets: TailSockets, shared: std.sync.Shared<std.sync.Mut
         if now >= b.recheck {
             let node = cohors_peers.TailIdentity.lookup(b.ip) ?? ""
             if node != b.principal.node_id || board_principal(shared, node).is_none() {
+                std.sync.Shared.with_mutex(shared, { mut st => let _ = st.tail_streams.remove(b.key) })
                 b.close()
                 return ()
             }
             b.recheck = now + 2000
         }
         let principal = b.principal.clone()
-        let live = provide { http.SseHub.MemoryWithKey(std.sync.Shared.with_mutex(shared, { st => st.store.sip_key() }), http.SseHubConfig {}), http.WorkerLane.None, http.PipeLane.None, BoardHttpExchange(shared, .Some(principal)) } {
+        let live = provide { http.SseHub.MemoryWithKey(std.sync.Shared.with_mutex(shared, { st => st.store.sip_key() }), http.SseHubConfig {}), http.WorkerLane.None, http.PipeLane.None, BoardHttpExchange(shared, .Some(principal), b.key) } {
             drive(mut b, now)
         }
-        if live.is_empty() { kept.push_linear(move b) } else { sockets.failure = live
+        let sent = std.sync.Shared.with_mutex(shared, { mut st =>
+            let .Some(stream) = st.tail_streams.remove(b.key) else { return true }
+            if stream.overflow || !live.is_empty() { return false }
+            let transport = http.SocketTransport { listener: b.listener.borrow().raw_fd() }
+            for frame in stream.pending {
+                match b.reactor.push_sse_sockets(transport, stream.conn, frame.event, frame.id, frame.data, now) {
+                    .Sent | .Queued => ()
+                    _ => return false
+                }
+            }
+            stream.pending.clear()
+            st.tail_streams.insert(b.key.clone(), stream)
+            true
+        })
+        if live.is_empty() && sent { kept.push_linear(move b) } else { sockets.failure = live
             b.close() }
     })
     std.Vec.drain_with(move kept, { move b => sockets.bridges.push_linear(move b) })

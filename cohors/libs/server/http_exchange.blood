@@ -27,6 +27,7 @@ pub linear struct ServerState {
     /// Tracks active SSE `ConnId`s per `sid` so revocation can unsubscribe them immediately.
     pub sse_by_sid: Map<str, Vec<http.ConnId>>
     /// Tracks which `sid` a `ConnId` is bound to for `on_close` cleanup.
+    pub tail_streams: Map<str, TailStream>
     pub sid_by_conn: Map<u64, str>
     /// If `true`, loopback requests without a session cookie require a redeemed ticket cookie.
     /// Defaults to `false` for direct loopback convenience; `cohors open` always mints a ticket.
@@ -47,7 +48,21 @@ pub fn ServerState.close(move s: ServerState) needs { std.sys.Fs } {
 }
 
 /// Publishes `(sid, event_id, b64_bwop)` frames to `http.SseHub` OUTSIDE the `ServerState` mutex.
-pub fn publish_sse_frames(frames: Vec<(str, str, str)>) needs { http.SseHub } {
+pub fn publish_sse_frames(shared: view std.sync.Shared<std.sync.Mutex<ServerState>>, frames: Vec<(str, str, str)>) needs { http.SseHub } {
+    std.sync.Shared.with_mutex(shared, { mut st =>
+        let keys = st.tail_streams.keys_view().to_vec()
+        for key in keys {
+            let .Some(stream) = st.tail_streams.remove(key) else { continue }
+            for frame in frames {
+                let (sid, id, data) = frame
+                if sid != stream.sid { continue }
+                if stream.pending.len() >= 16 { stream.overflow = true
+                    break }
+                stream.pending.push(http.SseFrame { event: "bw-op", id: id.clone(), data: data.clone() })
+            }
+            st.tail_streams.insert(key.clone(), stream)
+        }
+    })
     for i in 0..frames.len() {
         let .Some((sid, ev_id, b64)) = frames.get_cloned(i) else { continue }
         let topic = "sid:$sid"
@@ -317,6 +332,7 @@ const ROUTE_API_PROJECTS_CREATE: u32 = 28u32
 pub layer BoardHttpExchange(
     shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
     pinned_principal: Option<cohors_board_web.Principal>,
+    bridge_key: str,
 ): http.Exchange
     needs { http.SseHub, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, cohors_dux.T3Client }
 {
@@ -479,7 +495,9 @@ pub layer BoardHttpExchange(
                         .Ok(f) => f
                         .Err(e) => return .Err(e)
                     }
-                    if frame is .Some {
+                    if frame is .Some && pinned_principal.is_some() {
+                        st.tail_streams.insert(bridge_key.clone(), TailStream { sid: sid.clone(), conn: meta.conn_id })
+                    } else if frame is .Some {
                         // Track conn_id -> sid for revocation eviction and on_close cleanup.
                         let list = st.sse_by_sid.remove(sid.clone()) ?? []
                         list.push(meta.conn_id)
@@ -538,7 +556,7 @@ pub layer BoardHttpExchange(
                 })
             return match res {
                 .Ok(act) => {
-                    publish_sse_frames(act.frames)
+                    publish_sse_frames(shared, act.frames)
                     .Reply(json_response(200u16, std.json.encode(OkResponse { ok: true })))
                 }
                 .Err(e) => .Reply(cohors_error_response(e))
@@ -685,7 +703,7 @@ pub layer BoardHttpExchange(
                 })
             return match res {
                 .Ok((j, frames)) => {
-                    publish_sse_frames(frames)
+                    publish_sse_frames(shared, frames)
                     .Reply(json_response(201u16, j))
                 }
                 .Err(e) => .Reply(cohors_error_response(e))
@@ -757,7 +775,7 @@ pub layer BoardHttpExchange(
                 })
             return match res {
                 .Ok((j, frames)) => {
-                    publish_sse_frames(frames)
+                    publish_sse_frames(shared, frames)
                     .Reply(json_response(200u16, j))
                 }
                 .Err(e) => .Reply(cohors_error_response(e))
@@ -810,7 +828,7 @@ pub layer BoardHttpExchange(
                 })
             return match res {
                 .Ok((j, frames)) => {
-                    publish_sse_frames(frames)
+                    publish_sse_frames(shared, frames)
                     .Reply(json_response(201u16, j))
                 }
                 .Err(e) => .Reply(cohors_error_response(e))
@@ -861,7 +879,7 @@ pub layer BoardHttpExchange(
                 })
             return match res {
                 .Ok((j, frames)) => {
-                    publish_sse_frames(frames)
+                    publish_sse_frames(shared, frames)
                     .Reply(json_response(201u16, j))
                 }
                 .Err(e) => .Reply(cohors_error_response(e))
@@ -958,7 +976,7 @@ pub layer BoardHttpExchange(
                 })
             return match res {
                 .Ok((code, j, frames)) => {
-                    publish_sse_frames(frames)
+                    publish_sse_frames(shared, frames)
                     .Reply(json_response(code, j))
                 }
                 .Err(e) => .Reply(cohors_error_response(e))
@@ -1017,7 +1035,7 @@ pub layer BoardHttpExchange(
                 })
             return match res {
                 .Ok((j, frames)) => {
-                    publish_sse_frames(frames)
+                    publish_sse_frames(shared, frames)
                     .Reply(json_response(202u16, j))
                 }
                 .Err(e) => .Reply(cohors_error_response(e))
@@ -1069,7 +1087,7 @@ pub layer BoardHttpExchange(
                 })
             return match res {
                 .Ok((j, frames)) => {
-                    publish_sse_frames(frames)
+                    publish_sse_frames(shared, frames)
                     .Reply(json_response(200u16, j))
                 }
                 .Err(e) => .Reply(cohors_error_response(e))
@@ -1126,7 +1144,7 @@ pub layer BoardHttpExchange(
                 })
             return match res {
                 .Ok((j, frames)) => {
-                    publish_sse_frames(frames)
+                    publish_sse_frames(shared, frames)
                     .Reply(json_response(200u16, j))
                 }
                 .Err(e) => .Reply(cohors_error_response(e))
@@ -1192,7 +1210,7 @@ pub layer BoardHttpExchange(
                 })
             return match res {
                 .Ok((j, frames)) => {
-                    publish_sse_frames(frames)
+                    publish_sse_frames(shared, frames)
                     .Reply(json_response(201u16, j))
                 }
                 .Err(e) => .Reply(cohors_error_response(e))
@@ -1203,6 +1221,7 @@ pub layer BoardHttpExchange(
     }
 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        if pinned_principal.is_some() { return }
         let key = conn_key(meta.conn_id)
         std.sync.Shared.with_mutex(shared, { mut st =>
             if st.sid_by_conn.remove(key) is .Some(sid) {

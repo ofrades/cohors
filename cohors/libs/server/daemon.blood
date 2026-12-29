@@ -120,6 +120,7 @@ pub fn init_server_state(
 // --- Periodic tick scheduler ---
 
 priv linear struct TickSchedule {
+    tail: Vec<TailSockets>
     ipc: IpcServer
     last_peer_ms: u64
     last_sync_epoch: u64
@@ -208,7 +209,7 @@ priv fn handle_desktop_event(
 }
 
 priv fn run_daemon_tick(
-    shared: view std.sync.Shared<std.sync.Mutex<ServerState>>,
+    shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
     mut sched: TickSchedule,
     cfg: DaemonConfig,
     now_ms: u64,
@@ -223,6 +224,7 @@ priv fn run_daemon_tick(
         std.sys.Net,
         std.sys.Process,
         http.SseHub,
+        std.os.Libc,
         cohors_peers.TailIdentity,
         cohors_peers.PeerManager,
         cohors_notify.DesktopNotifier,
@@ -254,6 +256,30 @@ priv fn run_daemon_tick(
     })
     if should_stop {
         return .Stop
+    }
+
+    if cfg.tailscale {
+        let old = std.mem.replace(mut sched.tail, Vec.new_linear())
+        let retained: Vec<TailSockets> = Vec.new_linear()
+        let current: Option<str> = if now_ms >= sched.last_peer_ms + PEER_SYNC_INTERVAL_MS || sched.last_peer_ms == 0 {
+            let status = cohors_peers.TailIdentity.status()
+            if status.online { status.ipv4 } else { .None }
+        } else { sched.last_tail_ip.clone() }
+        std.Vec.drain_with(move old, { move t =>
+            if current == .Some(t.address.clone()) {
+                tail_turn(mut t, shared, cfg, now_ms)
+                retained.push_linear(move t)
+            } else { close_tail(move t) }
+        })
+        if retained.len() == 0 && current is .Some(ip) && cohors_peers.tail_ip(ip) {
+            let port = std.sync.Shared.with_mutex(shared, { st => st.port })
+            let bound: Option<TailSockets> = try bind_tail(ip, port, cfg.peer_port)
+            match move bound {
+                .Some(t) => retained.push_linear(move t)
+                .None => ()
+            }
+        }
+        std.Vec.drain_with(move retained, { move t => sched.tail.push_linear(move t) })
     }
 
     // 4. Every 2s or on commit: cohors_peers.TailIdentity discovery + cohors_peers.PeerManager tick.
@@ -523,6 +549,7 @@ priv layer DaemonTicker(
         std.sys.Net,
         std.sys.Process,
         http.SseHub,
+        std.os.Libc,
         cohors_peers.TailIdentity,
         cohors_peers.PeerManager,
         cohors_notify.DesktopNotifier,
@@ -562,6 +589,7 @@ priv fn update_bound_port(
 priv fn run_daemon_inner(cfg: DaemonConfig) -> u8
     needs {
         std.sys.Host,
+        std.os.Libc,
         cohors_peers.TailIdentity,
         cohors_peers.PeerManager,
         cohors_notify.DesktopNotifier,
@@ -581,6 +609,7 @@ priv fn run_daemon_inner(cfg: DaemonConfig) -> u8
     let ipc = IpcServer.bind(ctl_sock)?
     let now_ms = std.sys.Clock.now() / 1_000_000u64
     let sched = TickSchedule {
+        tail: Vec.new_linear(),
         ipc: move ipc,
         last_peer_ms: now_ms,
         last_sync_epoch: 0u64,
@@ -595,7 +624,8 @@ priv fn run_daemon_inner(cfg: DaemonConfig) -> u8
     }
     let sched_box = std.sync.Shared.new_mutex(move sched)
     defer std.sync.Shared.release_mutex_with(move sched_box, { move sc =>
-        let TickSchedule { ipc, .. } = move sc
+        let TickSchedule { ipc, tail, .. } = move sc
+        std.Vec.drain_with(move tail, { move t => close_tail(move t) })
         ipc.close()
     })
 
@@ -665,6 +695,7 @@ priv fn run_daemon_inner(cfg: DaemonConfig) -> u8
 pub fn run_daemon(cfg: DaemonConfig) -> u8
     needs {
         std.sys.Host,
+        std.os.Libc,
         cohors_peers.TailIdentity,
         cohors_peers.PeerManager,
         cohors_notify.DesktopNotifier,
@@ -697,6 +728,7 @@ priv fn run_daemon_with_ready_inner(
         std.sys.Poll,
         std.sys.Net,
         std.sys.Process,
+        std.os.Libc,
         cohors_peers.TailIdentity,
         cohors_peers.PeerManager,
         cohors_notify.DesktopNotifier,
@@ -716,6 +748,7 @@ priv fn run_daemon_with_ready_inner(
     let ipc = IpcServer.bind(ctl_sock)?
     let now_ms = std.sys.Clock.now() / 1_000_000u64
     let sched = TickSchedule {
+        tail: Vec.new_linear(),
         ipc: move ipc,
         last_peer_ms: now_ms,
         last_sync_epoch: 0u64,
@@ -730,7 +763,8 @@ priv fn run_daemon_with_ready_inner(
     }
     let sched_box = std.sync.Shared.new_mutex(move sched)
     defer std.sync.Shared.release_mutex_with(move sched_box, { move sc =>
-        let TickSchedule { ipc, .. } = move sc
+        let TickSchedule { ipc, tail, .. } = move sc
+        std.Vec.drain_with(move tail, { move t => close_tail(move t) })
         ipc.close()
     })
 
@@ -801,6 +835,7 @@ pub fn run_daemon_with_ready(
         std.sys.Poll,
         std.sys.Net,
         std.sys.Process,
+        std.os.Libc,
         cohors_peers.TailIdentity,
         cohors_peers.PeerManager,
         cohors_notify.DesktopNotifier,

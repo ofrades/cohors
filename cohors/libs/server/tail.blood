@@ -1,0 +1,176 @@
+namespace cohors_server
+
+priv struct Backlog {
+    bytes: std.bytes.Bytes
+    offset: u64 = 0
+}
+
+priv fn pump(src: std.os.Fd, dst: std.os.Fd, mut buf: Backlog) -> str needs { std.sys.Net } {
+    if buf.offset == buf.bytes.len() {
+        buf.bytes.clear()
+        buf.offset = 0
+        match try std.sys.Net.recv_upto(src, mut buf.bytes, 65536) {
+            .Ok(n) => if n == 0 { return "EOF" }
+            .Err(e) => return if is_would_block_io(e) || is_interrupted_io(e) { "" } else { "recv ${e.kind}" }
+        }
+    }
+    match try std.sys.Net.send_from(dst, buf.bytes, buf.offset) {
+        .Ok(n) => {
+            buf.offset += n
+            if n > 0 { "" } else { "write EOF" }
+        }
+        .Err(e) => if is_would_block_io(e) || is_interrupted_io(e) { "" } else { "send ${e.kind}" }
+    }
+}
+
+// One private, mode-0600 listener per admitted stream. A reactor can only
+// dispatch to its captured principal, including subsequent keep-alive requests.
+priv linear struct Bridge {
+    external: std.os.Fd
+    internal: std.os.Fd
+    listener: std.os.Fd
+    reactor: http.Reactor
+    session: http.ExchangeSession
+    principal: cohors_board_web.Principal
+    ip: str
+    recheck: u64
+    inbound: Backlog
+    outbound: Backlog
+}
+
+priv fn Bridge.close(move b: Bridge) needs { std.sys.Net, std.sys.Poll } {
+    let Bridge { external, internal, listener, reactor, session, .. } = move b
+    provide { http.PipeLane.None } { reactor.release_pipe_lane() }
+    reactor.close_sockets(http.SocketTransport { listener: listener.borrow().raw_fd() })
+    http.ExchangeSession.close(move session)
+    std.sys.Net.close_quiet(move internal)
+    std.sys.Net.close_quiet(move external)
+    std.sys.Net.close_quiet(move listener)
+}
+
+priv fn bridge(move external: std.os.Fd, path: str, ip: str, principal: cohors_board_web.Principal, now: u64) -> Bridge
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll } fails { std.sys.IoError } {
+    errdefer std.sys.Net.close_quiet(move external)
+    std.sys.Net.set_nonblocking(external, true)?
+    let listener = std.sys.Unix.listen_with_mode(path, 1, 384u32)?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let internal = std.sys.Unix.connect(path)?
+    errdefer std.sys.Net.close_quiet(move internal)
+    std.sys.Fs.remove(path)?
+    std.sys.Net.set_nonblocking(internal, true)?
+    let reactor = http.Reactor.open(http.Config { queue_at_cap: true, idle_ms: 15000, read_progress_ms: 5000, write_ms: 10000 },
+        listener.borrow().raw_fd(), 1)?
+    Bridge { external: move external, internal: move internal, listener: move listener, reactor,
+        session: http.ExchangeSession.new(), principal: principal.clone(), ip: ip.clone(), recheck: now + 2000,
+        inbound: Backlog { bytes: std.bytes.Bytes.new() }, outbound: Backlog { bytes: std.bytes.Bytes.new() } }
+}
+
+priv fn drive(mut b: Bridge, now: u64) -> str
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net, http.Exchange, http.WorkerLane, http.PipeLane, http.SseHub } {
+    let first = pump(b.external, b.internal, mut b.inbound)
+    if !first.is_empty() { return "inbound $first" }
+    let .Ok(router) = try http.compile_exchange() else { return "router" }
+    let cache = http.DateCache.new()
+    let transport = http.SocketTransport { listener: b.listener.borrow().raw_fd() }
+    if (try b.reactor.wait_until(now, .Some(0))).is_err() { return "poll" }
+    if (try b.reactor.dispatch_exchange_sockets(transport, router, b.session, cache.now())).is_err() { return "dispatch" }
+    http.flush_sse_hub_sockets(mut b.reactor, transport, now)
+    pump(b.internal, b.external, mut b.outbound)
+}
+
+priv linear struct TailSockets {
+    board: std.os.Fd
+    sync: std.os.Fd
+    address: str
+    bridges: Vec<Bridge>
+    failure: str = ""
+}
+
+priv fn bind_tail(address: str, port: u16, peer_port: u16) -> TailSockets
+    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let ip = std.sys.Ipv4Addr.parse(address)?
+    let board = std.sys.Net.listen(std.sys.SocketAddr.v4(ip, port), std.sys.ListenOptions { backlog: 16 })?
+    errdefer std.sys.Net.close_quiet(move board)
+    let sync = std.sys.Net.listen(std.sys.SocketAddr.v4(ip, peer_port), std.sys.ListenOptions { backlog: 8 })?
+    errdefer std.sys.Net.close_quiet(move sync)
+    std.sys.Net.set_nonblocking(board, true)?
+    std.sys.Net.set_nonblocking(sync, true)?
+    TailSockets { board: move board, sync: move sync, address: address.clone(), bridges: Vec.new_linear() }
+}
+
+priv fn close_tail(move sockets: TailSockets) needs { std.sys.Net, std.sys.Poll } {
+    let TailSockets { board, sync, bridges, .. } = move sockets
+    std.sys.Net.close_quiet(move board)
+    std.sys.Net.close_quiet(move sync)
+    std.Vec.drain_with(move bridges, { move b => b.close() })
+}
+
+priv fn board_principal(shared: view std.sync.Shared<std.sync.Mutex<ServerState>>, node: str)
+    -> Option<cohors_board_web.Principal> needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex(shared, { mut st =>
+        let .Ok(doc) = try cohors_peers.membership(mut st.store) else { return .None }
+        if !cohors_peers.admit(doc, st.local_node_id, st.local_user_id, true) { return .None }
+        for m in doc.members {
+            if m.node_id == node && m.user_id == st.local_user_id && m.revoked.is_none() {
+                return .Some(cohors_board_web.Principal { node_id: node.clone(), user_id: m.user_id.clone(),
+                    role: m.role.clone(), is_owner: true })
+            }
+        }
+        .None
+    })
+}
+
+priv fn tail_turn(mut sockets: TailSockets, shared: std.sync.Shared<std.sync.Mutex<ServerState>>, cfg: DaemonConfig, now: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Env,
+        std.os.Libc, cohors_peers.TailIdentity, http.SseHub, cohors_dux.T3Client } {
+    if sockets.bridges.len() < 16 {
+        let accepted = try std.sys.Net.accept_nonblocking(sockets.board)
+        match move accepted {
+            .Err(_) => ()
+            .Ok(fd) => {
+                let ip = cohors_peers.kernel_ip(fd) ?? ""
+                let node = cohors_peers.TailIdentity.lookup(ip) ?? ""
+                let token = cohors_replica.generate_origin() ?? ""
+                if board_principal(shared, node) is .Some(p) && !token.is_empty() {
+                    let result = try bridge(move fd, "${cfg.runtime_dir}/$token", ip, p, now)
+                    match move result {
+                        .Ok(b) => sockets.bridges.push_linear(move b)
+                        .Err(err) => sockets.failure = "bridge: ${err.kind}"
+                    }
+                } else { sockets.failure = "admission rejected"
+                    std.sys.Net.close_quiet(move fd) }
+            }
+        }
+    }
+    let old = std.mem.replace(mut sockets.bridges, Vec.new_linear())
+    let kept: Vec<Bridge> = Vec.new_linear()
+    std.Vec.drain_with(move old, { move b =>
+        if now >= b.recheck {
+            let node = cohors_peers.TailIdentity.lookup(b.ip) ?? ""
+            if node != b.principal.node_id || board_principal(shared, node).is_none() {
+                b.close()
+                return ()
+            }
+            b.recheck = now + 2000
+        }
+        let principal = b.principal.clone()
+        let live = provide { http.SseHub.MemoryWithKey(std.sync.Shared.with_mutex(shared, { st => st.store.sip_key() }), http.SseHubConfig {}), http.WorkerLane.None, http.PipeLane.None, BoardHttpExchange(shared, .Some(principal)) } {
+            drive(mut b, now)
+        }
+        if live.is_empty() { kept.push_linear(move b) } else { sockets.failure = live
+            b.close() }
+    })
+    std.Vec.drain_with(move kept, { move b => sockets.bridges.push_linear(move b) })
+    let acc = try std.sys.Net.accept_nonblocking(sockets.sync)
+    match move acc {
+        .Err(_) => ()
+        .Ok(fd) => {
+            defer std.sys.Net.close_quiet(move fd)
+            std.sync.Shared.with_mutex(shared, { mut st =>
+                let served: Option<()> = try cohors_peers.serve_accepted(mut st.store, fd)
+                if served.is_some() { st.commit_epoch += 1 }
+            })
+        }
+    }
+}

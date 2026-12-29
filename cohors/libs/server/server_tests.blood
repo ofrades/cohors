@@ -126,6 +126,12 @@ priv fn raw_tcp_http_get(port: u16, target: str) -> str needs { std.sys.Net } {
     }
 }
 
+priv fn page_sid(html: str) -> str {
+    let parts = html.split("/events?sid=")
+    let .Some(rest) = parts.get_cloned(1) else { return "" }
+    rest.split("'").get_cloned(0) ?? ""
+}
+
 /// Connects to `/events?sid=...` on an ephemeral loopback port and reads until `needle` appears
 /// or `max_wait_ms` elapses (closing the socket cleanly).
 priv fn read_sse_until(port: u16, sid: str, needle: str, max_wait_ms: u64) -> str
@@ -195,6 +201,8 @@ test "SSR, static asset allowlist, ticket auth, and /api/* JSON routes work end-
             let r_root = http.call_exchange(http.TestReq.get("/?sid=tab1").header("Host", host))
             assert r_root.status == 200u16
             let html = res_body_str(r_root)
+            let sid = page_sid(html)
+            assert !sid.is_empty() && sid != "tab1"
             assert html.contains("/assets/base.css")
             assert html.contains("/assets/blood-dom.min.js")
             assert html.contains("data-bw-theme")
@@ -272,11 +280,11 @@ test "SSR, static asset allowlist, ticket auth, and /api/* JSON routes work end-
             assert res_body_str(r_stat).contains("in_progress")
 
             // Multipart attachment upload with verified per-tab CSRF token
-            let .Some(csrf) = std.sync.Shared.with_mutex(shared, { s => s.hub.session_csrf("tab1") }) else {
+            let .Some(csrf) = std.sync.Shared.with_mutex(shared, { s => s.hub.session_csrf(sid) }) else {
                 assert false
             }
             let boundary = "----CohorsTestBoundary123"
-            let mp_body = "--$boundary\r\nContent-Disposition: form-data; name=\"sid\"\r\n\r\ntab1\r\n--$boundary\r\nContent-Disposition: form-data; name=\"csrf_token\"\r\n\r\n$csrf\r\n--$boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"../../report.txt\"\r\nContent-Type: text/plain\r\n\r\nhello attachment\r\n--$boundary--\r\n"
+            let mp_body = "--$boundary\r\nContent-Disposition: form-data; name=\"sid\"\r\n\r\n$sid\r\n--$boundary\r\nContent-Disposition: form-data; name=\"csrf_token\"\r\n\r\n$csrf\r\n--$boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"../../report.txt\"\r\nContent-Type: text/plain\r\n\r\nhello attachment\r\n--$boundary--\r\n"
             let r_att = http.call_exchange(
                 http.TestReq.post("/api/task/ALP-1/attach")
                     .header("Host", host)
@@ -301,13 +309,14 @@ test "SSR, static asset allowlist, ticket auth, and /api/* JSON routes work end-
 
             // POST /event?sid=tab1 with valid CSRF token
             let .Some(tab_slot) = std.sync.Shared.with_mutex(shared, { s =>
-                s.hub.find_slot("tab1", cohors_board_web.UiMsg.SelectTab { tab: .Board })
+                s.hub.find_slot(sid, cohors_board_web.UiMsg.SelectTab { tab: .Board })
             }) else {
                 assert false
             }
-            let ev_body = "{\"slot\":${tab_slot},\"kind\":0,\"value\":\"\"}"
+            let revision = std.sync.Shared.with_mutex(shared, { s => s.hub.session_revision(sid) })
+            let ev_body = "{\"revision\":$revision,\"slot\":${tab_slot},\"kind\":0,\"value\":\"\"}"
             let r_ev = http.call_exchange(
-                post_req("/event?sid=tab1", host, origin, ev_body)
+                post_req("/event?sid=$sid", host, origin, ev_body)
                     .header("X-Cohors-Csrf", csrf)
             )
             assert r_ev.status == 200u16
@@ -808,7 +817,7 @@ test "ephemeral-port BoundServer serves SSR, assets, and live bw-op SSE frames o
                     defer http.ServerHandle.release(move h_stop)
                     let page = raw_tcp_http_get(port, "/?sid=tcp-tab")
                     let js = raw_tcp_http_get(port, "/assets/blood-dom.min.js")
-                    let sse = read_sse_until(port, "tcp-tab", "event: bw-op", 2_000u64)
+                    let sse = read_sse_until(port, page_sid(page), "event: bw-op", 2_000u64)
                     h_stop.shutdown()
                     port > 0u16 && port != 4680u16 && page.contains("200 OK") && js.contains("connectLive") && sse.contains("event: bw-op")
                 } catch {
@@ -1014,10 +1023,11 @@ test "private Unix bridge serves verified phone and closes after membership remo
             let response = rx.to_str()?
             if !response.contains("200 OK") { std.sys.Stdio.eprintln(response) }
             assert response.contains("200 OK")
+            let sid = page_sid(response)
             let stream = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
             defer std.sys.Net.close_quiet(move stream)
             std.sys.Net.set_nonblocking(stream, true)?
-            std.sys.Net.send(stream, "GET /events?sid=phone-tab HTTP/1.1\r\nHost: 100.64.0.1:$port\r\nAccept: text/event-stream\r\n\r\n")?
+            std.sys.Net.send(stream, "GET /events?sid=$sid HTTP/1.1\r\nHost: 100.64.0.1:$port\r\nAccept: text/event-stream\r\n\r\n")?
             for i in 0..6 { tail_turn(mut sockets, shared, cfg, start + 30 + i) }
             assert sockets.bridges.len() == 1
             assert std.sys.Net.readable(stream)? > 0
@@ -1029,7 +1039,7 @@ test "private Unix bridge serves verified phone and closes after membership remo
                 if data.to_str()?.contains("event: bw-op") { break }
             }
             assert data.to_str()?.contains("event: bw-op")
-            publish_sse_frames(shared, [("phone-tab", "next", "after-registration")])
+            publish_sse_frames(shared, [(sid, "next", "after-registration")])
             let until = std.sys.Clock.now() + 1000000000u64
             while std.sys.Clock.now() < until {
                 tail_turn(mut sockets, shared, cfg, start + 80)

@@ -24,16 +24,31 @@ async function test(browser) {
   const button = name => page.getByRole('button', {name});
   const observer = await browser.newPage();
   await observer.goto(process.env.BOARD_URL);
-  await page.goto(process.env.BOARD_URL);
+  await page.goto(process.env.BOARD_URL + '/?sid=caller-selected');
   await page.waitForFunction(() => window.bound);
   await button(/^Board/).click();
   await page.getByRole('searchbox').waitFor();
   assert.equal(posts[0].status(), 200);
   const request = posts[0].request();
   assert.ok(request.headers()['x-cohors-csrf']);
+  assert.notEqual(new URL(request.url()).searchParams.get('sid'), 'caller-selected');
+  const theme = () => page.evaluate(() => getComputedStyle(document.documentElement).colorScheme);
+  const initialTheme = await theme();
+  await button('Toggle light and dark theme').click();
+  assert.notEqual(await theme(), initialTheme);
+  await button('Toggle light and dark theme').click();
+  assert.equal(await theme(), initialTheme);
   await button(/Fixture/).click();
   await page.getByRole('heading', {name:'Fixture'}).waitFor();
   const issue = button(/FIX-1.*Review fixture/);
+  const summary = page.locator('.issue-group summary').first();
+  await summary.click();
+  assert.equal(await issue.isVisible(), false);
+  await summary.click();
+  await button(/Move FIX-1 to In progress/).click();
+  await page.locator('.cohors-banner-error').filter({hasText:'Spec'}).waitFor();
+  await button('Dismiss').click();
+  await page.locator('.cohors-banner-error').waitFor({state:'hidden'});
   const search = page.getByRole('searchbox');
   await search.fill('absent');
   await issue.waitFor({state:'hidden'});
@@ -52,6 +67,11 @@ async function test(browser) {
     (await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body})).status,
     [request.url(), request.postData()]);
   assert.equal(status, 403);
+  const stale = await page.evaluate(async ([url, body]) =>
+    (await fetch(url, {method:'POST', headers:{'Content-Type':'application/json',
+      'X-Cohors-CSRF':document.querySelector('#app').dataset.csrf}, body})).status,
+    [request.url(), request.postData()]);
+  assert.equal(stale, 400);
   await observer.getByText('Updated fixture', {exact:true}).first().waitFor({timeout:6000});
   const reconnect = await page.evaluate(async () => {
     const response = await fetch(window.boardStream.url, {signal:AbortSignal.timeout(6000), headers:{'Last-Event-ID':'2'}});

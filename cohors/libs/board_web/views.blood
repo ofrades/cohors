@@ -9,6 +9,7 @@ namespace cohors_board_web
 pub fn draw_app(s: TabState, mut v: web.View<UiMsg>) {
     v.div { v =>
         v.class("cohors-app")
+        v.data("revision", "${s.rev}")
         v.data("serving-node", s.serving_node_id)
         v.data("principal-node", s.principal.node_id)
         draw_topbar(s, mut v)

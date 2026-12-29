@@ -19,7 +19,7 @@
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --bg: #090a0f;
-  color-scheme: dark;
+    color-scheme: dark;
     --fg: #eceff4;
     --muted: #9aa3b2;
     --surface: #101118;
@@ -405,6 +405,7 @@ summary .status-dot { margin: 0 10px; }
 .issue-title { flex: 1 0 30%; font-weight: 500; }
 .issue-key { width: 90px; font-size: 13px; font-variant-numeric: tabular-nums; }
 .issue small { white-space: nowrap; }
+.issue [data-priority="none"] { display: none; }
 .issue-label, .issue [data-priority] { padding: 1px 8px; border: 1px solid var(--border); border-radius: 16px; max-width: 140px; }
 .issue [data-priority="urgent"], .issue [data-priority="high"] { color: var(--warn-fg); background: var(--warn-bg); }
 .advance { color: var(--muted); font-size: 17px; }

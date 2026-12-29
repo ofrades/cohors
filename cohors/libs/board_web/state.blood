@@ -387,6 +387,11 @@ pub fn BoardUiHub.has_session(hub: BoardUiHub, sid: str) -> bool {
     hub.sessions.contains_str(sid)
 }
 
+pub fn BoardUiHub.session_revision(hub: BoardUiHub, sid: str) -> u64 {
+    let .Some(sess) = hub.sessions.get_view_str(sid) else { return 0u64 }
+    sess.live.state.rev
+}
+
 pub fn BoardUiHub.session_csrf(hub: BoardUiHub, sid: str) -> Option<str> {
     if hub.sessions.get_view_str(sid) is .Some(sess) {
         return .Some(sess.csrf_token.clone())
@@ -548,6 +553,7 @@ pub fn BoardUiHub.handle_event(
     slot: u32,
     kind: u8,
     value: str,
+    revision: Option<u64>,
 ) -> Result<UiActionResult, cohors_core.CohorsError>
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     try {
@@ -563,6 +569,12 @@ pub fn BoardUiHub.handle_event(
         hub.activity_seq += 1u64
         sess.last_active_seq = hub.activity_seq
 
+        if revision is .Some(expected) {
+            if expected != sess.live.state.rev {
+                hub.sessions.insert(sid.clone(), move sess)
+                fail cohors_core.CohorsError.invalid_input("stale board revision")
+            }
+        }
         let _ = kind
         let .Some((msg, _bound_kind)) = sess.live.rec.binding_at(slot) else {
             hub.sessions.insert(sid.clone(), move sess)
@@ -588,7 +600,18 @@ pub fn BoardUiHub.handle_event(
                 sess.live.state.rev += 1u64
                 let next_v = web.View.new<UiMsg>()
                 draw_app(sess.live.state, mut next_v)
-                let _ = sess.live.commit(move next_v)
+                let frame = sess.live.commit(move next_v)
+                // Browser submissions need the banner diff to keep drafts editable.
+                if revision is .Some {
+                    let frames: Vec<(str, str, str)> = []
+                    if parse_sse_bwop(frame) is .Some((ev_id, b64)) {
+                        frames.push((sid.clone(), ev_id, b64))
+                    }
+                    hub.sessions.insert(sid.clone(), move sess)
+                    return .Ok(UiActionResult {
+                        frames, mutated_store: false, resolve_outcome: .None, notice: .Some(err.text()),
+                    })
+                }
                 hub.sessions.insert(sid.clone(), move sess)
                 return .Err(err)
             }
@@ -1823,7 +1846,7 @@ pub fn parse_sse_bwop(raw_sse: str) -> Option<(str, str)> {
 priv fn render_document_shell(inner_html: str, sid: str, csrf: str) -> str {
     let safe_sid = escape_attr(sid)
     let safe_csrf = escape_attr(csrf)
-    "<!doctype html><html lang=\"en\" data-bw-theme-init><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Cohors Board</title><link rel=\"stylesheet\" href=\"/assets/base.css\"></head><body><div id=\"app\" data-csrf=\"$safe_csrf\">$inner_html</div><script type=\"module\">import{connectLive,initClientOps}from'/assets/blood-dom.min.js';initClientOps();connectLive('/events?sid=$safe_sid','/event?sid=$safe_sid',document.getElementById('app'));</script></body></html>"
+    "<!doctype html><html lang=\"en\" data-bw-theme-init><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Cohors Board</title><link rel=\"stylesheet\" href=\"/assets/base.css\"></head><body><div id=\"app\" data-csrf=\"$safe_csrf\">$inner_html</div><script type=\"module\">import{connectLive}from'/assets/blood-dom.min.js';connectLive('/events?sid=$safe_sid','/event?sid=$safe_sid',document.getElementById('app'));</script></body></html>"
 }
 
 priv fn escape_attr(raw: str) -> str {

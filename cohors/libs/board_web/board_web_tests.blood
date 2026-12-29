@@ -175,7 +175,7 @@ priv fn dispatch_msg(
     let .Some(slot) = hub.find_slot(sid, msg) else {
         return .Err(cohors_core.CohorsError.not_found("slot", "$msg"))
     }
-    hub.handle_event(mut store, principal, sid, slot, kind, value)
+    hub.handle_event(mut store, principal, sid, slot, kind, value, .None)
 }
 
 test "SSR renders theme hooks, responsive CSS tokens, sections, per-tab sid, and escapes HTML" {

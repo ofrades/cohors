@@ -180,6 +180,7 @@ priv fn resolve_principal(
 
 @derive(std.Json)
 priv struct UiEventBody {
+    revision: u64 = 0u64
     slot: u32 = 0u32
     kind: u8 = 0u8
     value: str = ""
@@ -451,21 +452,13 @@ pub layer BoardHttpExchange(
                 .Ok(s) => s
                 .Err(_) => "/"
             }
-            let requested_sid = query_param(req.query(), "sid") ?? ""
             let html_res: Result<str, cohors_core.CohorsError> = std.sync.Shared.with_mutex(shared, { mut st =>
                 let principal = match resolve_principal(mut st, req, pinned_principal, now_ms) {
                     .Ok(p) => p
                     .Err(e) => return .Err(e)
                 }
-                let sid = if requested_sid.is_empty() {
-                    match try cohors_board_web.BoardUiHub.mint_sid() {
-                        .Ok(s) => s
-                        .Err(e) => return .Err(e)
-                    }
-                } else {
-                    requested_sid.clone()
-                }
-                try st.hub.render_initial_page(mut st.store, principal, sid, route_str)
+                // Never let a URL select or replace another tab's session.
+                try st.hub.render_initial_page(mut st.store, principal, "", route_str)
             })
             return match html_res {
                 .Ok(html) => .Reply(
@@ -550,7 +543,7 @@ pub layer BoardHttpExchange(
                     if (try check_from_board_page(req, st.allowed_hosts, principal, st.hub, sid, csrf, true)) is .Err(e) {
                         return .Err(e)
                     }
-                    let out = st.hub.handle_event(mut st.store, principal, sid, parsed.slot, parsed.kind, parsed.value)
+                    let out = st.hub.handle_event(mut st.store, principal, sid, parsed.slot, parsed.kind, parsed.value, .Some(parsed.revision))
                     if out is .Ok(r) {
                         if r.mutated_store {
                             st.commit_epoch += 1u64

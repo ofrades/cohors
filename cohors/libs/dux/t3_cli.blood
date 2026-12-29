@@ -1,0 +1,423 @@
+namespace cohors_dux
+
+// `T3Client` service wrapping `t3 thread start|send|show|settle` with
+// `--worktree`, `--branch`, `--output-schema`, `--provider`, `--model`, `--option`,
+// plus `T3Client.Stub` for deterministic tests without spawning real LLM threads.
+
+/// Parameters for `T3Client.start_thread`.
+@derive(std.Json, Eq, Show)
+pub struct ThreadStartRequest {
+    pub project_path: str
+    pub title: str
+    pub brief: str
+    pub base_ref: Option<str> = .None
+    pub branch: Option<str> = .None
+    pub output_schema_path: Option<str> = .None
+    pub provider: Option<str> = .None
+    pub model: Option<str> = .None
+    pub options: Vec<cohors_domain.ModelOption> = []
+}
+
+/// Snapshot returned by `T3Client.show_thread`.
+@derive(std.Json, Eq, Show)
+pub struct ThreadShowResult {
+    pub thread_id: str
+    /// `"running"`, `"starting"`, `"working"`, `"idle"`, `"completed"`, `"failed"`, etc.
+    pub status: str
+    /// Structured JSON output submitted by the thread, if complete.
+    pub output_json: Option<str> = .None
+    /// Failure/error message if the thread failed.
+    pub error: Option<str> = .None
+}
+
+/// T3 thread control service (live local `t3` CLI or in-memory test stub).
+pub service T3Client {
+    fn start_thread(req: ThreadStartRequest) -> str fails { cohors_core.CohorsError }
+    fn send_message(thread_id: str, body: str, output_schema_path: Option<str>) fails { cohors_core.CohorsError }
+    fn show_thread(thread_id: str) -> ThreadShowResult fails { cohors_core.CohorsError }
+    fn settle_thread(thread_id: str) fails { cohors_core.CohorsError }
+    /// Looks up an existing thread by exact title in `project_path` to reconcile
+    /// an ambiguous crash right after `start_thread` before persisting `thread_id`.
+    fn find_thread_by_title(project_path: str, title: str) -> Option<str> fails { cohors_core.CohorsError }
+}
+
+/// True when `status` indicates the thread is still actively executing.
+pub fn is_thread_running(status: str) -> bool {
+    status == "running" || status == "starting" || status == "working" || status == "queued" || status == "preparing"
+}
+
+/// True when `status` indicates the thread terminated abnormally.
+pub fn is_thread_failed(status: str) -> bool {
+    status == "failed" || status == "interrupted" || status == "cancelled" || status == "canceled"
+}
+
+// --- JSON parsers for `t3 thread start|show|list --json` ---
+
+/// Extracts `threadId` / `id` / `thread.id` from `t3 thread start --json` output.
+pub fn extract_t3_thread_id(json_text: str) -> Option<str> {
+    let raw = std.bytes.of_str(json_text)
+    let c = std.json.Cursor.new(raw.view_of())
+    let direct = c.opt_str("threadId") ?? .None
+    if direct is .Some(id) && !id.is_empty() { return .Some(id) }
+    let alt = c.opt_str("id") ?? .None
+    if alt is .Some(id) && !id.is_empty() { return .Some(id) }
+    if (c.get_field("thread") ?? .None) is .Some(tc) {
+        let tid = tc.opt_str("threadId") ?? .None
+        if tid is .Some(id) && !id.is_empty() { return .Some(id) }
+        let tid2 = tc.opt_str("id") ?? .None
+        if tid2 is .Some(id) && !id.is_empty() { return .Some(id) }
+    }
+    .None
+}
+
+/// Parses `t3 thread show --json` output, checking nested `thread.status` and
+/// extracting structured output from `output` / `structuredOutput` / last assistant message.
+pub fn parse_t3_show_json(thread_id: str, json_text: str) -> ThreadShowResult {
+    let raw = std.bytes.of_str(json_text)
+    let c = std.json.Cursor.new(raw.view_of())
+    let status = c.str_or("status", "") ?? ""
+    let err_msg: Option<str> = c.opt_str("error") ?? .None
+    if (c.get_field("thread") ?? .None) is .Some(tc) {
+        let nested_st = tc.str_or("status", "") ?? ""
+        if !nested_st.is_empty() {
+            status = nested_st
+        }
+        if err_msg is .None {
+            err_msg = tc.opt_str("error") ?? .None
+        }
+    }
+    if status.is_empty() {
+        status = "idle"
+    }
+
+    // Check for explicit structured output string or last assistant message text.
+    let output_json: Option<str> = c.opt_str("outputJson") ?? .None
+    if output_json is .None {
+        if (c.get_field("messages") ?? .None) is .Some(mc) {
+            let cur = mc
+            let last_assistant: Option<str> = .None
+            loop {
+                match cur.next_elem() ?? .None {
+                    .Some(m) => {
+                        let role = m.str_or("role", "") ?? ""
+                        let txt = m.str_or("text", "") ?? ""
+                        if role == "assistant" && !txt.trim().is_empty() {
+                            last_assistant = .Some(txt)
+                        }
+                        continue
+                    }
+                    .None => break,
+                }
+            }
+            output_json = last_assistant
+        }
+    }
+
+    ThreadShowResult {
+        thread_id: thread_id.clone(),
+        status,
+        output_json,
+        error: err_msg,
+    }
+}
+
+// --- Live `t3` CLI layer ---
+
+priv fn find_t3_bin() -> str needs { std.sys.Env, std.sys.Fs } {
+    cohors_domain.find_t3_binary() ?? "t3"
+}
+
+priv fn run_t3_cmd(argv: Vec<str>) -> (i32, str, str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { cohors_core.CohorsError } {
+    let cmd = std.sys.command(find_t3_bin())
+    for a in argv {
+        std.sys.arg(mut cmd, a)
+    }
+    let out = try { std.sys.run_bytes(cmd, 4 * 1024 * 1024)? } catch { e =>
+        fail cohors_core.CohorsError.external("failed to run t3: $e")
+    }
+    let stdout = std.bytes.Bytes.from_vec(move out.stdout).to_str() ?? ""
+    let stderr = std.bytes.Bytes.from_vec(move out.stderr).to_str() ?? ""
+    let rc = match out.status {
+        .Code { code } => code.to_i32()
+        .Signal { number } => 0i32 - number.to_i32()
+        .Unknown => -1i32
+    }
+    (rc, stdout, stderr)
+}
+
+/// Live `T3Client` layer driving the local `t3` CLI.
+pub layer T3Client.Live: T3Client needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    fn start_thread(req: ThreadStartRequest) -> str fails { cohors_core.CohorsError } {
+        let argv: Vec<str> = ["thread", "start", "--title", req.title.clone()]
+        if req.base_ref is .Some(bref) {
+            argv.push("--worktree")
+            argv.push(bref.clone())
+        }
+        if req.branch is .Some(br) {
+            argv.push("--branch")
+            argv.push(br.clone())
+        }
+        if req.output_schema_path is .Some(sp) {
+            argv.push("--output-schema")
+            argv.push(sp.clone())
+        }
+        if req.provider is .Some(prov) {
+            argv.push("--provider")
+            argv.push(prov.clone())
+        }
+        if req.model is .Some(m) {
+            argv.push("--model")
+            argv.push(m.clone())
+        }
+        for opt in req.options {
+            argv.push("--option")
+            argv.push("${opt.id}=${opt.value}")
+        }
+        argv.push("--json")
+        argv.push(req.project_path.clone())
+        argv.push(req.brief.clone())
+
+        let (rc, stdout, stderr) = run_t3_cmd(argv)?
+        if rc != 0i32 {
+            fail cohors_core.CohorsError.external("t3 thread start failed (rc=$rc): $stderr $stdout")
+        }
+        let .Some(tid) = extract_t3_thread_id(stdout) else {
+            fail cohors_core.CohorsError.external("t3 thread start returned no thread id: $stdout")
+        }
+        tid
+    }
+
+    fn send_message(thread_id: str, body: str, output_schema_path: Option<str>) fails { cohors_core.CohorsError } {
+        let argv: Vec<str> = ["thread", "send", "--json"]
+        if output_schema_path is .Some(sp) {
+            argv.push("--output-schema")
+            argv.push(sp.clone())
+        }
+        argv.push(thread_id.clone())
+        argv.push(body.clone())
+        let (rc, stdout, stderr) = run_t3_cmd(argv)?
+        if rc != 0i32 {
+            fail cohors_core.CohorsError.external("t3 thread send failed (rc=$rc): $stderr $stdout")
+        }
+    }
+
+    fn show_thread(thread_id: str) -> ThreadShowResult fails { cohors_core.CohorsError } {
+        let (rc, stdout, stderr) = run_t3_cmd([
+            "thread", "show", "--messages", "20", "--json", thread_id.clone(),
+        ])?
+        if rc != 0i32 {
+            fail cohors_core.CohorsError.external("t3 thread show failed (rc=$rc): $stderr $stdout")
+        }
+        parse_t3_show_json(thread_id, stdout)
+    }
+
+    fn settle_thread(thread_id: str) fails { cohors_core.CohorsError } {
+        let (rc, stdout, stderr) = run_t3_cmd([
+            "thread", "settle", "--json", thread_id.clone(),
+        ])?
+        if rc != 0i32 {
+            fail cohors_core.CohorsError.external("t3 thread settle failed (rc=$rc): $stderr $stdout")
+        }
+    }
+
+    fn find_thread_by_title(project_path: str, title: str) -> Option<str> fails { cohors_core.CohorsError } {
+        let (rc, stdout, _stderr) = run_t3_cmd([
+            "thread", "list", "--json", project_path.clone(),
+        ])?
+        if rc != 0i32 {
+            return .None
+        }
+        let raw = std.bytes.of_str(stdout)
+        let c = std.json.Cursor.new(raw.view_of())
+        if (c.get_field("threads") ?? .None) is .Some(tc) {
+            let cur = tc
+            loop {
+                match cur.next_elem() ?? .None {
+                    .Some(item) => {
+                        let t = item.str_or("title", "") ?? ""
+                        if t == title {
+                            let id = item.opt_str("id") ?? (item.opt_str("threadId") ?? .None)
+                            if id is .Some(found) && !found.is_empty() {
+                                return .Some(found)
+                            }
+                        }
+                        continue
+                    }
+                    .None => break,
+                }
+            }
+        }
+        .None
+    }
+}
+
+// --- In-memory test double (`T3Client.Stub`) ---
+
+/// One recorded `send_message` call captured by `StubT3Client`.
+@derive(Eq, Show)
+pub struct StubSendCall {
+    pub thread_id: str
+    pub body: str
+}
+
+priv struct StubT3State {
+    next_id: u64
+    started: Vec<ThreadStartRequest>
+    started_ids: Vec<str>
+    sent: Vec<StubSendCall>
+    settled: Vec<str>
+    /// Per-thread queue of `ThreadShowResult` returned by consecutive `show_thread` calls.
+    /// Once drained, repeats the last element.
+    show_queues: Map<str, Vec<ThreadShowResult>>
+    /// Title -> thread_id mapping for `find_thread_by_title` reconciliation.
+    by_title: Map<str, str>
+    /// Optional scripted failure on next `start_thread`.
+    fail_next_start: Option<str>
+}
+
+/// Shared handle for driving and inspecting `T3Client.Stub` in tests.
+pub linear struct StubT3Client {
+    priv inner: std.sync.Shared<std.sync.Mutex<StubT3State>>
+}
+
+pub fn StubT3Client.new() -> StubT3Client {
+    let st = StubT3State {
+        next_id: 1,
+        started: [],
+        started_ids: [],
+        sent: [],
+        settled: [],
+        show_queues: Map.new<str, Vec<ThreadShowResult>>(),
+        by_title: Map.new<str, str>(),
+        fail_next_start: .None,
+    }
+    StubT3Client {
+        inner: std.sync.Shared.new_mutex<StubT3State>(move st),
+    }
+}
+
+pub fn StubT3Client.share(s: StubT3Client) -> StubT3Client {
+    StubT3Client { inner: s.inner.share() }
+}
+
+pub fn StubT3Client.release(move s: StubT3Client) {
+    let StubT3Client { inner } = s
+    std.sync.Shared.release_mutex(move inner)
+}
+
+/// Scripts the next `show_thread(thread_id)` response (can be called multiple times to queue).
+pub fn StubT3Client.push_show(s: StubT3Client, thread_id: str, res: ThreadShowResult) {
+    std.sync.Shared.with_mutex(s.inner) { st =>
+        let q = st.show_queues.lookup(thread_id) ?? []
+        q.push(res.clone())
+        st.show_queues.insert(thread_id.clone(), q)
+    }
+}
+
+/// Registers an already-existing thread for `find_thread_by_title` (simulating a crash
+/// after `t3 thread start` succeeded on the server before local SQLite recorded it).
+pub fn StubT3Client.register_existing_thread(s: StubT3Client, title: str, thread_id: str) {
+    std.sync.Shared.with_mutex(s.inner) { st =>
+        st.by_title.insert(title.clone(), thread_id.clone())
+    }
+}
+
+pub fn StubT3Client.set_fail_next_start(s: StubT3Client, err: Option<str>) {
+    std.sync.Shared.with_mutex(s.inner) { st =>
+        st.fail_next_start = err.clone()
+    }
+}
+
+pub fn StubT3Client.started_requests(s: StubT3Client) -> Vec<ThreadStartRequest> {
+    std.sync.Shared.with_mutex(s.inner) { st => st.started.clone() }
+}
+
+pub fn StubT3Client.started_ids(s: StubT3Client) -> Vec<str> {
+    std.sync.Shared.with_mutex(s.inner) { st => st.started_ids.clone() }
+}
+
+pub fn StubT3Client.sent_calls(s: StubT3Client) -> Vec<StubSendCall> {
+    std.sync.Shared.with_mutex(s.inner) { st => st.sent.clone() }
+}
+
+pub fn StubT3Client.settled_ids(s: StubT3Client) -> Vec<str> {
+    std.sync.Shared.with_mutex(s.inner) { st => st.settled.clone() }
+}
+
+priv fn release_stub_t3(move s: StubT3Client) {
+    StubT3Client.release(move s)
+}
+
+/// In-memory test layer for `T3Client` (never spawns real `t3` or LLM threads).
+pub layer T3Client.Stub(move stub: StubT3Client): T3Client {
+    defer release_stub_t3(move stub)
+
+    fn start_thread(req: ThreadStartRequest) -> str fails { cohors_core.CohorsError } {
+        std.sync.Shared.with_mutex(stub.inner) { st =>
+            let fail_msg = st.fail_next_start.clone()
+            if fail_msg is .Some(msg) {
+                st.fail_next_start = .None
+                fail cohors_core.CohorsError.external(msg)
+            }
+            let tid = "thr_stub_${st.next_id}"
+            st.next_id += 1
+            st.started.push(req.clone())
+            st.started_ids.push(tid.clone())
+            st.by_title.insert(req.title.clone(), tid.clone())
+            tid
+        }
+    }
+
+    fn send_message(thread_id: str, body: str, _output_schema_path: Option<str>) fails { cohors_core.CohorsError } {
+        std.sync.Shared.with_mutex(stub.inner) { st =>
+            st.sent.push(StubSendCall {
+                thread_id: thread_id.clone(),
+                body: body.clone(),
+            })
+        }
+    }
+
+    fn show_thread(thread_id: str) -> ThreadShowResult fails { cohors_core.CohorsError } {
+        std.sync.Shared.with_mutex(stub.inner) { st =>
+            let q = st.show_queues.lookup(thread_id) ?? []
+            if q.is_empty() {
+                return ThreadShowResult {
+                    thread_id: thread_id.clone(),
+                    status: "running",
+                    output_json: .None,
+                    error: .None,
+                }
+            }
+            let first = q.get_cloned(0) ?? ThreadShowResult {
+                thread_id: thread_id.clone(),
+                status: "running",
+                output_json: .None,
+                error: .None,
+            }
+            if q.len() > 1 {
+                let rest: Vec<ThreadShowResult> = []
+                for i in 1..q.len() {
+                    if q.get_cloned(i) is .Some(r) {
+                        rest.push(r)
+                    }
+                }
+                st.show_queues.insert(thread_id.clone(), rest)
+            }
+            first
+        }
+    }
+
+    fn settle_thread(thread_id: str) fails { cohors_core.CohorsError } {
+        std.sync.Shared.with_mutex(stub.inner) { st =>
+            st.settled.push(thread_id.clone())
+        }
+    }
+
+    fn find_thread_by_title(_project_path: str, title: str) -> Option<str> fails { cohors_core.CohorsError } {
+        std.sync.Shared.with_mutex(stub.inner) { st =>
+            st.by_title.lookup(title)
+        }
+    }
+}

@@ -1,0 +1,17 @@
+/// Full Blood `dux` gate engine replacing `cos/workflows/dux.ts`:
+/// drives Gates 1-7 (explorator, praefectus, quaesitor, provocator, serialized verify,
+/// rex merge_approval via `cohors_rex_inbox`, fast-forward push of exact reviewed head_sha)
+/// with crash-resumable state in `bsqlite` (`workflow_runs` & `workflow_steps`).
+Package {
+    name: "cohors_dux"
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
+    deps: [
+        Dep { name: "cohors_core", caps: [] }
+        Dep { name: "cohors_store", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "cohors_replica", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "cohors_rex_inbox", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+        Dep { name: "cohors_domain", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

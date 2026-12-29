@@ -1,0 +1,321 @@
+namespace cohors_dux
+
+// `VerifyAndGit` service:
+// - Serialized verification under `/tmp/cohors-verify.lock` via `std.sys.Fs.lock_path`
+// - Exact commit SHA inspection (`rev_parse_head`, `remote_ref_sha`, `is_ancestor`)
+// - Fast-forward-only push of the exact reviewed `head_sha` (never a moving branch, never force-push)
+// - Best-effort worktree cleanup after merge
+// - `VerifyAndGit.Stub` for deterministic tests without touching real git repos
+
+/// Result of running the repository's verify command.
+@derive(std.Json, Eq, Show)
+pub struct VerifyResult {
+    pub passed: bool
+    pub output: str
+}
+
+/// Result of fast-forward pushing the exact reviewed commit SHA.
+@derive(std.Json, Eq, Show)
+pub struct PushResult {
+    pub ok: bool
+    pub detail: str
+    pub pushed_sha: str
+}
+
+/// Verification and Git service (live OS/git or in-memory test stub).
+pub service VerifyAndGit {
+    fn rev_parse_head(worktree_path: str) -> str fails { cohors_core.CohorsError }
+    fn remote_ref_sha(repo_path: str, target_branch: str) -> str fails { cohors_core.CohorsError }
+    fn is_ancestor(worktree_path: str, ancestor_sha: str, descendant_sha: str) -> bool fails { cohors_core.CohorsError }
+    fn run_verify(worktree_path: str, verify_cmd: str) -> VerifyResult fails { cohors_core.CohorsError }
+    fn push_fast_forward(worktree_path: str, exact_sha: str, target_branch: str) -> PushResult fails { cohors_core.CohorsError }
+    fn cleanup_worktree(repo_path: str, worktree_path: str, branch: str) -> Vec<str> fails { cohors_core.CohorsError }
+}
+
+// --- Live Git & serialized `/tmp/cohors-verify.lock` layer ---
+
+priv fn run_git(cwd: str, args: Vec<str>) -> (i32, str, str)
+    needs { std.sys.Process }
+    fails { cohors_core.CohorsError } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, cwd)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let out = try { std.sys.run_bytes(cmd, 4 * 1024 * 1024)? } catch { e =>
+        fail cohors_core.CohorsError.external("failed to run git: $e")
+    }
+    let stdout = std.bytes.Bytes.from_vec(move out.stdout).to_str() ?? ""
+    let stderr = std.bytes.Bytes.from_vec(move out.stderr).to_str() ?? ""
+    let rc = match out.status {
+        .Code { code } => code.to_i32()
+        .Signal { number } => 0i32 - number.to_i32()
+        .Unknown => -1i32
+    }
+    (rc, stdout.trim(), stderr.trim())
+}
+
+/// Live `VerifyAndGit` layer: serializes `run_verify` under `/tmp/cohors-verify.lock`
+/// via `std.sys.Fs.lock_path` and pushes only `<exact_sha>:refs/heads/<target_branch>`.
+pub layer VerifyAndGit.Live: VerifyAndGit needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    fn rev_parse_head(worktree_path: str) -> str fails { cohors_core.CohorsError } {
+        let (rc, stdout, stderr) = run_git(worktree_path, ["rev-parse", "HEAD"])?
+        if rc != 0i32 || !cohors_rex_inbox.is_valid_git_sha(stdout) {
+            fail cohors_core.CohorsError.external("git rev-parse HEAD failed in $worktree_path: $stderr $stdout")
+        }
+        stdout
+    }
+
+    fn remote_ref_sha(repo_path: str, target_branch: str) -> str fails { cohors_core.CohorsError } {
+        let _ = run_git(repo_path, ["fetch", "origin", target_branch.clone()])?
+        let (rc, stdout, stderr) = run_git(repo_path, ["rev-parse", "refs/remotes/origin/$target_branch"])?
+        if rc != 0i32 || !cohors_rex_inbox.is_valid_git_sha(stdout) {
+            fail cohors_core.CohorsError.external("git rev-parse origin/$target_branch failed: $stderr $stdout")
+        }
+        stdout
+    }
+
+    fn is_ancestor(worktree_path: str, ancestor_sha: str, descendant_sha: str) -> bool fails { cohors_core.CohorsError } {
+        let (rc, _out, _err) = run_git(worktree_path, ["merge-base", "--is-ancestor", ancestor_sha.clone(), descendant_sha.clone()])?
+        rc == 0i32
+    }
+
+    fn run_verify(worktree_path: str, verify_cmd: str) -> VerifyResult fails { cohors_core.CohorsError } {
+        // Hold exclusive lock on `/tmp/cohors-verify.lock` so only one verify runs at a time.
+        let lock = try { std.sys.Fs.lock_path(cohors_domain.VERIFY_LOCK_PATH)? } catch { e =>
+            fail cohors_core.CohorsError.external("cannot acquire verify lock: $e")
+        }
+        defer std.sys.Fs.Lock.release(move lock)
+
+        let cmd = std.sys.command("bash")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "cd \"$1\" && shift && bash -c \"$1\"")
+        std.sys.arg(mut cmd, "--")
+        std.sys.arg(mut cmd, worktree_path)
+        std.sys.arg(mut cmd, verify_cmd)
+        let out = try { std.sys.run_bytes(cmd, 8 * 1024 * 1024)? } catch { e =>
+            return VerifyResult { passed: false, output: "failed to run verify: $e" }
+        }
+        let stdout = std.bytes.Bytes.from_vec(move out.stdout).to_str() ?? ""
+        let stderr = std.bytes.Bytes.from_vec(move out.stderr).to_str() ?? ""
+        let combined = "$stdout\n$stderr"
+        let passed = match out.status {
+            .Code { code } => code == 0
+            _ => false
+        }
+        VerifyResult { passed, output: combined }
+    }
+
+    fn push_fast_forward(worktree_path: str, exact_sha: str, target_branch: str) -> PushResult fails { cohors_core.CohorsError } {
+        if !cohors_rex_inbox.is_valid_git_sha(exact_sha) {
+            fail cohors_core.CohorsError.invalid_input("push_fast_forward requires exact 40/64-char object SHA")
+        }
+        // Push the exact immutable object ID, NEVER a moving branch ref and NEVER --force.
+        let refspec = "$exact_sha:refs/heads/$target_branch"
+        let (rc, stdout, stderr) = run_git(worktree_path, ["push", "--no-verify", "origin", refspec])?
+        if rc != 0i32 {
+            return PushResult {
+                ok: false,
+                detail: "fast-forward push of $exact_sha to $target_branch rejected: $stderr $stdout",
+                pushed_sha: exact_sha.clone(),
+            }
+        }
+        PushResult {
+            ok: true,
+            detail: "$target_branch fast-forwarded to $exact_sha",
+            pushed_sha: exact_sha.clone(),
+        }
+    }
+
+    fn cleanup_worktree(repo_path: str, worktree_path: str, branch: str) -> Vec<str> fails { cohors_core.CohorsError } {
+        let notes: Vec<str> = []
+        if !worktree_path.is_empty() && worktree_path != repo_path {
+            let (rc, _out, _err) = run_git(repo_path, ["worktree", "remove", worktree_path.clone()])?
+            if rc == 0i32 {
+                notes.push("removed worktree $worktree_path")
+            }
+        }
+        if !branch.is_empty() {
+            let (rc, _out, _err) = run_git(repo_path, ["branch", "-D", branch.clone()])?
+            if rc == 0i32 {
+                notes.push("deleted local branch $branch")
+            }
+        }
+        let _ = run_git(repo_path, ["worktree", "prune"])?
+        notes
+    }
+}
+
+// --- In-memory test double (`VerifyAndGit.Stub`) ---
+
+/// One recorded `push_fast_forward` call captured by `StubVerifyAndGit`.
+@derive(Eq, Show)
+pub struct StubPushCall {
+    pub worktree_path: str
+    pub exact_sha: str
+    pub target_branch: str
+}
+
+priv struct StubVerifyGitState {
+    worktree_heads: Map<str, str>
+    remote_refs: Map<str, str>
+    /// Set of `"ancestor->descendant"` pairs where `is_ancestor` returns `true`.
+    /// When empty, defaults to `true` unless `diverged_refs` contains `target_branch` or pair.
+    non_ancestors: Set<str>
+    verify_queue: Vec<VerifyResult>
+    verify_calls: u64
+    pushed: Vec<StubPushCall>
+    cleaned: Vec<str>
+    fail_next_push: Option<str>
+}
+
+/// Shared handle for driving and asserting on `VerifyAndGit.Stub` in tests.
+pub linear struct StubVerifyAndGit {
+    priv inner: std.sync.Shared<std.sync.Mutex<StubVerifyGitState>>
+}
+
+pub fn StubVerifyAndGit.new() -> StubVerifyAndGit {
+    let st = StubVerifyGitState {
+        worktree_heads: Map.new<str, str>(),
+        remote_refs: Map.new<str, str>(),
+        non_ancestors: Set.new<str>(),
+        verify_queue: [],
+        verify_calls: 0,
+        pushed: [],
+        cleaned: [],
+        fail_next_push: .None,
+    }
+    StubVerifyAndGit {
+        inner: std.sync.Shared.new_mutex<StubVerifyGitState>(move st),
+    }
+}
+
+pub fn StubVerifyAndGit.share(s: StubVerifyAndGit) -> StubVerifyAndGit {
+    StubVerifyAndGit { inner: s.inner.share() }
+}
+
+pub fn StubVerifyAndGit.release(move s: StubVerifyAndGit) {
+    let StubVerifyAndGit { inner } = s
+    std.sync.Shared.release_mutex(move inner)
+}
+
+pub fn StubVerifyAndGit.set_worktree_head(s: StubVerifyAndGit, worktree_path: str, sha: str) {
+    std.sync.Shared.with_mutex(s.inner) { st =>
+        st.worktree_heads.insert(worktree_path.clone(), sha.clone())
+    }
+}
+
+pub fn StubVerifyAndGit.set_remote_ref(s: StubVerifyAndGit, target_branch: str, sha: str) {
+    std.sync.Shared.with_mutex(s.inner) { st =>
+        st.remote_refs.insert(target_branch.clone(), sha.clone())
+    }
+}
+
+pub fn StubVerifyAndGit.mark_not_ancestor(s: StubVerifyAndGit, ancestor_sha: str, descendant_sha: str) {
+    std.sync.Shared.with_mutex(s.inner) { st =>
+        let _ = st.non_ancestors.insert("$ancestor_sha->$descendant_sha")
+    }
+}
+
+pub fn StubVerifyAndGit.push_verify_result(s: StubVerifyAndGit, res: VerifyResult) {
+    std.sync.Shared.with_mutex(s.inner) { st =>
+        st.verify_queue.push(res.clone())
+    }
+}
+
+pub fn StubVerifyAndGit.set_fail_next_push(s: StubVerifyAndGit, err: Option<str>) {
+    std.sync.Shared.with_mutex(s.inner) { st =>
+        st.fail_next_push = err.clone()
+    }
+}
+
+pub fn StubVerifyAndGit.verify_count(s: StubVerifyAndGit) -> u64 {
+    std.sync.Shared.with_mutex(s.inner) { st => st.verify_calls }
+}
+
+pub fn StubVerifyAndGit.pushed_calls(s: StubVerifyAndGit) -> Vec<StubPushCall> {
+    std.sync.Shared.with_mutex(s.inner) { st => st.pushed.clone() }
+}
+
+pub fn StubVerifyAndGit.cleaned_worktrees(s: StubVerifyAndGit) -> Vec<str> {
+    std.sync.Shared.with_mutex(s.inner) { st => st.cleaned.clone() }
+}
+
+priv fn release_stub_vg(move s: StubVerifyAndGit) {
+    StubVerifyAndGit.release(move s)
+}
+
+/// In-memory test layer for `VerifyAndGit` (never runs shell commands or real git).
+pub layer VerifyAndGit.Stub(move stub: StubVerifyAndGit): VerifyAndGit {
+    defer release_stub_vg(move stub)
+
+    fn rev_parse_head(worktree_path: str) -> str fails { cohors_core.CohorsError } {
+        std.sync.Shared.with_mutex(stub.inner) { st =>
+            let .Some(sha) = st.worktree_heads.lookup(worktree_path) else {
+                fail cohors_core.CohorsError.not_found("worktree", worktree_path.clone())
+            }
+            sha
+        }
+    }
+
+    fn remote_ref_sha(_repo_path: str, target_branch: str) -> str fails { cohors_core.CohorsError } {
+        std.sync.Shared.with_mutex(stub.inner) { st =>
+            st.remote_refs.lookup(target_branch) ?? "0000000000000000000000000000000000000000"
+        }
+    }
+
+    fn is_ancestor(_worktree_path: str, ancestor_sha: str, descendant_sha: str) -> bool fails { cohors_core.CohorsError } {
+        std.sync.Shared.with_mutex(stub.inner) { st =>
+            !st.non_ancestors.contains("$ancestor_sha->$descendant_sha")
+        }
+    }
+
+    fn run_verify(_worktree_path: str, _verify_cmd: str) -> VerifyResult fails { cohors_core.CohorsError } {
+        std.sync.Shared.with_mutex(stub.inner) { st =>
+            st.verify_calls += 1
+            if st.verify_queue.is_empty() {
+                return VerifyResult { passed: true, output: "stub verify ok" }
+            }
+            let first = st.verify_queue.get_cloned(0) ?? VerifyResult { passed: true, output: "ok" }
+            if st.verify_queue.len() > 1 {
+                let rest: Vec<VerifyResult> = []
+                for i in 1..st.verify_queue.len() {
+                    if st.verify_queue.get_cloned(i) is .Some(r) {
+                        rest.push(r)
+                    }
+                }
+                st.verify_queue = rest
+            }
+            first
+        }
+    }
+
+    fn push_fast_forward(worktree_path: str, exact_sha: str, target_branch: str) -> PushResult fails { cohors_core.CohorsError } {
+        std.sync.Shared.with_mutex(stub.inner) { st =>
+            let fail_msg = st.fail_next_push.clone()
+            if fail_msg is .Some(msg) {
+                st.fail_next_push = .None
+                return PushResult { ok: false, detail: msg, pushed_sha: exact_sha.clone() }
+            }
+            st.pushed.push(StubPushCall {
+                worktree_path: worktree_path.clone(),
+                exact_sha: exact_sha.clone(),
+                target_branch: target_branch.clone(),
+            })
+            st.remote_refs.insert(target_branch.clone(), exact_sha.clone())
+            PushResult {
+                ok: true,
+                detail: "$target_branch fast-forwarded to $exact_sha",
+                pushed_sha: exact_sha.clone(),
+            }
+        }
+    }
+
+    fn cleanup_worktree(_repo_path: str, worktree_path: str, _branch: str) -> Vec<str> fails { cohors_core.CohorsError } {
+        std.sync.Shared.with_mutex(stub.inner) { st =>
+            st.cleaned.push(worktree_path.clone())
+            ["removed worktree $worktree_path"]
+        }
+    }
+}

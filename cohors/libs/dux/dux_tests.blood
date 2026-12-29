@@ -1,0 +1,672 @@
+namespace cohors_dux
+
+// Comprehensive tests for `cohors_dux` (using only `T3Client.Stub`, `VerifyAndGit.Stub`,
+// and `cohors_rex_inbox.ReplyDelivery.Stub` — never spawns real LLM threads or real git).
+
+const SHA_BASE: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const SHA_BASE_MOVED: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+const SHA_HEAD_1: str = "1111111111111111111111111111111111111111"
+const SHA_HEAD_2: str = "2222222222222222222222222222222222222222"
+const T0: str = "2026-12-29T10:00:00Z"
+const T1: str = "2026-12-29T10:01:00Z"
+const T2: str = "2026-12-29T10:02:00Z"
+const T3: str = "2026-12-29T10:03:00Z"
+const T4: str = "2026-12-29T10:04:00Z"
+const T5: str = "2026-12-29T10:05:00Z"
+const T6: str = "2026-12-29T10:06:00Z"
+const T_EXPIRED: str = "2026-12-29T20:00:00Z"
+
+priv fn owner_caller() -> cohors_rex_inbox.InboxCaller {
+    cohors_rex_inbox.InboxCaller {
+        node_id: "desktop",
+        user_id: "rex",
+        is_owner: true,
+        thread_id: .None,
+    }
+}
+
+priv fn setup_dux_fixture(mut store: cohors_store.Store, task_count: i64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { cohors_core.CohorsError } {
+    let _ = cohors_replica.init_authority_replica(mut store, "cohors-dux-test", "desktop", "rex")?
+    let actor = owner_caller().to_actor()
+
+    let _ = cohors_replica.record(
+        mut store,
+        cohors_replica.Mutation {
+            kind: "project_create",
+            entity_id: "proj_1",
+            payload_json: std.json.encode(cohors_replica.ProjectCreatePayload {
+                name: "Home",
+                prefix: "HOM",
+                next_task_number: 1,
+                color: "#3b82f6",
+                folder_id: .None,
+                created_at: T0,
+            }),
+        },
+        cohors_replica.Observed.empty(),
+        actor,
+        "seed:proj",
+    )?
+
+    let _ = cohors_replica.record(
+        mut store,
+        cohors_replica.Mutation {
+            kind: "workspace_upsert",
+            entity_id: "ws_1",
+            payload_json: std.json.encode(cohors_replica.WorkspaceUpsertPayload {
+                host_id: "desktop",
+                repo_id: .Some("cohors"),
+                path: .Some("/tmp/fake-repo"),
+                t3_project_id: .None,
+                environment_id: .None,
+            }),
+        },
+        cohors_replica.Observed.empty(),
+        actor,
+        "seed:ws",
+    )?
+
+    let _ = cohors_replica.record(
+        mut store,
+        cohors_replica.Mutation {
+            kind: "assignment_set",
+            entity_id: "repo:cohors",
+            payload_json: std.json.encode(cohors_replica.AssignmentSetPayload {
+                owner_id: "desktop",
+                epoch: 1,
+            }),
+        },
+        cohors_replica.Observed.empty(),
+        actor,
+        "seed:assign",
+    )?
+
+    for n in 1..=task_count {
+        let _ = cohors_replica.record(
+            mut store,
+            cohors_replica.Mutation {
+                kind: "task_create",
+                entity_id: "task_$n",
+                payload_json: std.json.encode(cohors_replica.TaskCreatePayload {
+                    project_id: "proj_1",
+                    home_id: "desktop",
+                    workspace_id: "ws_1",
+                    number: n,
+                    title: "Task $n",
+                    description: "",
+                    status: "in_progress",
+                    priority: "medium",
+                    due_date: .None,
+                    parent_task_id: .None,
+                    position: 1.0,
+                    created_at: T0,
+                    updated_at: T0,
+                }),
+            },
+            cohors_replica.Observed.empty(),
+            actor,
+            "seed:task_$n",
+        )?
+    }
+}
+
+priv fn make_start_input(req_id: str, task_id: str, rigor: str, merge_approval: str) -> StartRunInput {
+    StartRunInput {
+        request_id: req_id.clone(),
+        task_id: task_id.clone(),
+        repo_id: "cohors",
+        host_id: "desktop",
+        epoch: 1,
+        workspace_id: "ws_1",
+        project_path: "/tmp/fake-repo",
+        base_ref: "main",
+        rigor: rigor.clone(),
+        merge_approval: merge_approval.clone(),
+        spec_text: "Implement feature and pass tests",
+        models_json: "",
+        verify_cmd: "blood test",
+        research_question: .None,
+        merge_target: .Some("main"),
+        now_iso: T0,
+    }
+}
+
+priv fn praefectus_done_json(head: str, wt: str) -> str {
+    std.json.encode(PraefectusReport {
+        outcome: "done",
+        changed: "implemented feature",
+        evidence: "focused tests passed",
+        branch: "cohors/hom-1",
+        head: head.clone(),
+        worktree: wt.clone(),
+        contract: "Contract: done",
+    })
+}
+
+priv fn verdict_json(verdict: str, severity: str, findings: str) -> str {
+    std.json.encode(ReviewVerdict {
+        verdict: verdict.clone(),
+        findings: findings.clone(),
+        severity: severity.clone(),
+    })
+}
+
+test "low rigor auto-merge runs praefectus -> verify -> fast-forward push without reviewers" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors_dux_low")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let store = cohors_store.Store.open(std.path.join(tmp.path(), "cohors.db"))?
+        defer cohors_store.Store.close(move store)
+        setup_dux_fixture(mut store, 1)?
+
+        let run = enqueue_run(mut store, owner_caller(), make_start_input("r_low", "task_1", "low", "auto"))?
+        assert run.phase == "queued"
+
+        let t3 = StubT3Client.new()
+        defer StubT3Client.release(move t3)
+        let vg = StubVerifyAndGit.new()
+        defer StubVerifyAndGit.release(move vg)
+        let rep = cohors_rex_inbox.StubReplyDelivery.new()
+        defer cohors_rex_inbox.StubReplyDelivery.release(move rep)
+
+        vg.set_remote_ref("main", SHA_BASE)
+        vg.set_worktree_head("/tmp/wt-low", SHA_HEAD_1)
+        t3.push_show("thr_stub_1", ThreadShowResult {
+            thread_id: "thr_stub_1",
+            status: "completed",
+            output_json: .Some(praefectus_done_json(SHA_HEAD_1, "/tmp/wt-low")),
+            error: .None,
+        })
+
+        provide { T3Client.Stub(t3.share()), VerifyAndGit.Stub(vg.share()), cohors_rex_inbox.ReplyDelivery.Stub(rep.share()) } {
+            let _ = tick_runs(mut store, owner_caller(), T1)? // queued -> praefectus
+            assert get_run(mut store, run.run_id)?.phase == "praefectus"
+            let _ = tick_runs(mut store, owner_caller(), T2)? // praefectus -> verify
+            assert get_run(mut store, run.run_id)?.phase == "verify"
+            let _ = tick_runs(mut store, owner_caller(), T3)? // verify -> merging (low rigor skips reviewers!)
+            assert get_run(mut store, run.run_id)?.phase == "merging"
+            let _ = tick_runs(mut store, owner_caller(), T4)? // merging -> done
+            assert get_run(mut store, run.run_id)?.phase == "done"
+        }
+
+        // Only 1 thread started (praefectus); no quaesitor or provocator!
+        assert t3.started_requests().len() == 1
+        assert vg.verify_count() == 1
+        let pushes = vg.pushed_calls()
+        assert pushes.len() == 1
+        assert pushes[0].exact_sha == SHA_HEAD_1
+        assert pushes[0].target_branch == "main"
+        assert vg.cleaned_worktrees().len() == 1
+    }
+}
+
+test "medium rigor runs quaesitor, handles one fix round, and lands on second pass" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors_dux_med")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let store = cohors_store.Store.open(std.path.join(tmp.path(), "cohors.db"))?
+        defer cohors_store.Store.close(move store)
+        setup_dux_fixture(mut store, 1)?
+
+        let run = enqueue_run(mut store, owner_caller(), make_start_input("r_med", "task_1", "medium", "auto"))?
+
+        let t3 = StubT3Client.new()
+        defer StubT3Client.release(move t3)
+        let vg = StubVerifyAndGit.new()
+        defer StubVerifyAndGit.release(move vg)
+        let rep = cohors_rex_inbox.StubReplyDelivery.new()
+        defer cohors_rex_inbox.StubReplyDelivery.release(move rep)
+
+        vg.set_remote_ref("main", SHA_BASE)
+        vg.set_worktree_head("/tmp/wt-med", SHA_HEAD_1)
+        // 1st praefectus pass -> SHA_HEAD_1; 2nd (fix) pass -> SHA_HEAD_2
+        t3.push_show("thr_stub_1", ThreadShowResult {
+            thread_id: "thr_stub_1",
+            status: "completed",
+            output_json: .Some(praefectus_done_json(SHA_HEAD_1, "/tmp/wt-med")),
+            error: .None,
+        })
+        t3.push_show("thr_stub_1", ThreadShowResult {
+            thread_id: "thr_stub_1",
+            status: "completed",
+            output_json: .Some(praefectus_done_json(SHA_HEAD_2, "/tmp/wt-med")),
+            error: .None,
+        })
+        // 1st quaesitor fails -> triggers fix round
+        t3.push_show("thr_stub_2", ThreadShowResult {
+            thread_id: "thr_stub_2",
+            status: "completed",
+            output_json: .Some(verdict_json("fail", "medium", "missing edge case check")),
+            error: .None,
+        })
+        // 2nd quaesitor passes
+        t3.push_show("thr_stub_3", ThreadShowResult {
+            thread_id: "thr_stub_3",
+            status: "completed",
+            output_json: .Some(verdict_json("pass", "none", "looks good")),
+            error: .None,
+        })
+
+        provide { T3Client.Stub(t3.share()), VerifyAndGit.Stub(vg.share()), cohors_rex_inbox.ReplyDelivery.Stub(rep.share()) } {
+            let _ = tick_runs(mut store, owner_caller(), T1)? // queued -> praefectus (thr_stub_1)
+            let _ = tick_runs(mut store, owner_caller(), T2)? // praefectus -> verify
+            let _ = tick_runs(mut store, owner_caller(), T3)? // verify -> review (thr_stub_2)
+            assert get_run(mut store, run.run_id)?.phase == "review"
+            let _ = tick_runs(mut store, owner_caller(), T4)? // review fail -> praefectus fix round
+            assert get_run(mut store, run.run_id)?.phase == "praefectus"
+            assert t3.sent_calls().len() == 1
+            vg.set_worktree_head("/tmp/wt-med", SHA_HEAD_2)
+            let _ = tick_runs(mut store, owner_caller(), T5)? // praefectus fix -> verify
+            let _ = tick_runs(mut store, owner_caller(), T5)? // verify -> review (thr_stub_3)
+            let _ = tick_runs(mut store, owner_caller(), T6)? // review pass -> merging
+            let _ = tick_runs(mut store, owner_caller(), T6)? // merging -> done
+            assert get_run(mut store, run.run_id)?.phase == "done"
+        }
+
+        assert vg.verify_count() == 2
+        let pushes = vg.pushed_calls()
+        assert pushes.len() == 1
+        assert pushes[0].exact_sha == SHA_HEAD_2
+    }
+}
+
+test "high rigor runs explorator, praefectus, verify, quaesitor, and provocator with routed models" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors_dux_high")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let store = cohors_store.Store.open(std.path.join(tmp.path(), "cohors.db"))?
+        defer cohors_store.Store.close(move store)
+        setup_dux_fixture(mut store, 1)?
+
+        let cfg = cohors_domain.default_config()
+        cfg.routing.insert("praefectus", cohors_domain.RoleModelSelection {
+            instance_id: "antigravity",
+            model: "gemini-neon",
+            options: [],
+        })
+        cfg.routing.insert("provocator", cohors_domain.RoleModelSelection {
+            instance_id: "openai",
+            model: "codex-5",
+            options: [],
+        })
+        let resolved = cohors_domain.resolve_models(cfg)
+
+        let inp = make_start_input("r_high", "task_1", "high", "auto")
+        inp.research_question = .Some("Which API version is required?")
+        inp.models_json = std.json.encode(resolved)
+        let run = enqueue_run(mut store, owner_caller(), inp)?
+
+        let t3 = StubT3Client.new()
+        defer StubT3Client.release(move t3)
+        let vg = StubVerifyAndGit.new()
+        defer StubVerifyAndGit.release(move vg)
+        let rep = cohors_rex_inbox.StubReplyDelivery.new()
+        defer cohors_rex_inbox.StubReplyDelivery.release(move rep)
+
+        vg.set_remote_ref("main", SHA_BASE)
+        vg.set_worktree_head("/tmp/wt-high", SHA_HEAD_1)
+
+        // thr_stub_1 = explorator, thr_stub_2 = praefectus, thr_stub_3 = quaesitor, thr_stub_4 = provocator
+        t3.push_show("thr_stub_1", ThreadShowResult {
+            thread_id: "thr_stub_1",
+            status: "completed",
+            output_json: .Some(std.json.encode(ResearchReport {
+                answer: "Use v2",
+                claims: [],
+                open: [],
+                worktree: "/tmp/wt-exp",
+            })),
+            error: .None,
+        })
+        t3.push_show("thr_stub_2", ThreadShowResult {
+            thread_id: "thr_stub_2",
+            status: "completed",
+            output_json: .Some(praefectus_done_json(SHA_HEAD_1, "/tmp/wt-high")),
+            error: .None,
+        })
+        t3.push_show("thr_stub_3", ThreadShowResult {
+            thread_id: "thr_stub_3",
+            status: "completed",
+            output_json: .Some(verdict_json("pass", "none", "clean")),
+            error: .None,
+        })
+        t3.push_show("thr_stub_4", ThreadShowResult {
+            thread_id: "thr_stub_4",
+            status: "completed",
+            output_json: .Some(verdict_json("pass", "none", "no breaks")),
+            error: .None,
+        })
+
+        provide { T3Client.Stub(t3.share()), VerifyAndGit.Stub(vg.share()), cohors_rex_inbox.ReplyDelivery.Stub(rep.share()) } {
+            let _ = tick_runs(mut store, owner_caller(), T1)? // queued -> explorator
+            assert get_run(mut store, run.run_id)?.phase == "explorator"
+            let _ = tick_runs(mut store, owner_caller(), T2)? // explorator -> queued
+            let _ = tick_runs(mut store, owner_caller(), T2)? // queued -> praefectus
+            let _ = tick_runs(mut store, owner_caller(), T3)? // praefectus -> verify
+            let _ = tick_runs(mut store, owner_caller(), T4)? // verify -> review
+            let _ = tick_runs(mut store, owner_caller(), T5)? // review -> challenge
+            assert get_run(mut store, run.run_id)?.phase == "challenge"
+            let _ = tick_runs(mut store, owner_caller(), T6)? // challenge -> merging
+            let _ = tick_runs(mut store, owner_caller(), T6)? // merging -> done
+            assert get_run(mut store, run.run_id)?.phase == "done"
+        }
+
+        let started = t3.started_requests()
+        assert started.len() == 4
+        assert started[1].provider == .Some("antigravity")
+        assert started[1].model == .Some("gemini-neon")
+        assert started[3].provider == .Some("openai")
+        assert started[3].model == .Some("codex-5")
+    }
+}
+
+test "concurrency cap holds 5th run in queued until a praefectus slot opens" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors_dux_cap")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let store = cohors_store.Store.open(std.path.join(tmp.path(), "cohors.db"))?
+        defer cohors_store.Store.close(move store)
+        setup_dux_fixture(mut store, 5)?
+
+        let r1 = enqueue_run(mut store, owner_caller(), make_start_input("cap_1", "task_1", "low", "auto"))?
+        let r2 = enqueue_run(mut store, owner_caller(), make_start_input("cap_2", "task_2", "low", "auto"))?
+        let r3 = enqueue_run(mut store, owner_caller(), make_start_input("cap_3", "task_3", "low", "auto"))?
+        let r4 = enqueue_run(mut store, owner_caller(), make_start_input("cap_4", "task_4", "low", "auto"))?
+        let r5 = enqueue_run(mut store, owner_caller(), make_start_input("cap_5", "task_5", "low", "auto"))?
+
+        let t3 = StubT3Client.new()
+        defer StubT3Client.release(move t3)
+        let vg = StubVerifyAndGit.new()
+        defer StubVerifyAndGit.release(move vg)
+        let rep = cohors_rex_inbox.StubReplyDelivery.new()
+        defer cohors_rex_inbox.StubReplyDelivery.release(move rep)
+
+        provide { T3Client.Stub(t3.share()), VerifyAndGit.Stub(vg.share()), cohors_rex_inbox.ReplyDelivery.Stub(rep.share()) } {
+            let _ = tick_runs(mut store, owner_caller(), T1)?
+            let in_prae: u64 = 0
+            let in_queued: u64 = 0
+            for rid in [r1.run_id, r2.run_id, r3.run_id, r4.run_id, r5.run_id] {
+                let p = get_run(mut store, rid)?.phase
+                if p == "praefectus" { in_prae += 1 }
+                if p == "queued" { in_queued += 1 }
+            }
+            assert in_prae == 4
+            assert in_queued == 1
+            assert t3.started_requests().len() == 4
+        }
+    }
+}
+
+test "simulated crash between praefectus start/send and show resumes without duplicate thread" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors_dux_crash")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let db_path = std.path.join(tmp.path(), "cohors.db")
+
+        let t3 = StubT3Client.new()
+        defer StubT3Client.release(move t3)
+        let vg = StubVerifyAndGit.new()
+        defer StubVerifyAndGit.release(move vg)
+        let rep = cohors_rex_inbox.StubReplyDelivery.new()
+        defer cohors_rex_inbox.StubReplyDelivery.release(move rep)
+
+        let run_id = ""
+        // Phase 1: enqueue, start praefectus, leave thread running, then close store (simulated kill -9).
+        {
+            let store = cohors_store.Store.open(db_path)?
+            defer cohors_store.Store.close(move store)
+            setup_dux_fixture(mut store, 1)?
+            let run = enqueue_run(mut store, owner_caller(), make_start_input("r_crash", "task_1", "low", "auto"))?
+            run_id = run.run_id.clone()
+            t3.push_show("thr_stub_1", ThreadShowResult {
+                thread_id: "thr_stub_1",
+                status: "running",
+                output_json: .None,
+                error: .None,
+            })
+            t3.push_show("thr_stub_1", ThreadShowResult {
+                thread_id: "thr_stub_1",
+                status: "completed",
+                output_json: .Some(praefectus_done_json(SHA_HEAD_1, "/tmp/wt-crash")),
+                error: .None,
+            })
+            provide { T3Client.Stub(t3.share()), VerifyAndGit.Stub(vg.share()), cohors_rex_inbox.ReplyDelivery.Stub(rep.share()) } {
+                let _ = tick_runs(mut store, owner_caller(), T1)? // queued -> praefectus (thr_stub_1)
+                let _ = tick_runs(mut store, owner_caller(), T2)? // consumes "running"
+                assert get_run(mut store, run_id)?.active_thread_id == .Some("thr_stub_1")
+            }
+        }
+
+        // Phase 2: reopen store from disk after crash; thread now completes.
+        // MUST resume polling `thr_stub_1` without starting a second thread!
+        {
+            let store2 = cohors_store.Store.open(db_path)?
+            defer cohors_store.Store.close(move store2)
+            provide { T3Client.Stub(t3.share()), VerifyAndGit.Stub(vg.share()), cohors_rex_inbox.ReplyDelivery.Stub(rep.share()) } {
+                let _ = tick_runs(mut store2, owner_caller(), T3)?
+                assert get_run(mut store2, run_id)?.phase == "verify"
+            }
+        }
+        assert t3.started_requests().len() == 1
+    }
+}
+
+test "blocked praefectus opens Decision item and resumes on rex resolution" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors_dux_blocked")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let store = cohors_store.Store.open(std.path.join(tmp.path(), "cohors.db"))?
+        defer cohors_store.Store.close(move store)
+        setup_dux_fixture(mut store, 1)?
+
+        let run = enqueue_run(mut store, owner_caller(), make_start_input("r_blk", "task_1", "low", "auto"))?
+
+        let t3 = StubT3Client.new()
+        defer StubT3Client.release(move t3)
+        let vg = StubVerifyAndGit.new()
+        defer StubVerifyAndGit.release(move vg)
+        let rep = cohors_rex_inbox.StubReplyDelivery.new()
+        defer cohors_rex_inbox.StubReplyDelivery.release(move rep)
+
+        vg.set_remote_ref("main", SHA_BASE)
+        vg.set_worktree_head("/tmp/wt-blk", SHA_HEAD_1)
+        t3.push_show("thr_stub_1", ThreadShowResult {
+            thread_id: "thr_stub_1",
+            status: "completed",
+            output_json: .Some(std.json.encode(PraefectusReport {
+                outcome: "blocked",
+                changed: "half done",
+                evidence: "need product decision",
+                branch: "cohors/hom-1",
+                head: SHA_HEAD_1,
+                worktree: "/tmp/wt-blk",
+                contract: "",
+            })),
+            error: .None,
+        })
+        t3.push_show("thr_stub_1", ThreadShowResult {
+            thread_id: "thr_stub_1",
+            status: "completed",
+            output_json: .Some(praefectus_done_json(SHA_HEAD_1, "/tmp/wt-blk")),
+            error: .None,
+        })
+
+        provide { T3Client.Stub(t3.share()), VerifyAndGit.Stub(vg.share()), cohors_rex_inbox.ReplyDelivery.Stub(rep.share()) } {
+            let _ = tick_runs(mut store, owner_caller(), T1)? // queued -> praefectus
+            let _ = tick_runs(mut store, owner_caller(), T2)? // blocked -> await_decision
+            assert get_run(mut store, run.run_id)?.phase == "await_decision"
+
+            let items = cohors_rex_inbox.list_items(mut store, cohors_rex_inbox.ListInboxFilter.all())?
+            assert items.len() == 1
+            assert items[0].kind == "decision"
+
+            let res = cohors_rex_inbox.resolve_item(
+                mut store,
+                owner_caller(),
+                cohors_rex_inbox.ResolveInput {
+                    request_id: "dec:resume",
+                    item_id: items[0].id.clone(),
+                    generation: 1,
+                    task_id: .Some("task_1"),
+                    run_id: .Some(run.run_id.clone()),
+                    expected_head_sha: .None,
+                    choice: "resume",
+                    note: .Some("use option B"),
+                    now_iso: T3,
+                    clock_trusted: true,
+                    actual_head_sha: .None,
+                },
+            )?
+            assert res is .Accepted { .. }
+
+            let _ = tick_runs(mut store, owner_caller(), T3)? // await_decision -> praefectus (resume sent)
+            assert get_run(mut store, run.run_id)?.phase == "praefectus"
+            assert t3.sent_calls().len() == 1
+            assert t3.sent_calls()[0].thread_id == "thr_stub_1"
+
+            let _ = tick_runs(mut store, owner_caller(), T4)? // praefectus -> verify
+            let _ = tick_runs(mut store, owner_caller(), T5)? // verify -> merging
+            let _ = tick_runs(mut store, owner_caller(), T6)? // merging -> done
+            assert get_run(mut store, run.run_id)?.phase == "done"
+        }
+    }
+}
+
+test "mergeApproval=ask holds on hold, pushes exact head_sha on merge, and stops if base moved" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors_dux_ask")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let store = cohors_store.Store.open(std.path.join(tmp.path(), "cohors.db"))?
+        defer cohors_store.Store.close(move store)
+        setup_dux_fixture(mut store, 3)?
+
+        let r_hold = enqueue_run(mut store, owner_caller(), make_start_input("r_hold", "task_1", "low", "ask"))?
+        let r_merge = enqueue_run(mut store, owner_caller(), make_start_input("r_merge", "task_2", "low", "ask"))?
+        let r_moved = enqueue_run(mut store, owner_caller(), make_start_input("r_moved", "task_3", "low", "ask"))?
+
+        let t3 = StubT3Client.new()
+        defer StubT3Client.release(move t3)
+        let vg = StubVerifyAndGit.new()
+        defer StubVerifyAndGit.release(move vg)
+        let rep = cohors_rex_inbox.StubReplyDelivery.new()
+        defer cohors_rex_inbox.StubReplyDelivery.release(move rep)
+
+        vg.set_remote_ref("main", SHA_BASE)
+        vg.set_worktree_head("/tmp/wt-1", SHA_HEAD_1)
+        vg.set_worktree_head("/tmp/wt-2", SHA_HEAD_1)
+        vg.set_worktree_head("/tmp/wt-3", SHA_HEAD_1)
+
+        t3.push_show("thr_stub_1", ThreadShowResult { thread_id: "thr_stub_1", status: "completed", output_json: .Some(praefectus_done_json(SHA_HEAD_1, "/tmp/wt-1")), error: .None })
+        t3.push_show("thr_stub_2", ThreadShowResult { thread_id: "thr_stub_2", status: "completed", output_json: .Some(praefectus_done_json(SHA_HEAD_1, "/tmp/wt-2")), error: .None })
+        t3.push_show("thr_stub_3", ThreadShowResult { thread_id: "thr_stub_3", status: "completed", output_json: .Some(praefectus_done_json(SHA_HEAD_1, "/tmp/wt-3")), error: .None })
+
+        provide { T3Client.Stub(t3.share()), VerifyAndGit.Stub(vg.share()), cohors_rex_inbox.ReplyDelivery.Stub(rep.share()) } {
+            let _ = tick_runs(mut store, owner_caller(), T1)? // queued -> praefectus
+            let _ = tick_runs(mut store, owner_caller(), T2)? // praefectus -> verify
+            let _ = tick_runs(mut store, owner_caller(), T3)? // verify -> await_merge
+
+            assert get_run(mut store, r_hold.run_id)?.phase == "await_merge"
+            assert get_run(mut store, r_merge.run_id)?.phase == "await_merge"
+            assert get_run(mut store, r_moved.run_id)?.phase == "await_merge"
+
+            // 1. Hold r_hold -> canceled, zero push.
+            let hold_items = cohors_rex_inbox.list_items(mut store, cohors_rex_inbox.ListInboxFilter { state: .Some("open"), kind: .Some("merge_approval"), owner_id: .None, task_id: .None, run_id: .Some(r_hold.run_id.clone()) })?
+            assert hold_items.len() == 1
+            let _ = cohors_rex_inbox.resolve_item(mut store, owner_caller(), cohors_rex_inbox.ResolveInput {
+                request_id: "ans:hold", item_id: hold_items[0].id.clone(), generation: 1,
+                task_id: .Some("task_1"), run_id: .Some(r_hold.run_id.clone()), expected_head_sha: .Some(SHA_HEAD_1),
+                choice: "hold", note: .Some("not yet"), now_iso: T4, clock_trusted: true, actual_head_sha: .Some(SHA_HEAD_1),
+            })?
+
+            // 2. Approve r_merge -> pushes exact SHA_HEAD_1!
+            let merge_items = cohors_rex_inbox.list_items(mut store, cohors_rex_inbox.ListInboxFilter { state: .Some("open"), kind: .Some("merge_approval"), owner_id: .None, task_id: .None, run_id: .Some(r_merge.run_id.clone()) })?
+            assert merge_items.len() == 1
+            let _ = cohors_rex_inbox.resolve_item(mut store, owner_caller(), cohors_rex_inbox.ResolveInput {
+                request_id: "ans:merge", item_id: merge_items[0].id.clone(), generation: 1,
+                task_id: .Some("task_2"), run_id: .Some(r_merge.run_id.clone()), expected_head_sha: .Some(SHA_HEAD_1),
+                choice: "merge", note: .None, now_iso: T4, clock_trusted: true, actual_head_sha: .Some(SHA_HEAD_1),
+            })?
+
+            // 3. Approve r_moved, then move remote `main` before Gate 7 executes!
+            let moved_items = cohors_rex_inbox.list_items(mut store, cohors_rex_inbox.ListInboxFilter { state: .Some("open"), kind: .Some("merge_approval"), owner_id: .None, task_id: .None, run_id: .Some(r_moved.run_id.clone()) })?
+            assert moved_items.len() == 1
+            let _ = cohors_rex_inbox.resolve_item(mut store, owner_caller(), cohors_rex_inbox.ResolveInput {
+                request_id: "ans:moved", item_id: moved_items[0].id.clone(), generation: 1,
+                task_id: .Some("task_3"), run_id: .Some(r_moved.run_id.clone()), expected_head_sha: .Some(SHA_HEAD_1),
+                choice: "merge", note: .None, now_iso: T4, clock_trusted: true, actual_head_sha: .Some(SHA_HEAD_1),
+            })?
+
+            let _ = tick_runs(mut store, owner_caller(), T4)? // r_hold -> canceled; r_merge & r_moved -> merging
+            assert get_run(mut store, r_hold.run_id)?.phase == "canceled"
+            assert get_run(mut store, r_merge.run_id)?.phase == "merging"
+            assert get_run(mut store, r_moved.run_id)?.phase == "merging"
+
+            // Execute Gate 7: r_merge pushes first (moving `main` to SHA_HEAD_1), so r_moved sees moved base and stops!
+            let _ = tick_runs(mut store, owner_caller(), T5)?
+            let p_merge = get_run(mut store, r_merge.run_id)?.phase
+            let p_moved = get_run(mut store, r_moved.run_id)?.phase
+            assert (p_merge == "done" && p_moved == "failed") || (p_merge == "failed" && p_moved == "done")
+            assert vg.pushed_calls().len() == 1
+            assert vg.pushed_calls()[0].exact_sha == SHA_HEAD_1
+        }
+    }
+}
+
+test "deadline expiration settles stalled step, fails run, and opens Fyi alert" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors_dux_deadline")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let store = cohors_store.Store.open(std.path.join(tmp.path(), "cohors.db"))?
+        defer cohors_store.Store.close(move store)
+        setup_dux_fixture(mut store, 1)?
+
+        let run = enqueue_run(mut store, owner_caller(), make_start_input("r_dl", "task_1", "low", "auto"))?
+
+        let t3 = StubT3Client.new()
+        defer StubT3Client.release(move t3)
+        let vg = StubVerifyAndGit.new()
+        defer StubVerifyAndGit.release(move vg)
+        let rep = cohors_rex_inbox.StubReplyDelivery.new()
+        defer cohors_rex_inbox.StubReplyDelivery.release(move rep)
+
+        provide { T3Client.Stub(t3.share()), VerifyAndGit.Stub(vg.share()), cohors_rex_inbox.ReplyDelivery.Stub(rep.share()) } {
+            let _ = tick_runs(mut store, owner_caller(), T1)? // queued -> praefectus (deadline T1 + 4h)
+            assert get_run(mut store, run.run_id)?.phase == "praefectus"
+
+            // Advance clock past 4h deadline.
+            let events = tick_runs(mut store, owner_caller(), T_EXPIRED)?
+            assert events.len() == 1
+            assert events[0].kind == "expired"
+            assert get_run(mut store, run.run_id)?.phase == "failed"
+        }
+
+        assert t3.settled_ids().len() == 1
+        let alerts = cohors_rex_inbox.list_items(mut store, cohors_rex_inbox.ListInboxFilter {
+            state: .Some("open"), kind: .Some("fyi"), owner_id: .None, task_id: .None, run_id: .Some(run.run_id),
+        })?
+        assert alerts.len() == 1
+    }
+}
+
+test "emit_watchdog_alerts turns WatchdogAlert into rex_inbox Fyi items" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors_dux_wd")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let store = cohors_store.Store.open(std.path.join(tmp.path(), "cohors.db"))?
+        defer cohors_store.Store.close(move store)
+        setup_dux_fixture(mut store, 1)?
+
+        let alerts: Vec<cohors_domain.WatchdogAlert> = [
+            cohors_domain.WatchdogAlert {
+                key: "run_x:verify:t0",
+                message: "HOM-1 says verify is running, but no verify lock is held",
+            },
+        ]
+        let items = emit_watchdog_alerts(mut store, owner_caller(), alerts, T1)?
+        assert items.len() == 1
+        assert items[0].kind == "fyi"
+        assert items[0].state == "open"
+    }
+}

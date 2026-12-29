@@ -1,0 +1,119 @@
+namespace cohors_dux
+
+// JSON Schema strings for `t3 thread start|send --output-schema <file>` and matching
+// Blood `@derive(std.Json)` structs for structured gate outputs.
+
+/// One sourced claim returned by `explorator`.
+@derive(std.Json, Eq, Show)
+pub struct ResearchClaim {
+    pub claim: str
+    pub source: str
+}
+
+/// Structured output of Gate 1b (`explorator`).
+@derive(std.Json, Eq, Show)
+pub struct ResearchReport {
+    pub answer: str
+    pub claims: Vec<ResearchClaim> = []
+    pub open: Vec<str> = []
+    pub worktree: str = ""
+}
+
+/// Structured output of Gate 2 (`praefectus`) and fix/resume rounds.
+@derive(std.Json, Eq, Show)
+pub struct PraefectusReport {
+    /// `"done"`, `"blocked"`, or `"needs decision"`.
+    pub outcome: str
+    pub changed: str
+    pub evidence: str
+    pub branch: str
+    /// Full 40- or 64-char commit SHA of the worktree HEAD.
+    pub head: str
+    pub worktree: str
+    pub contract: str = ""
+}
+
+/// Structured output of Gate 4 (`quaesitor`) and Gate 5 (`provocator`).
+@derive(std.Json, Eq, Show)
+pub struct ReviewVerdict {
+    /// `"pass"` or `"fail"`.
+    pub verdict: str
+    pub findings: str
+    /// `"none"`, `"low"`, `"medium"`, or `"high"`.
+    pub severity: str
+}
+
+/// JSON Schema for `explorator` structured output.
+pub const EXPLORATOR_SCHEMA_JSON: str = """
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["answer", "claims", "open", "worktree"],
+  "properties": {
+    "answer": { "type": "string" },
+    "claims": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["claim", "source"],
+        "properties": {
+          "claim": { "type": "string" },
+          "source": { "type": "string" }
+        }
+      }
+    },
+    "open": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "worktree": { "type": "string" }
+  }
+}
+"""
+
+/// JSON Schema for `praefectus` structured output.
+pub const PRAEFECTUS_SCHEMA_JSON: str = """
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["outcome", "changed", "evidence", "branch", "head", "worktree", "contract"],
+  "properties": {
+    "outcome": { "type": "string", "enum": ["done", "blocked", "needs decision"] },
+    "changed": { "type": "string" },
+    "evidence": { "type": "string" },
+    "branch": { "type": "string" },
+    "head": { "type": "string" },
+    "worktree": { "type": "string" },
+    "contract": { "type": "string" }
+  }
+}
+"""
+
+/// JSON Schema for `quaesitor` and `provocator` structured review verdicts.
+pub const REVIEW_VERDICT_SCHEMA_JSON: str = """
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["verdict", "findings", "severity"],
+  "properties": {
+    "verdict": { "type": "string", "enum": ["pass", "fail"] },
+    "findings": { "type": "string" },
+    "severity": { "type": "string", "enum": ["none", "low", "medium", "high"] }
+  }
+}
+"""
+
+/// Writes a schema JSON file under `dir` (creating `dir` if needed) and returns its path.
+pub fn write_schema_file(dir: str, name: str, schema_json: str) -> str
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { e =>
+        fail cohors_core.CohorsError.storage("cannot create schema dir $dir: $e")
+    }
+    let path = std.path.join(dir, "$name.schema.json")
+    let _ = try { std.sys.write_text(path, schema_json)? } catch { e =>
+        fail cohors_core.CohorsError.storage("cannot write schema file $path: $e")
+    }
+    path
+}

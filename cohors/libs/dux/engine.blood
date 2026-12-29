@@ -1,0 +1,1766 @@
+namespace cohors_dux
+
+// Durable Blood `dux` gate engine replacing `cos/workflows/dux.ts`.
+//
+// Drives Gates 1-7 (`explorator`, `praefectus`, `verify`, `quaesitor`, `provocator`,
+// `await_decision`, `await_merge`, `merging`) in non-blocking ticks backed by
+// `bsqlite` (`workflow_runs`, `workflow_steps`, `effects`, `inbox_items`, `answers`).
+
+/// Maximum number of runs allowed in `praefectus` phase simultaneously on one host.
+pub const MAX_ACTIVE_PRAEFECTI: u64 = 4
+
+/// Per-step deadlines in seconds (matching `cos/workflows/dux.ts`: 1h, 4h, 2h, 48h).
+pub const EXPLORATOR_TIMEOUT_SECS: i64 = 3_600
+pub const PRAEFECTUS_TIMEOUT_SECS: i64 = 14_400
+pub const REVIEW_TIMEOUT_SECS: i64 = 7_200
+pub const ASK_TIMEOUT_SECS: i64 = 172_800
+
+/// Input to enqueue a new workflow run on the pinned repository owner host.
+@derive(std.Json, Eq, Show)
+pub struct StartRunInput {
+    pub request_id: str
+    pub task_id: str
+    pub repo_id: str
+    pub host_id: str
+    pub epoch: i64
+    pub workspace_id: str
+    pub project_path: str
+    pub base_ref: str
+    pub rigor: str
+    pub merge_approval: str
+    pub spec_text: str
+    pub models_json: str
+    pub verify_cmd: str
+    pub research_question: Option<str> = .None
+    pub merge_target: Option<str> = .None
+    pub now_iso: str = ""
+}
+
+/// One observable transition or alert emitted during `tick_runs`.
+@derive(std.Json, Eq, Show)
+pub struct DuxEvent {
+    pub run_id: str
+    pub task_id: str
+    pub kind: str
+    pub phase: str
+    pub detail: str
+}
+
+/// Durable run metadata stored in `workflow_runs.payload_json`.
+@derive(std.Json, Eq, Show)
+priv struct RunPayload {
+    rigor: str
+    merge_approval: str
+    merge_target: str
+    spec_text: str
+    models_json: str
+    verify_cmd: str
+    research_question: Option<str> = .None
+    research_notes: Option<str> = .None
+    worktree_path: Option<str> = .None
+    praefectus_thread_id: Option<str> = .None
+    verified_base_sha: Option<str> = .None
+    verified_head_sha: Option<str> = .None
+    verify_fix_done: bool = false
+    quaesitor_fix_done: bool = false
+    provocator_fix_done: bool = false
+    reviews: Vec<str> = []
+    decision_item_id: Option<str> = .None
+    merge_item_id: Option<str> = .None
+    step_ordinal: i64 = 0
+}
+
+@derive(std.Json)
+priv struct CancelRequestPayload {
+    run_id: str
+    reason: str
+}
+
+// --- Pure RFC-3339 deadline arithmetic ---
+
+priv fn parse_2(s: str, off: u64) -> i64 {
+    if off + 2 > s.len() { return 0 }
+    let sub: view str = s[off..(off + 2)]
+    try { std.num.parse_i64(sub.to_owned())? } catch {
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => 0
+    }
+}
+
+priv fn parse_4(s: str, off: u64) -> i64 {
+    if off + 4 > s.len() { return 0 }
+    let sub: view str = s[off..(off + 4)]
+    try { std.num.parse_i64(sub.to_owned())? } catch {
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => 0
+    }
+}
+
+/// Converts `"YYYY-MM-DDTHH:MM:SSZ"` to Unix epoch seconds (Howard Hinnant's civil inverse).
+pub fn parse_rfc3339_secs(iso: str) -> i64 {
+    if iso.len() < 19 {
+        return 0
+    }
+    let year = parse_4(iso, 0)
+    let month = parse_2(iso, 5)
+    let day = parse_2(iso, 8)
+    let hour = parse_2(iso, 11)
+    let min = parse_2(iso, 14)
+    let sec = parse_2(iso, 17)
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = if y >= 0 { y } else { y - 399 } / 400
+    let yoe = y - era * 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146097 + doe - 719468
+    days * 86400 + hour * 3600 + min * 60 + sec
+}
+
+/// Adds `delta_secs` to an RFC-3339 UTC timestamp string.
+pub fn add_seconds_rfc3339(iso: str, delta_secs: i64) -> str {
+    let base = parse_rfc3339_secs(iso)
+    cohors_domain.format_unix_secs_rfc3339(base + delta_secs)
+}
+
+// --- SQL & decoding helpers ---
+
+priv fn col_str(rows: bsqlite.RowSet, r: u64, c: u64) -> str {
+    if rows.cell(r, c) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+priv fn col_opt_str(rows: bsqlite.RowSet, r: u64, c: u64) -> Option<str> {
+    if rows.cell(r, c) is .Some(v) { v.as_str() } else { .None }
+}
+
+priv fn col_i64(rows: bsqlite.RowSet, r: u64, c: u64) -> i64 {
+    if rows.cell(r, c) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+}
+
+const RUN_SELECT_COLS: str = """
+    run_id, request_id, host_id, epoch, repo_id, workspace_id, project_path,
+    task_id, task_key, base_ref, branch, head_sha, phase, generation,
+    active_thread_id, deadline_at, payload_json, result_json, error, created_at, updated_at
+"""
+
+priv fn decode_run_row(rows: bsqlite.RowSet, r: u64) -> cohors_core.WorkflowRunRow {
+    cohors_core.WorkflowRunRow {
+        run_id: col_str(rows, r, 0),
+        request_id: col_str(rows, r, 1),
+        host_id: col_str(rows, r, 2),
+        epoch: col_i64(rows, r, 3),
+        repo_id: col_str(rows, r, 4),
+        workspace_id: col_str(rows, r, 5),
+        project_path: col_str(rows, r, 6),
+        task_id: col_str(rows, r, 7),
+        task_key: col_opt_str(rows, r, 8),
+        base_ref: col_str(rows, r, 9),
+        branch: col_str(rows, r, 10),
+        head_sha: col_opt_str(rows, r, 11),
+        phase: col_str(rows, r, 12),
+        generation: col_i64(rows, r, 13),
+        active_thread_id: col_opt_str(rows, r, 14),
+        deadline_at: col_opt_str(rows, r, 15),
+        payload_json: col_opt_str(rows, r, 16),
+        result_json: col_opt_str(rows, r, 17),
+        error: col_opt_str(rows, r, 18),
+        created_at: col_str(rows, r, 19),
+        updated_at: col_str(rows, r, 20),
+    }
+}
+
+/// Fetches one `WorkflowRunRow` by `run_id`.
+pub fn get_run(mut store: cohors_store.Store, run_id: str) -> cohors_core.WorkflowRunRow
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let rows = store.query_params(
+        "SELECT $RUN_SELECT_COLS FROM workflow_runs WHERE run_id = ?",
+        [bsqlite.OwnedVal.text(run_id)],
+    )?
+    if rows.len() == 0 {
+        fail cohors_core.CohorsError.not_found("workflow_run", run_id.clone())
+    }
+    decode_run_row(rows, 0)
+}
+
+/// Lists all `WorkflowRunRow`s ordered newest-first.
+pub fn list_runs(mut store: cohors_store.Store) -> Vec<cohors_core.WorkflowRunRow>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let rows = store.query(
+        "SELECT $RUN_SELECT_COLS FROM workflow_runs ORDER BY created_at DESC, run_id DESC",
+    )?
+    let out: Vec<cohors_core.WorkflowRunRow> = []
+    for i in 0..rows.len() {
+        out.push(decode_run_row(rows, i))
+    }
+    out
+}
+
+priv fn decode_run_payload(run: cohors_core.WorkflowRunRow) -> RunPayload fails { cohors_core.CohorsError } {
+    let .Some(pj) = run.payload_json else {
+        fail cohors_core.CohorsError.storage("workflow run ${run.run_id} missing payload_json")
+    }
+    try { std.json.decode<RunPayload>(pj)? } catch { e =>
+        fail cohors_core.CohorsError.storage("corrupt payload_json on run ${run.run_id}: $e")
+    }
+}
+
+priv fn check_repo_assignment_matches(
+    mut store: cohors_store.Store,
+    repo_id: str,
+    node_id: str,
+    epoch: i64,
+) -> bool
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let scope = "repo:$repo_id"
+    let rows = store.query_params(
+        "SELECT owner_id, epoch FROM assignments WHERE scope = ?",
+        [bsqlite.OwnedVal.text(scope)],
+    )?
+    if rows.len() == 0 {
+        return false
+    }
+    col_str(rows, 0, 0) == node_id && col_i64(rows, 0, 1) == epoch
+}
+
+priv fn acquire_repo_lock(store_path: str, repo_id: str) -> std.sys.Fs.Lock
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    let dir = std.path.parent(store_path) ?? "."
+    let safe_repo = repo_id.replace("/", "_").replace(":", "_")
+    let lock_path = std.path.join(dir, "repo-$safe_repo.lock")
+    cohors_store.take_service_lock(lock_path)?
+}
+
+priv fn upsert_run_state(
+    mut store: cohors_store.Store,
+    caller: cohors_rex_inbox.InboxCaller,
+    run: cohors_core.WorkflowRunRow,
+    payload: RunPayload,
+    phase: str,
+    generation: i64,
+    active_thread_id: Option<str>,
+    head_sha: Option<str>,
+    branch: str,
+    deadline_at: Option<str>,
+    result_json: Option<str>,
+    error: Option<str>,
+    now_iso: str,
+    req_suffix: str,
+) -> cohors_core.WorkflowRunRow
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    let up = cohors_replica.WorkflowRunUpsertPayload {
+        request_id: run.request_id.clone(),
+        host_id: run.host_id.clone(),
+        epoch: run.epoch,
+        repo_id: run.repo_id.clone(),
+        workspace_id: run.workspace_id.clone(),
+        project_path: run.project_path.clone(),
+        task_id: run.task_id.clone(),
+        task_key: run.task_key.clone(),
+        base_ref: run.base_ref.clone(),
+        branch: branch.clone(),
+        head_sha: head_sha.clone(),
+        phase: phase.clone(),
+        generation,
+        active_thread_id: active_thread_id.clone(),
+        deadline_at: deadline_at.clone(),
+        payload_json: .Some(std.json.encode(payload)),
+        result_json: result_json.clone(),
+        error: error.clone(),
+        created_at: run.created_at.clone(),
+        updated_at: now_iso.clone(),
+    }
+    let _ = cohors_replica.record(
+        mut store,
+        cohors_replica.Mutation {
+            kind: "workflow_run_upsert",
+            entity_id: run.run_id.clone(),
+            payload_json: std.json.encode(up),
+        },
+        cohors_replica.Observed.empty(),
+        caller.to_actor(),
+        "dux:${run.run_id}:$req_suffix",
+    )?
+    get_run(mut store, run.run_id)?
+}
+
+priv fn record_step(
+    mut store: cohors_store.Store,
+    caller: cohors_rex_inbox.InboxCaller,
+    run: cohors_core.WorkflowRunRow,
+    ordinal: i64,
+    phase: str,
+    thread_id: Option<str>,
+    head_sha: Option<str>,
+    deadline_at: Option<str>,
+    result_json: Option<str>,
+    error: Option<str>,
+    now_iso: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { cohors_core.CohorsError } {
+    let step = cohors_replica.WorkflowStepUpsertPayload {
+        run_id: run.run_id.clone(),
+        ordinal,
+        host_id: run.host_id.clone(),
+        workspace_id: run.workspace_id.clone(),
+        phase: phase.clone(),
+        thread_id: thread_id.clone(),
+        head_sha: head_sha.clone(),
+        deadline_at: deadline_at.clone(),
+        payload_json: .None,
+        result_json: result_json.clone(),
+        error: error.clone(),
+        created_at: now_iso.clone(),
+        updated_at: now_iso.clone(),
+    }
+    let _ = cohors_replica.record(
+        mut store,
+        cohors_replica.Mutation {
+            kind: "workflow_step_upsert",
+            entity_id: "${run.run_id}:step:$ordinal",
+            payload_json: std.json.encode(step),
+        },
+        cohors_replica.Observed.empty(),
+        caller.to_actor(),
+        "dux_step:${run.run_id}:$ordinal:$phase:$now_iso",
+    )?
+}
+
+priv struct FyiAlertSpec {
+    title: str
+    summary: str
+    req_id: str
+    now_iso: str
+}
+
+priv struct FailureInfo {
+    event_kind: str
+    reason: str
+    now_iso: str
+    req_suffix: str
+}
+
+priv fn settle_best_effort(tid: str) needs { T3Client } {
+    match try T3Client.settle_thread(tid) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+}
+
+priv fn open_fyi_alert(
+    mut store: cohors_store.Store,
+    caller: cohors_rex_inbox.InboxCaller,
+    owner_id: str,
+    task_id: Option<str>,
+    task_key: Option<str>,
+    run_id: Option<str>,
+    spec: FyiAlertSpec,
+) -> cohors_core.InboxItemRow
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    cohors_rex_inbox.create_item(
+        mut store,
+        caller,
+        cohors_rex_inbox.CreateInboxItemInput {
+            owner_id: owner_id.clone(),
+            generation: 1,
+            reply_host: .None,
+            kind: .Fyi,
+            task_id: task_id.clone(),
+            task_key: task_key.clone(),
+            run_id: run_id.clone(),
+            ask_name: .None,
+            reply_thread_id: .None,
+            expected_head_sha: .None,
+            title: spec.title.clone(),
+            summary: spec.summary.clone(),
+            payload_json: .None,
+            choices: ["ack"],
+            expires_at: .None,
+        },
+        spec.req_id,
+        spec.now_iso,
+    )?
+}
+
+/// Turns `cohors_domain.WatchdogAlert`s into `Fyi` inbox items owned by the local host.
+pub fn emit_watchdog_alerts(
+    mut store: cohors_store.Store,
+    caller: cohors_rex_inbox.InboxCaller,
+    alerts: Vec<cohors_domain.WatchdogAlert>,
+    now_iso: str,
+) -> Vec<cohors_core.InboxItemRow>
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    let ident = cohors_replica.local_identity(mut store)?
+    let out: Vec<cohors_core.InboxItemRow> = []
+    for a in alerts {
+        let item = open_fyi_alert(
+            mut store,
+            caller,
+            ident.node_id,
+            .None,
+            .None,
+            .None,
+            FyiAlertSpec {
+                title: "Watchdog alert: ${a.key}",
+                summary: a.message.clone(),
+                req_id: "watchdog:${a.key}:$now_iso",
+                now_iso: now_iso.clone(),
+            },
+        )?
+        out.push(item)
+    }
+    out
+}
+
+// --- Routing Intents (Start / Cancel) & Enqueue ---
+
+/// Routes a `run_start` request to the pinned owner of `repo:<input.repo_id>`.
+/// Can be called from any enrolled replica (e.g., laptop queuing a run for desktop).
+pub fn request_run_start(
+    mut store: cohors_store.Store,
+    caller: cohors_rex_inbox.InboxCaller,
+    input: StartRunInput,
+) -> str
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    let scope = "repo:${input.repo_id}"
+    let rows = store.query_params(
+        "SELECT owner_id, epoch FROM assignments WHERE scope = ?",
+        [bsqlite.OwnedVal.text(scope)],
+    )?
+    if rows.len() == 0 {
+        fail cohors_core.CohorsError.guard_denied("no repository owner assigned for $scope")
+    }
+    let owner_id = col_str(rows, 0, 0)
+    let epoch = col_i64(rows, 0, 1)
+    let req_id = "req_start_${input.request_id}"
+    let payload = cohors_replica.RequestCreatePayload {
+        owner_id,
+        epoch,
+        kind: "run_start",
+        payload_json: std.json.encode(input),
+    }
+    let _ = cohors_replica.record(
+        mut store,
+        cohors_replica.Mutation {
+            kind: "request_create",
+            entity_id: req_id.clone(),
+            payload_json: std.json.encode(payload),
+        },
+        cohors_replica.Observed.empty(),
+        caller.to_actor(),
+        "req_create:$req_id",
+    )?
+    req_id
+}
+
+/// Routes a `run_cancel` request to the pinned repository owner of `run_id`.
+pub fn request_run_cancel(
+    mut store: cohors_store.Store,
+    caller: cohors_rex_inbox.InboxCaller,
+    run_id: str,
+    reason: str,
+    request_id: str,
+) -> str
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    let run = get_run(mut store, run_id)?
+    let req_id = "req_cancel_$request_id"
+    let payload = cohors_replica.RequestCreatePayload {
+        owner_id: run.host_id,
+        epoch: run.epoch,
+        kind: "run_cancel",
+        payload_json: std.json.encode(CancelRequestPayload { run_id: run.run_id, reason: reason.clone() }),
+    }
+    let _ = cohors_replica.record(
+        mut store,
+        cohors_replica.Mutation {
+            kind: "request_create",
+            entity_id: req_id.clone(),
+            payload_json: std.json.encode(payload),
+        },
+        cohors_replica.Observed.empty(),
+        caller.to_actor(),
+        "req_create:$req_id",
+    )?
+    req_id
+}
+
+/// Enqueues a new durable `workflow_runs` row in `queued` phase on the pinned repository owner.
+/// Validates rigor, merge_approval, local workspace mapping, and repo assignment.
+/// Idempotent on `input.request_id`.
+pub fn enqueue_run(
+    mut store: cohors_store.Store,
+    caller: cohors_rex_inbox.InboxCaller,
+    input: StartRunInput,
+) -> cohors_core.WorkflowRunRow
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    let ident = cohors_replica.local_identity(mut store)?
+    if ident.recovery_mode {
+        fail cohors_core.CohorsError.guard_denied("cannot enqueue run while in recovery mode")
+    }
+    if input.request_id.trim().is_empty() || input.task_id.trim().is_empty() || input.repo_id.trim().is_empty() {
+        fail cohors_core.CohorsError.invalid_input("request_id, task_id, and repo_id are required")
+    }
+    let _ = cohors_core.Rigor.parse(input.rigor)?
+    if input.merge_approval != "auto" && input.merge_approval != "ask" {
+        fail cohors_core.CohorsError.invalid_input("merge_approval must be 'auto' or 'ask'")
+    }
+
+    // Idempotent check by request_id.
+    let existing = store.query_params(
+        "SELECT $RUN_SELECT_COLS FROM workflow_runs WHERE request_id = ?",
+        [bsqlite.OwnedVal.text(input.request_id)],
+    )?
+    if existing.len() > 0 {
+        return decode_run_row(existing, 0)
+    }
+
+    // Enforce pinned repository owner + epoch.
+    if input.host_id != ident.node_id {
+        fail cohors_core.CohorsError.guard_denied(
+            "run host_id (${input.host_id}) does not match local host (${ident.node_id}); route via request_run_start",
+        )
+    }
+    if !check_repo_assignment_matches(mut store, input.repo_id, ident.node_id, input.epoch)? {
+        fail cohors_core.CohorsError.guard_denied(
+            "local host ${ident.node_id} does not hold current assignment for repo:${input.repo_id} at epoch ${input.epoch}",
+        )
+    }
+
+    // Validate local workspace mapping before use.
+    let ws_rows = store.query_params(
+        "SELECT host_id, path FROM workspaces WHERE id = ?",
+        [bsqlite.OwnedVal.text(input.workspace_id)],
+    )?
+    if ws_rows.len() == 0 {
+        fail cohors_core.CohorsError.not_found("workspace", input.workspace_id.clone())
+    }
+    let ws_host = col_str(ws_rows, 0, 0)
+    let ws_path = col_opt_str(ws_rows, 0, 1) ?? ""
+    if ws_host != ident.node_id || ws_path.trim().is_empty() {
+        fail cohors_core.CohorsError.guard_denied(
+            "workspace ${input.workspace_id} is not locally mapped to ${ident.node_id} with a valid path",
+        )
+    }
+
+    let task_key = cohors_replica.display_task_key(mut store, input.task_id)?
+    let now = if input.now_iso.trim().is_empty() { cohors_domain.now_rfc3339() } else { input.now_iso.clone() }
+    let run_id = "run_${cohors_replica.sha256_hex(std.bytes.of_str("${ident.origin}:${input.request_id}").view_of())[..16]}"
+    let branch = "cohors/${cohors_domain.ascii_to_lower(task_key)}"
+    let merge_target = match input.merge_target {
+        .Some(mt) => if mt.trim().is_empty() { input.base_ref.clone() } else { mt.clone() }
+        .None => input.base_ref.clone()
+    }
+
+    let payload = RunPayload {
+        rigor: input.rigor.clone(),
+        merge_approval: input.merge_approval.clone(),
+        merge_target,
+        spec_text: input.spec_text.clone(),
+        models_json: input.models_json.clone(),
+        verify_cmd: input.verify_cmd.clone(),
+        research_question: input.research_question.clone(),
+        research_notes: .None,
+        worktree_path: .None,
+        praefectus_thread_id: .None,
+        verified_base_sha: .None,
+        verified_head_sha: .None,
+        verify_fix_done: false,
+        quaesitor_fix_done: false,
+        provocator_fix_done: false,
+        reviews: [],
+        decision_item_id: .None,
+        merge_item_id: .None,
+        step_ordinal: 0,
+    }
+
+    let up = cohors_replica.WorkflowRunUpsertPayload {
+        request_id: input.request_id.clone(),
+        host_id: ident.node_id.clone(),
+        epoch: input.epoch,
+        repo_id: input.repo_id.clone(),
+        workspace_id: input.workspace_id.clone(),
+        project_path: input.project_path.clone(),
+        task_id: input.task_id.clone(),
+        task_key: .Some(task_key),
+        base_ref: input.base_ref.clone(),
+        branch,
+        head_sha: .None,
+        phase: "queued",
+        generation: 1,
+        active_thread_id: .None,
+        deadline_at: .None,
+        payload_json: .Some(std.json.encode(payload)),
+        result_json: .None,
+        error: .None,
+        created_at: now.clone(),
+        updated_at: now,
+    }
+    let _ = cohors_replica.record(
+        mut store,
+        cohors_replica.Mutation {
+            kind: "workflow_run_upsert",
+            entity_id: run_id.clone(),
+            payload_json: std.json.encode(up),
+        },
+        cohors_replica.Observed.empty(),
+        caller.to_actor(),
+        "enqueue:${input.request_id}",
+    )?
+    get_run(mut store, run_id)?
+}
+
+/// Cancels a run on its pinned owner host, settling any active thread and superseding open asks.
+pub fn cancel_run(
+    mut store: cohors_store.Store,
+    caller: cohors_rex_inbox.InboxCaller,
+    run_id: str,
+    reason: str,
+    now_iso: str,
+) -> cohors_core.WorkflowRunRow
+    needs { std.sys.Fs, std.sys.Clock, T3Client }
+    fails { cohors_core.CohorsError } {
+    let ident = cohors_replica.local_identity(mut store)?
+    let run = get_run(mut store, run_id)?
+    if !check_repo_assignment_matches(mut store, run.repo_id, ident.node_id, run.epoch)? {
+        fail cohors_core.CohorsError.guard_denied("local host is not pinned owner of run $run_id")
+    }
+    if run.active_thread_id is .Some(tid) {
+        settle_best_effort(tid)
+    }
+    // Supersede any open inbox items tied to this run.
+    let open_items = store.query_params(
+        "SELECT id FROM inbox_items WHERE run_id = ? AND state = 'open' AND owner_id = ?",
+        [bsqlite.OwnedVal.text(run_id), bsqlite.OwnedVal.text(ident.node_id)],
+    )?
+    for i in 0..open_items.len() {
+        let iid = col_str(open_items, i, 0)
+        let term = cohors_replica.InboxItemTerminalPayload {
+            state: "superseded",
+            resolution_choice: .None,
+            resolution_note: .Some("run canceled: $reason"),
+            resolved_by: .Some(ident.node_id.clone()),
+            resolved_at: .Some(now_iso.clone()),
+        }
+        let _ = cohors_replica.record(
+            mut store,
+            cohors_replica.Mutation {
+                kind: "inbox_item_terminal",
+                entity_id: iid.clone(),
+                payload_json: std.json.encode(term),
+            },
+            cohors_replica.Observed.empty(),
+            caller.to_actor(),
+            "cancel_sup:$run_id:$iid",
+        )?
+    }
+    let payload = decode_run_payload(run)?
+    upsert_run_state(
+        mut store,
+        caller,
+        run,
+        payload,
+        "canceled",
+        run.generation,
+        .None,
+        run.head_sha,
+        run.branch,
+        .None,
+        .None,
+        .Some(reason.clone()),
+        now_iso,
+        "cancel:$now_iso",
+    )?
+}
+
+// --- Durable effect helpers for crash-safe T3 start & Git push ---
+
+/// Starts a T3 thread with a durable effect claim keyed by `(run_id, step_ordinal, generation, action)`.
+/// If a previous process crashed after claiming the effect (before recording `thread_id`),
+/// reconciles via `T3Client.find_thread_by_title` — NEVER starts a duplicate thread!
+priv fn start_thread_durable(
+    mut store: cohors_store.Store,
+    run: cohors_core.WorkflowRunRow,
+    step_ordinal: i64,
+    action: str,
+    req: ThreadStartRequest,
+) -> Result<str, str>
+    needs { std.sys.Fs, T3Client }
+    fails { cohors_core.CohorsError } {
+    let eff_id = "dux:$action:${run.run_id}:$step_ordinal:${run.generation}"
+    let rows = store.query_params(
+        "SELECT state, external_id FROM effects WHERE effect_id = ?",
+        [bsqlite.OwnedVal.text(eff_id)],
+    )?
+    if rows.len() > 0 {
+        let st = col_str(rows, 0, 0)
+        let ext = col_opt_str(rows, 0, 1)
+        if st == "done" {
+            if ext is .Some(tid) && !tid.is_empty() {
+                return .Ok(tid)
+            }
+        }
+        if st == "fenced" {
+            return .Err("effect $eff_id is fenced; refusing execution")
+        }
+        if st == "claimed" {
+            // Reconcile with T3 before retrying!
+            if T3Client.find_thread_by_title(req.project_path, req.title)? is .Some(found_tid) {
+                let _ = store.exec_params(
+                    "UPDATE effects SET state = 'done', external_id = ?, error = NULL WHERE effect_id = ?",
+                    [bsqlite.OwnedVal.text(found_tid), bsqlite.OwnedVal.text(eff_id)],
+                )?
+                return .Ok(found_tid)
+            }
+            let _ = store.exec_params(
+                "UPDATE effects SET state = 'needs_reconciliation', error = 'unknown start_thread outcome after crash' WHERE effect_id = ?",
+                [bsqlite.OwnedVal.text(eff_id)],
+            )?
+            return .Err("ambiguous crash during $action ($eff_id); thread not found on reconcile")
+        }
+        return .Err("effect $eff_id is in state '$st'; manual reconciliation required")
+    }
+
+    // Claim effect BEFORE calling external T3Client.start_thread.
+    let _ = store.exec_params(
+        """
+        INSERT INTO effects(effect_id, owner_id, epoch, kind, target_id, state, payload_json, external_id, error)
+        VALUES (?, ?, ?, ?, ?, 'claimed', ?, NULL, NULL)
+        """,
+        [
+            bsqlite.OwnedVal.text(eff_id),
+            bsqlite.OwnedVal.text(run.host_id),
+            bsqlite.OwnedVal.Int(run.epoch),
+            bsqlite.OwnedVal.text("dux_$action"),
+            bsqlite.OwnedVal.text(run.run_id),
+            bsqlite.OwnedVal.text(req.title),
+        ],
+    )?
+
+    let start_res = try T3Client.start_thread(req)
+    match start_res {
+        .Ok(tid) => {
+            let _ = store.exec_params(
+                "UPDATE effects SET state = 'done', external_id = ?, error = NULL WHERE effect_id = ?",
+                [bsqlite.OwnedVal.text(tid), bsqlite.OwnedVal.text(eff_id)],
+            )?
+            .Ok(tid)
+        }
+        .Err(e) => {
+            let msg = e.text()
+            let _ = store.exec_params(
+                "UPDATE effects SET state = 'failed', error = ? WHERE effect_id = ?",
+                [bsqlite.OwnedVal.text(msg), bsqlite.OwnedVal.text(eff_id)],
+            )?
+            .Err(msg)
+        }
+    }
+}
+
+/// Extracts optional model selection for `role` from `models_json` (`WorkflowModelsResult`).
+priv fn role_model_from_json(models_json: str, role: str) -> Option<cohors_domain.WorkflowModel> {
+    if models_json.trim().is_empty() {
+        return .None
+    }
+    let parsed = try { std.json.decode<cohors_domain.WorkflowModelsResult>(models_json)? } catch {
+        std.json.Bad { .. } => return .None
+    }
+    if role == "explorator" { return parsed.explorator }
+    if role == "praefectus" { return parsed.praefectus }
+    if role == "quaesitor" { return parsed.quaesitor }
+    if role == "provocator" { return parsed.provocator }
+    .None
+}
+
+priv fn build_start_req(
+    run: cohors_core.WorkflowRunRow,
+    payload: RunPayload,
+    role: str,
+    title: str,
+    brief: str,
+    base_ref: Option<str>,
+    branch: Option<str>,
+) -> ThreadStartRequest {
+    let m = role_model_from_json(payload.models_json, role)
+    let provider: Option<str> = match m { .Some(wm) => .Some(wm.instance_id.clone()), .None => .None }
+    let model: Option<str> = match m { .Some(wm) => .Some(wm.model.clone()), .None => .None }
+    let options: Vec<cohors_domain.ModelOption> = match m { .Some(wm) => wm.options.clone(), .None => [] }
+    ThreadStartRequest {
+        project_path: run.project_path.clone(),
+        title: title.clone(),
+        brief: brief.clone(),
+        base_ref: base_ref.clone(),
+        branch: branch.clone(),
+        output_schema_path: .None,
+        provider,
+        model,
+        options,
+    }
+}
+
+/// Transitions to Gate 6 (`await_merge`) or directly to Gate 7 (`merging`) depending on `merge_approval`.
+priv fn enter_post_gates(
+    mut store: cohors_store.Store,
+    caller: cohors_rex_inbox.InboxCaller,
+    run: cohors_core.WorkflowRunRow,
+    mut payload: RunPayload,
+    head_sha: str,
+    now_iso: str,
+    step_tag: str,
+) -> DuxEvent
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    if payload.merge_approval == "ask" {
+        let task_key = run.task_key ?? run.task_id.clone()
+        let expires = add_seconds_rfc3339(now_iso, ASK_TIMEOUT_SECS)
+        let item = cohors_rex_inbox.create_item(
+            mut store,
+            caller,
+            cohors_rex_inbox.CreateInboxItemInput {
+                owner_id: run.host_id.clone(),
+                generation: run.generation,
+                reply_host: .None,
+                kind: .MergeApproval,
+                task_id: .Some(run.task_id.clone()),
+                task_key: .Some(task_key.clone()),
+                run_id: .Some(run.run_id.clone()),
+                ask_name: .Some("merge"),
+                reply_thread_id: .None,
+                expected_head_sha: .Some(head_sha.clone()),
+                title: "Merge $task_key into ${payload.merge_target}? (${payload.rigor} rigor)",
+                summary: "Gates passed at $head_sha. Reviews: ${std.text.join(payload.reviews, ", ")}",
+                payload_json: .None,
+                choices: ["merge", "hold"],
+                expires_at: .Some(expires.clone()),
+            },
+            "merge_ask:${run.run_id}:${run.generation}:$head_sha",
+            now_iso,
+        )?
+        payload.merge_item_id = .Some(item.id.clone())
+        let _ = upsert_run_state(
+            mut store,
+            caller,
+            run,
+            payload,
+            "await_merge",
+            run.generation,
+            .None,
+            .Some(head_sha.clone()),
+            run.branch,
+            .Some(expires),
+            .None,
+            .None,
+            now_iso,
+            "await_merge:$step_tag",
+        )?
+        return DuxEvent {
+            run_id: run.run_id.clone(),
+            task_id: run.task_id.clone(),
+            kind: "await_merge",
+            phase: "await_merge",
+            detail: "opened merge_approval ${item.id}",
+        }
+    }
+
+    let _ = upsert_run_state(
+        mut store,
+        caller,
+        run,
+        payload,
+        "merging",
+        run.generation,
+        .None,
+        .Some(head_sha.clone()),
+        run.branch,
+        .None,
+        .None,
+        .None,
+        now_iso,
+        "merging:$step_tag",
+    )?
+    DuxEvent {
+        run_id: run.run_id.clone(),
+        task_id: run.task_id.clone(),
+        kind: "phase_advanced",
+        phase: "merging",
+        detail: "auto merge ready",
+    }
+}
+
+priv fn fail_run_with_alert(
+    mut store: cohors_store.Store,
+    caller: cohors_rex_inbox.InboxCaller,
+    run: cohors_core.WorkflowRunRow,
+    payload: RunPayload,
+    info: FailureInfo,
+) -> DuxEvent
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    let _ = upsert_run_state(
+        mut store,
+        caller,
+        run,
+        payload,
+        "failed",
+        run.generation,
+        .None,
+        run.head_sha,
+        run.branch,
+        .None,
+        .None,
+        .Some(info.reason.clone()),
+        info.now_iso,
+        "fail:${info.req_suffix}",
+    )?
+    let task_key = run.task_key ?? run.task_id.clone()
+    let _ = open_fyi_alert(
+        mut store,
+        caller,
+        run.host_id,
+        .Some(run.task_id.clone()),
+        .Some(task_key.clone()),
+        .Some(run.run_id.clone()),
+        FyiAlertSpec {
+            title: "Run failed: $task_key (${run.phase})",
+            summary: info.reason.clone(),
+            req_id: "alert:${run.run_id}:${info.req_suffix}",
+            now_iso: info.now_iso.clone(),
+        },
+    )?
+    DuxEvent {
+        run_id: run.run_id.clone(),
+        task_id: run.task_id.clone(),
+        kind: info.event_kind.clone(),
+        phase: "failed",
+        detail: info.reason.clone(),
+    }
+}
+
+/// Drains pending `requests` (`run_start` / `run_cancel`) owned by the local host.
+priv fn drain_pending_requests(
+    mut store: cohors_store.Store,
+    caller: cohors_rex_inbox.InboxCaller,
+    local_node_id: str,
+    now_iso: str,
+) -> Vec<DuxEvent>
+    needs { std.sys.Fs, std.sys.Clock, T3Client }
+    fails { cohors_core.CohorsError } {
+    let events: Vec<DuxEvent> = []
+    let rows = store.query_params(
+        "SELECT id, kind, payload_json FROM requests WHERE owner_id = ? AND state = 'pending' ORDER BY id ASC",
+        [bsqlite.OwnedVal.text(local_node_id)],
+    )?
+    for i in 0..rows.len() {
+        let req_id = col_str(rows, i, 0)
+        let kind = col_str(rows, i, 1)
+        let pjson = col_str(rows, i, 2)
+        if kind == "run_start" {
+            let decoded = try { std.json.decode<StartRunInput>(pjson)? } catch { std.json.Bad { .. } => {
+                let _ = cohors_replica.record(
+                    mut store,
+                    cohors_replica.Mutation {
+                        kind: "request_verdict",
+                        entity_id: req_id.clone(),
+                        payload_json: std.json.encode(cohors_replica.RequestVerdictPayload { state: "refused", receipt_id: .None }),
+                    },
+                    cohors_replica.Observed.empty(),
+                    caller.to_actor(),
+                    "req_verd:$req_id",
+                )?
+                continue
+            } }
+            let enq = try enqueue_run(mut store, caller, decoded)
+            match enq {
+                .Ok(run) => {
+                    let _ = cohors_replica.record(
+                        mut store,
+                        cohors_replica.Mutation {
+                            kind: "request_verdict",
+                            entity_id: req_id.clone(),
+                            payload_json: std.json.encode(cohors_replica.RequestVerdictPayload {
+                                state: "accepted",
+                                receipt_id: .Some(run.run_id.clone()),
+                            }),
+                        },
+                        cohors_replica.Observed.empty(),
+                        caller.to_actor(),
+                        "req_verd:$req_id",
+                    )?
+                    events.push(DuxEvent {
+                        run_id: run.run_id,
+                        task_id: run.task_id,
+                        kind: "enqueued",
+                        phase: "queued",
+                        detail: "accepted routed start request $req_id",
+                    })
+                }
+                .Err(_) => {
+                    let _ = cohors_replica.record(
+                        mut store,
+                        cohors_replica.Mutation {
+                            kind: "request_verdict",
+                            entity_id: req_id.clone(),
+                            payload_json: std.json.encode(cohors_replica.RequestVerdictPayload { state: "refused", receipt_id: .None }),
+                        },
+                        cohors_replica.Observed.empty(),
+                        caller.to_actor(),
+                        "req_verd:$req_id",
+                    )?
+                }
+            }
+        } else if kind == "run_cancel" {
+            let decoded = try { std.json.decode<CancelRequestPayload>(pjson)? } catch { std.json.Bad { .. } => continue }
+            let can = try cancel_run(mut store, caller, decoded.run_id, decoded.reason, now_iso)
+            match can {
+                .Ok(run) => {
+                    let _ = cohors_replica.record(
+                        mut store,
+                        cohors_replica.Mutation {
+                            kind: "request_verdict",
+                            entity_id: req_id.clone(),
+                            payload_json: std.json.encode(cohors_replica.RequestVerdictPayload {
+                                state: "accepted",
+                                receipt_id: .Some(run.run_id.clone()),
+                            }),
+                        },
+                        cohors_replica.Observed.empty(),
+                        caller.to_actor(),
+                        "req_verd:$req_id",
+                    )?
+                    events.push(DuxEvent {
+                        run_id: run.run_id,
+                        task_id: run.task_id,
+                        kind: "canceled",
+                        phase: "canceled",
+                        detail: "accepted routed cancel request $req_id",
+                    })
+                }
+                .Err(_) => {
+                    let _ = cohors_replica.record(
+                        mut store,
+                        cohors_replica.Mutation {
+                            kind: "request_verdict",
+                            entity_id: req_id.clone(),
+                            payload_json: std.json.encode(cohors_replica.RequestVerdictPayload { state: "refused", receipt_id: .None }),
+                        },
+                        cohors_replica.Observed.empty(),
+                        caller.to_actor(),
+                        "req_verd:$req_id",
+                    )?
+                }
+            }
+        }
+    }
+    events
+}
+
+// --- Main Non-Blocking Tick Engine ---
+
+/// Advances every active `workflow_runs` row owned by this host by at most one
+/// non-blocking step, enforcing:
+/// - current repository assignment & epoch (no automatic failover)
+/// - max-4 concurrent `praefectus` cap
+/// - per-step deadlines (`1h` / `4h` / `2h` / `48h`)
+/// - crash-resumable durable effects for thread starts and Gate 7 push
+/// - strict Gate 7 revalidation under repo lock (exact approved SHA, unchanged base, FF only)
+pub fn tick_runs(
+    mut store: cohors_store.Store,
+    caller: cohors_rex_inbox.InboxCaller,
+    now_iso: str,
+) -> Vec<DuxEvent>
+    needs { std.sys.Fs, std.sys.Clock, T3Client, VerifyAndGit, cohors_rex_inbox.ReplyDelivery }
+    fails { cohors_core.CohorsError } {
+    let ident = cohors_replica.local_identity(mut store)?
+    if ident.recovery_mode {
+        fail cohors_core.CohorsError.guard_denied("cannot tick runs while in recovery mode")
+    }
+
+    let events = drain_pending_requests(mut store, caller, ident.node_id, now_iso)?
+
+    // Flush any pending inbox reply deliveries as part of the tick.
+    let _ = cohors_rex_inbox.retry_pending_deliveries(mut store, caller, now_iso)?
+
+    let rows = store.query_params(
+        """
+        SELECT $RUN_SELECT_COLS
+          FROM workflow_runs
+         WHERE host_id = ?
+           AND phase NOT IN ('done', 'failed', 'canceled')
+         ORDER BY created_at ASC, run_id ASC
+        """,
+        [bsqlite.OwnedVal.text(ident.node_id)],
+    )?
+
+    // Count currently active praefecti before advancing queued runs.
+    let active_praefecti: u64 = 0
+    for i in 0..rows.len() {
+        let p = col_str(rows, i, 12)
+        if p == "praefectus" {
+            active_praefecti += 1
+        }
+    }
+
+    for i in 0..rows.len() {
+        let run = decode_run_row(rows, i)
+        let payload = decode_run_payload(run)?
+
+        // 1. Verify current repository assignment & epoch.
+        if !check_repo_assignment_matches(mut store, run.repo_id, ident.node_id, run.epoch)? {
+            events.push(DuxEvent {
+                run_id: run.run_id,
+                task_id: run.task_id,
+                kind: "assignment_lost",
+                phase: run.phase,
+                detail: "host ${ident.node_id} no longer owns repo:${run.repo_id} at epoch ${run.epoch}",
+            })
+            continue
+        }
+
+        // 2. Enforce step deadline.
+        if run.deadline_at is .Some(dl) {
+            if !dl.is_empty() && cohors_replica.cmp_str_bytes(now_iso, dl) == .Greater {
+                if run.active_thread_id is .Some(tid) {
+                    settle_best_effort(tid)
+                }
+                let ev = fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "expired", reason: "step deadline $dl exceeded in phase '${run.phase}'", now_iso: now_iso.clone(), req_suffix: "deadline:$dl" })?
+                events.push(ev)
+                continue
+            }
+        }
+
+        // 3. Phase dispatch (one non-blocking step per run per tick).
+        if run.phase == "queued" {
+            if payload.research_question is .Some(q) {
+                let next_ord = payload.step_ordinal + 1
+                let task_key = run.task_key ?? run.task_id.clone()
+                let title = "explorator:${run.run_id}:$next_ord"
+                let req = build_start_req(
+                    run,
+                    payload,
+                    "explorator",
+                    title,
+                    "Research for $task_key: $q",
+                    .Some(run.base_ref.clone()),
+                    .None,
+                )
+                match start_thread_durable(mut store, run, next_ord, "explorator", req)? {
+                    .Ok(tid) => {
+                        let dl = add_seconds_rfc3339(now_iso, EXPLORATOR_TIMEOUT_SECS)
+                        payload.step_ordinal = next_ord
+                        let _ = upsert_run_state(
+                            mut store, caller, run, payload, "explorator", run.generation,
+                            .Some(tid.clone()), run.head_sha, run.branch, .Some(dl.clone()), .None, .None, now_iso, "exp:$next_ord",
+                        )?
+                        record_step(mut store, caller, run, next_ord, "explorator", .Some(tid), .None, .Some(dl), .None, .None, now_iso)?
+                        events.push(DuxEvent { run_id: run.run_id, task_id: run.task_id, kind: "step_started", phase: "explorator", detail: "started explorator" })
+                    }
+                    .Err(msg) => {
+                        events.push(fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: msg.clone(), now_iso: now_iso.clone(), req_suffix: "exp_err:$next_ord" })?)
+                    }
+                }
+                continue
+            }
+
+            // Concurrency cap: max 4 active praefecti at once.
+            if active_praefecti >= MAX_ACTIVE_PRAEFECTI {
+                continue
+            }
+            let next_ord = payload.step_ordinal + 1
+            let task_key = run.task_key ?? run.task_id.clone()
+            let title = "praefectus:${run.run_id}:$next_ord"
+            let brief = "Praefectus for $task_key.\nSpec:\n${payload.spec_text}\nVerify: ${payload.verify_cmd}"
+            let req = build_start_req(
+                run,
+                payload,
+                "praefectus",
+                title,
+                brief,
+                .Some(run.base_ref.clone()),
+                .Some(run.branch.clone()),
+            )
+            match start_thread_durable(mut store, run, next_ord, "praefectus", req)? {
+                .Ok(tid) => {
+                    let dl = add_seconds_rfc3339(now_iso, PRAEFECTUS_TIMEOUT_SECS)
+                    payload.step_ordinal = next_ord
+                    payload.praefectus_thread_id = .Some(tid.clone())
+                    let _ = upsert_run_state(
+                        mut store, caller, run, payload, "praefectus", run.generation,
+                        .Some(tid.clone()), run.head_sha, run.branch, .Some(dl.clone()), .None, .None, now_iso, "prae:$next_ord",
+                    )?
+                    record_step(mut store, caller, run, next_ord, "praefectus", .Some(tid), .None, .Some(dl), .None, .None, now_iso)?
+                    active_praefecti += 1
+                    events.push(DuxEvent { run_id: run.run_id, task_id: run.task_id, kind: "step_started", phase: "praefectus", detail: "started praefectus" })
+                }
+                .Err(msg) => {
+                    events.push(fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: msg.clone(), now_iso: now_iso.clone(), req_suffix: "prae_err:$next_ord" })?)
+                }
+            }
+            continue
+        }
+
+        if run.phase == "explorator" {
+            let .Some(tid) = run.active_thread_id else {
+                events.push(fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: "explorator phase missing active_thread_id", now_iso: now_iso.clone(), req_suffix: "exp_notid" })?)
+                continue
+            }
+            let show = T3Client.show_thread(tid)?
+            if is_thread_running(show.status) {
+                continue
+            }
+            settle_best_effort(tid)
+            payload.research_question = .None
+            if !is_thread_failed(show.status) {
+                if show.output_json is .Some(oj) {
+                    payload.research_notes = .Some(oj)
+                }
+            }
+            let _ = upsert_run_state(
+                mut store, caller, run, payload, "queued", run.generation,
+                .None, run.head_sha, run.branch, .None, .None, .None, now_iso, "exp_done",
+            )?
+            events.push(DuxEvent { run_id: run.run_id, task_id: run.task_id, kind: "phase_advanced", phase: "queued", detail: "explorator finished" })
+            continue
+        }
+
+        if run.phase == "praefectus" {
+            let .Some(tid) = run.active_thread_id else {
+                // Crash recovery: attempt to reconcile via durable effect + title before failing.
+                let title = "praefectus:${run.run_id}:${payload.step_ordinal}"
+                let req = build_start_req(run, payload, "praefectus", title, "", .None, .None)
+                match start_thread_durable(mut store, run, payload.step_ordinal, "praefectus", req)? {
+                    .Ok(found_tid) => {
+                        payload.praefectus_thread_id = .Some(found_tid.clone())
+                        let _ = upsert_run_state(
+                            mut store, caller, run, payload, "praefectus", run.generation,
+                            .Some(found_tid.clone()), run.head_sha, run.branch, run.deadline_at, .None, .None, now_iso, "prae_rec",
+                        )?
+                        events.push(DuxEvent { run_id: run.run_id, task_id: run.task_id, kind: "reconciled", phase: "praefectus", detail: "reconciled thread $found_tid" })
+                    }
+                    .Err(msg) => {
+                        events.push(fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: msg.clone(), now_iso: now_iso.clone(), req_suffix: "prae_rec_err" })?)
+                    }
+                }
+                continue
+            }
+            let show = T3Client.show_thread(tid)?
+            if is_thread_running(show.status) {
+                continue
+            }
+            if is_thread_failed(show.status) {
+                let err = show.error ?? "praefectus thread $tid ended with status ${show.status}"
+                events.push(fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: err.clone(), now_iso: now_iso.clone(), req_suffix: "prae_fail" })?)
+                continue
+            }
+            let .Some(oj) = show.output_json else {
+                events.push(fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: "praefectus completed without structured output", now_iso: now_iso.clone(), req_suffix: "prae_noout" })?)
+                continue
+            }
+            let report = try { std.json.decode<PraefectusReport>(oj)? } catch { e => {
+                events.push(fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: "invalid PraefectusReport JSON: $e", now_iso: now_iso.clone(), req_suffix: "prae_badjson" })?)
+                continue
+            } }
+
+            payload.worktree_path = .Some(report.worktree.clone())
+            payload.praefectus_thread_id = .Some(tid.clone())
+
+            if report.outcome == "blocked" || report.outcome == "needs decision" {
+                let task_key = run.task_key ?? run.task_id.clone()
+                let expires = add_seconds_rfc3339(now_iso, ASK_TIMEOUT_SECS)
+                let dec = cohors_rex_inbox.create_item(
+                    mut store,
+                    caller,
+                    cohors_rex_inbox.CreateInboxItemInput {
+                        owner_id: run.host_id.clone(),
+                        generation: run.generation,
+                        reply_host: .None,
+                        kind: .Decision,
+                        task_id: .Some(run.task_id.clone()),
+                        task_key: .Some(task_key.clone()),
+                        run_id: .Some(run.run_id.clone()),
+                        ask_name: .Some("decision"),
+                        reply_thread_id: .None,
+                        expected_head_sha: .None,
+                        title: "$task_key: ${report.outcome}",
+                        summary: "${report.changed}\n${report.evidence}",
+                        payload_json: .Some(oj),
+                        choices: ["resume", "cancel"],
+                        expires_at: .Some(expires.clone()),
+                    },
+                    "decision:${run.run_id}:${run.generation}:${payload.step_ordinal}",
+                    now_iso,
+                )?
+                payload.decision_item_id = .Some(dec.id.clone())
+                let _ = upsert_run_state(
+                    mut store, caller, run, payload, "await_decision", run.generation,
+                    .None, .Some(report.head), report.branch, .Some(expires), .None, .None, now_iso, "await_dec:${payload.step_ordinal}",
+                )?
+                events.push(DuxEvent { run_id: run.run_id, task_id: run.task_id, kind: "await_decision", phase: "await_decision", detail: "opened decision ${dec.id}" })
+                continue
+            }
+
+            // Outcome "done" -> transition to Gate 3 (`verify`).
+            let _ = upsert_run_state(
+                mut store, caller, run, payload, "verify", run.generation,
+                .None, .Some(report.head), report.branch, .None, .None, .None, now_iso, "to_verify:${payload.step_ordinal}",
+            )?
+            events.push(DuxEvent { run_id: run.run_id, task_id: run.task_id, kind: "phase_advanced", phase: "verify", detail: "praefectus done; entering verify" })
+            continue
+        }
+
+        if run.phase == "await_decision" {
+            let .Some(dec_id) = payload.decision_item_id else {
+                events.push(fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: "await_decision missing decision_item_id", now_iso: now_iso.clone(), req_suffix: "dec_missing" })?)
+                continue
+            }
+            let item = cohors_rex_inbox.get_item(mut store, dec_id)?
+            if item.state == "open" {
+                continue
+            }
+            if item.state == "resolved" && item.resolution_choice == .Some("resume") {
+                let .Some(prae_tid) = payload.praefectus_thread_id else {
+                    events.push(fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: "cannot resume: missing praefectus_thread_id", now_iso: now_iso.clone(), req_suffix: "dec_notid" })?)
+                    continue
+                }
+                let note = item.resolution_note ?? ""
+                let resume_body = "Rex chose to resume ($note). Finish the task and submit PraefectusReport."
+                T3Client.send_message(prae_tid, resume_body, .None)?
+                let next_gen = run.generation + 1
+                let next_ord = payload.step_ordinal + 1
+                let dl = add_seconds_rfc3339(now_iso, PRAEFECTUS_TIMEOUT_SECS)
+                payload.step_ordinal = next_ord
+                payload.decision_item_id = .None
+                let _ = upsert_run_state(
+                    mut store, caller, run, payload, "praefectus", next_gen,
+                    .Some(prae_tid.clone()), run.head_sha, run.branch, .Some(dl), .None, .None, now_iso, "resumed:$next_gen",
+                )?
+                events.push(DuxEvent { run_id: run.run_id, task_id: run.task_id, kind: "phase_advanced", phase: "praefectus", detail: "resumed praefectus on rex decision" })
+                continue
+            }
+            // Canceled, expired, or superseded.
+            let reason = "decision $dec_id ended as ${item.state} (${item.resolution_choice ?? "none"})"
+            let _ = upsert_run_state(
+                mut store, caller, run, payload, "canceled", run.generation,
+                .None, run.head_sha, run.branch, .None, .None, .Some(reason.clone()), now_iso, "dec_cancel",
+            )?
+            events.push(DuxEvent { run_id: run.run_id, task_id: run.task_id, kind: "canceled", phase: "canceled", detail: reason })
+            continue
+        }
+
+        if run.phase == "verify" {
+            let .Some(wt) = payload.worktree_path else {
+                events.push(fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: "verify missing worktree_path", now_iso: now_iso.clone(), req_suffix: "ver_nowt" })?)
+                continue
+            }
+            let .Some(expected_sha) = run.head_sha else {
+                events.push(fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: "verify missing head_sha", now_iso: now_iso.clone(), req_suffix: "ver_nosha" })?)
+                continue
+            }
+            let actual_sha = VerifyAndGit.rev_parse_head(wt)?
+            if actual_sha != expected_sha {
+                events.push(fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: "worktree head $actual_sha != reported $expected_sha", now_iso: now_iso.clone(), req_suffix: "ver_shamismatch" })?)
+                continue
+            }
+            let vres = VerifyAndGit.run_verify(wt, payload.verify_cmd)?
+            if !vres.passed {
+                if !payload.verify_fix_done {
+                    if payload.praefectus_thread_id is .Some(prae_tid) {
+                        payload.verify_fix_done = true
+                        let next_ord = payload.step_ordinal + 1
+                        payload.step_ordinal = next_ord
+                        T3Client.send_message(prae_tid, "Verify failed:\n${vres.output}\nFix, commit, and resubmit.", .None)?
+                        let dl = add_seconds_rfc3339(now_iso, REVIEW_TIMEOUT_SECS)
+                        let _ = upsert_run_state(
+                            mut store, caller, run, payload, "praefectus", run.generation,
+                            .Some(prae_tid.clone()), run.head_sha, run.branch, .Some(dl), .None, .None, now_iso, "ver_fix:$next_ord",
+                        )?
+                        events.push(DuxEvent { run_id: run.run_id, task_id: run.task_id, kind: "verify_failed", phase: "praefectus", detail: "sent verify fix round" })
+                        continue
+                    }
+                }
+                events.push(fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "verify_failed", reason: "verify failed: ${vres.output}", now_iso: now_iso.clone(), req_suffix: "ver_fail" })?)
+                continue
+            }
+
+            // Record verified base & head SHAs for Gate 7 revalidation.
+            let base_sha = VerifyAndGit.remote_ref_sha(run.project_path, payload.merge_target)?
+            payload.verified_base_sha = .Some(base_sha)
+            payload.verified_head_sha = .Some(expected_sha.clone())
+            payload.reviews.push("verify: pass")
+
+            if payload.rigor == "low" {
+                let ev = enter_post_gates(mut store, caller, run, mut payload, expected_sha, now_iso, "low_ver")?
+                events.push(ev)
+                continue
+            }
+
+            // Medium / High rigor -> Gate 4 (`quaesitor`).
+            let next_ord = payload.step_ordinal + 1
+            let title = "quaesitor:${run.run_id}:$next_ord"
+            let req = build_start_req(
+                run,
+                payload,
+                "quaesitor",
+                title,
+                "Review ${run.task_key ?? run.task_id} at $expected_sha.",
+                .Some(expected_sha.clone()),
+                .None,
+            )
+            match start_thread_durable(mut store, run, next_ord, "quaesitor", req)? {
+                .Ok(qtid) => {
+                    let dl = add_seconds_rfc3339(now_iso, REVIEW_TIMEOUT_SECS)
+                    payload.step_ordinal = next_ord
+                    let _ = upsert_run_state(
+                        mut store, caller, run, payload, "review", run.generation,
+                        .Some(qtid.clone()), .Some(expected_sha.clone()), run.branch, .Some(dl.clone()), .None, .None, now_iso, "rev:$next_ord",
+                    )?
+                    record_step(mut store, caller, run, next_ord, "review", .Some(qtid), .Some(expected_sha.clone()), .Some(dl), .None, .None, now_iso)?
+                    events.push(DuxEvent { run_id: run.run_id, task_id: run.task_id, kind: "verify_passed", phase: "review", detail: "started quaesitor" })
+                }
+                .Err(msg) => {
+                    events.push(fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: msg.clone(), now_iso: now_iso.clone(), req_suffix: "rev_err:$next_ord" })?)
+                }
+            }
+            continue
+        }
+
+        if run.phase == "review" {
+            let .Some(qtid) = run.active_thread_id else {
+                events.push(fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: "review phase missing active_thread_id", now_iso: now_iso.clone(), req_suffix: "rev_notid" })?)
+                continue
+            }
+            let show = T3Client.show_thread(qtid)?
+            if is_thread_running(show.status) {
+                continue
+            }
+            settle_best_effort(qtid)
+            if is_thread_failed(show.status) {
+                events.push(fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: show.error ?? "quaesitor failed", now_iso: now_iso.clone(), req_suffix: "rev_fail" })?)
+                continue
+            }
+            let .Some(oj) = show.output_json else {
+                events.push(fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: "quaesitor returned no output", now_iso: now_iso.clone(), req_suffix: "rev_noout" })?)
+                continue
+            }
+            let verdict = try { std.json.decode<ReviewVerdict>(oj)? } catch { e => {
+                events.push(fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: "invalid ReviewVerdict: $e", now_iso: now_iso.clone(), req_suffix: "rev_badjson" })?)
+                continue
+            } }
+            payload.reviews.push("quaesitor: ${verdict.verdict} (${verdict.severity})")
+
+            if verdict.verdict == "fail" {
+                if !payload.quaesitor_fix_done {
+                    if payload.praefectus_thread_id is .Some(prae_tid) {
+                        payload.quaesitor_fix_done = true
+                        let next_ord = payload.step_ordinal + 1
+                        payload.step_ordinal = next_ord
+                        T3Client.send_message(prae_tid, "Quaesitor findings:\n${verdict.findings}\nFix and resubmit.", .None)?
+                        let dl = add_seconds_rfc3339(now_iso, REVIEW_TIMEOUT_SECS)
+                        let _ = upsert_run_state(
+                            mut store, caller, run, payload, "praefectus", run.generation,
+                            .Some(prae_tid.clone()), run.head_sha, run.branch, .Some(dl), .None, .None, now_iso, "rev_fix:$next_ord",
+                        )?
+                        events.push(DuxEvent { run_id: run.run_id, task_id: run.task_id, kind: "phase_advanced", phase: "praefectus", detail: "sent quaesitor fix round" })
+                        continue
+                    }
+                }
+                events.push(fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: "quaesitor rejected: ${verdict.findings}", now_iso: now_iso.clone(), req_suffix: "rev_rej" })?)
+                continue
+            }
+
+            let head_sha = run.head_sha ?? ""
+            if payload.rigor == "high" {
+                let next_ord = payload.step_ordinal + 1
+                let title = "provocator:${run.run_id}:$next_ord"
+                let req = build_start_req(
+                    run,
+                    payload,
+                    "provocator",
+                    title,
+                    "Adversarial challenge for ${run.task_key ?? run.task_id} at $head_sha.",
+                    .Some(head_sha.clone()),
+                    .None,
+                )
+                match start_thread_durable(mut store, run, next_ord, "provocator", req)? {
+                    .Ok(ptid) => {
+                        let dl = add_seconds_rfc3339(now_iso, REVIEW_TIMEOUT_SECS)
+                        payload.step_ordinal = next_ord
+                        let _ = upsert_run_state(
+                            mut store, caller, run, payload, "challenge", run.generation,
+                            .Some(ptid.clone()), .Some(head_sha.clone()), run.branch, .Some(dl.clone()), .None, .None, now_iso, "chal:$next_ord",
+                        )?
+                        record_step(mut store, caller, run, next_ord, "challenge", .Some(ptid), .Some(head_sha.clone()), .Some(dl), .None, .None, now_iso)?
+                        events.push(DuxEvent { run_id: run.run_id, task_id: run.task_id, kind: "phase_advanced", phase: "challenge", detail: "started provocator" })
+                    }
+                    .Err(msg) => {
+                        events.push(fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: msg.clone(), now_iso: now_iso.clone(), req_suffix: "chal_err:$next_ord" })?)
+                    }
+                }
+                continue
+            }
+
+            let ev = enter_post_gates(mut store, caller, run, mut payload, head_sha, now_iso, "med_pass")?
+            events.push(ev)
+            continue
+        }
+
+        if run.phase == "challenge" {
+            let .Some(ptid) = run.active_thread_id else {
+                events.push(fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: "challenge phase missing active_thread_id", now_iso: now_iso.clone(), req_suffix: "chal_notid" })?)
+                continue
+            }
+            let show = T3Client.show_thread(ptid)?
+            if is_thread_running(show.status) {
+                continue
+            }
+            settle_best_effort(ptid)
+            if is_thread_failed(show.status) {
+                events.push(fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: show.error ?? "provocator failed", now_iso: now_iso.clone(), req_suffix: "chal_fail" })?)
+                continue
+            }
+            let .Some(oj) = show.output_json else {
+                events.push(fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: "provocator returned no output", now_iso: now_iso.clone(), req_suffix: "chal_noout" })?)
+                continue
+            }
+            let verdict = try { std.json.decode<ReviewVerdict>(oj)? } catch { e => {
+                events.push(fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: "invalid ReviewVerdict: $e", now_iso: now_iso.clone(), req_suffix: "chal_badjson" })?)
+                continue
+            } }
+            payload.reviews.push("provocator: ${verdict.verdict} (${verdict.severity})")
+
+            if verdict.verdict == "fail" && verdict.severity == "high" {
+                events.push(fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: "provocator high-severity break: ${verdict.findings}", now_iso: now_iso.clone(), req_suffix: "chal_high" })?)
+                continue
+            }
+            if verdict.verdict == "fail" && verdict.severity == "medium" {
+                if !payload.provocator_fix_done {
+                    if payload.praefectus_thread_id is .Some(prae_tid) {
+                        payload.provocator_fix_done = true
+                        let next_ord = payload.step_ordinal + 1
+                        payload.step_ordinal = next_ord
+                        T3Client.send_message(prae_tid, "Provocator medium findings:\n${verdict.findings}\nFix and resubmit.", .None)?
+                        let dl = add_seconds_rfc3339(now_iso, REVIEW_TIMEOUT_SECS)
+                        let _ = upsert_run_state(
+                            mut store, caller, run, payload, "praefectus", run.generation,
+                            .Some(prae_tid.clone()), run.head_sha, run.branch, .Some(dl), .None, .None, now_iso, "chal_fix:$next_ord",
+                        )?
+                        events.push(DuxEvent { run_id: run.run_id, task_id: run.task_id, kind: "phase_advanced", phase: "praefectus", detail: "sent provocator fix round" })
+                        continue
+                    }
+                }
+                events.push(fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: "provocator medium break after fix: ${verdict.findings}", now_iso: now_iso.clone(), req_suffix: "chal_med2" })?)
+                continue
+            }
+
+            let head_sha = run.head_sha ?? ""
+            let ev = enter_post_gates(mut store, caller, run, mut payload, head_sha, now_iso, "high_pass")?
+            events.push(ev)
+            continue
+        }
+
+        if run.phase == "await_merge" {
+            let .Some(mid) = payload.merge_item_id else {
+                events.push(fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: "await_merge missing merge_item_id", now_iso: now_iso.clone(), req_suffix: "am_missing" })?)
+                continue
+            }
+            let item = cohors_rex_inbox.get_item(mut store, mid)?
+            if item.state == "open" {
+                continue
+            }
+            if item.state == "resolved" && item.resolution_choice == .Some("merge") {
+                let _ = upsert_run_state(
+                    mut store, caller, run, payload, "merging", run.generation,
+                    .None, run.head_sha, run.branch, .None, .None, .None, now_iso, "am_approved",
+                )?
+                events.push(DuxEvent { run_id: run.run_id, task_id: run.task_id, kind: "phase_advanced", phase: "merging", detail: "rex approved merge" })
+                continue
+            }
+            if item.state == "resolved" && item.resolution_choice == .Some("hold") {
+                let _ = upsert_run_state(
+                    mut store, caller, run, payload, "canceled", run.generation,
+                    .None, run.head_sha, run.branch, .None, .None, .Some("Rex held; no merge performed."), now_iso, "am_hold",
+                )?
+                events.push(DuxEvent { run_id: run.run_id, task_id: run.task_id, kind: "held", phase: "canceled", detail: "Rex held; no merge performed." })
+                continue
+            }
+            events.push(fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: "merge_approval $mid ended as ${item.state}", now_iso: now_iso.clone(), req_suffix: "am_ended" })?)
+            continue
+        }
+
+        if run.phase == "merging" {
+            let ev = execute_gate7_merge(mut store, caller, run, payload, ident.node_id, now_iso)?
+            events.push(ev)
+            continue
+        }
+    }
+
+    events
+}
+
+/// Gate 7: consumes the accepted merge receipt ONCE under the repository lock.
+/// Revalidates assignment, approval tuple, exact worktree HEAD, unchanged verified base,
+/// and remote ancestor check. Pushes the exact immutable object SHA fast-forward only.
+priv fn execute_gate7_merge(
+    mut store: cohors_store.Store,
+    caller: cohors_rex_inbox.InboxCaller,
+    run: cohors_core.WorkflowRunRow,
+    payload: RunPayload,
+    local_node_id: str,
+    now_iso: str,
+) -> DuxEvent
+    needs { std.sys.Fs, std.sys.Clock, VerifyAndGit }
+    fails { cohors_core.CohorsError } {
+    let repo_lock = acquire_repo_lock(store.path, run.repo_id)?
+    defer std.sys.Fs.Lock.release(move repo_lock)
+
+    // 1. Revalidate assignment under repo lock.
+    if !check_repo_assignment_matches(mut store, run.repo_id, local_node_id, run.epoch)? {
+        return fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: "assignment lost before Gate 7 push", now_iso: now_iso.clone(), req_suffix: "g7_assign" })?
+    }
+
+    let .Some(approved_sha) = run.head_sha else {
+        return fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: "Gate 7 missing head_sha", now_iso: now_iso.clone(), req_suffix: "g7_nosha" })?
+    }
+    let .Some(wt) = payload.worktree_path else {
+        return fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: "Gate 7 missing worktree_path", now_iso: now_iso.clone(), req_suffix: "g7_nowt" })?
+    }
+
+    // 2. If merge_approval == "ask", revalidate the exact accepted receipt tuple.
+    if payload.merge_approval == "ask" {
+        let .Some(mid) = payload.merge_item_id else {
+            return fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: "Gate 7 missing merge_item_id", now_iso: now_iso.clone(), req_suffix: "g7_nomid" })?
+        }
+        let ans_rows = store.query_params(
+            """
+            SELECT choice, generation, task_id, run_id, expected_head_sha, receipt_id
+              FROM answers
+             WHERE item_id = ? AND state = 'accepted'
+            """,
+            [bsqlite.OwnedVal.text(mid)],
+        )?
+        if ans_rows.len() != 1 {
+            return fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: "Gate 7 requires exactly one accepted merge receipt", now_iso: now_iso.clone(), req_suffix: "g7_norcpt" })?
+        }
+        let a_choice = col_str(ans_rows, 0, 0)
+        let a_gen = col_i64(ans_rows, 0, 1)
+        let a_task = col_opt_str(ans_rows, 0, 2)
+        let a_run = col_opt_str(ans_rows, 0, 3)
+        let a_sha = col_opt_str(ans_rows, 0, 4)
+        if a_choice != "merge"
+            || a_gen != run.generation
+            || a_task != .Some(run.task_id.clone())
+            || a_run != .Some(run.run_id.clone())
+            || a_sha != .Some(approved_sha.clone()) {
+            return fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: "Gate 7 approval tuple mismatch; receipt cannot authorize another head", now_iso: now_iso.clone(), req_suffix: "g7_tuple" })?
+        }
+    }
+
+    // 3. Revalidate current worktree HEAD == exact approved object ID.
+    let actual_head = VerifyAndGit.rev_parse_head(wt)?
+    if actual_head != approved_sha {
+        return fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: "Gate 7 aborted: worktree HEAD changed ($actual_head != $approved_sha)", now_iso: now_iso.clone(), req_suffix: "g7_headmoved" })?
+    }
+
+    // 4. Revalidate remote ref matches verified base and is an ancestor of approved_sha.
+    //    NEVER rebase under an approval and NEVER force push!
+    let remote_sha = VerifyAndGit.remote_ref_sha(run.project_path, payload.merge_target)?
+    if payload.verified_base_sha is .Some(vbase) {
+        if remote_sha != vbase {
+            return fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: "Gate 7 stopped for review: remote ${payload.merge_target} moved ($vbase -> $remote_sha); never rebase under approval", now_iso: now_iso.clone(), req_suffix: "g7_basemoved" })?
+        }
+    }
+    if !VerifyAndGit.is_ancestor(wt, remote_sha, approved_sha)? {
+        return fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: "Gate 7 stopped for review: remote ${payload.merge_target} ($remote_sha) diverged from $approved_sha", now_iso: now_iso.clone(), req_suffix: "g7_diverged" })?
+    }
+
+    // 5. Durable push effect: consume once; reconcile if previously claimed across a crash.
+    let push_eff_id = "dux:push:${run.run_id}:${run.generation}:$approved_sha"
+    let eff_rows = store.query_params(
+        "SELECT state FROM effects WHERE effect_id = ?",
+        [bsqlite.OwnedVal.text(push_eff_id)],
+    )?
+    if eff_rows.len() > 0 {
+        let est = col_str(eff_rows, 0, 0)
+        if est == "fenced" {
+            return fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: "Gate 7 push effect is fenced", now_iso: now_iso.clone(), req_suffix: "g7_fenced" })?
+        }
+        if est == "claimed" {
+            if remote_sha == approved_sha {
+                let _ = store.exec_params(
+                    "UPDATE effects SET state = 'done', external_id = ? WHERE effect_id = ?",
+                    [bsqlite.OwnedVal.text(approved_sha), bsqlite.OwnedVal.text(push_eff_id)],
+                )?
+            } else {
+                let _ = store.exec_params(
+                    "UPDATE effects SET state = 'needs_reconciliation', error = 'unknown push outcome after crash' WHERE effect_id = ?",
+                    [bsqlite.OwnedVal.text(push_eff_id)],
+                )?
+                return fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: "Gate 7 crash after push claim; remote not at $approved_sha — stopped for reconciliation", now_iso: now_iso.clone(), req_suffix: "g7_crashrec" })?
+            }
+        } else if est != "done" {
+            return fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: "Gate 7 push effect in state '$est'", now_iso: now_iso.clone(), req_suffix: "g7_effstate" })?
+        }
+    } else {
+        let _ = store.exec_params(
+            """
+            INSERT INTO effects(effect_id, owner_id, epoch, kind, target_id, state, payload_json, external_id, error)
+            VALUES (?, ?, ?, 'dux_push', ?, 'claimed', ?, NULL, NULL)
+            """,
+            [
+                bsqlite.OwnedVal.text(push_eff_id),
+                bsqlite.OwnedVal.text(local_node_id),
+                bsqlite.OwnedVal.Int(run.epoch),
+                bsqlite.OwnedVal.text(run.run_id),
+                bsqlite.OwnedVal.text(approved_sha),
+            ],
+        )?
+        let pres = VerifyAndGit.push_fast_forward(wt, approved_sha, payload.merge_target)?
+        if !pres.ok {
+            let _ = store.exec_params(
+                "UPDATE effects SET state = 'failed', error = ? WHERE effect_id = ?",
+                [bsqlite.OwnedVal.text(pres.detail), bsqlite.OwnedVal.text(push_eff_id)],
+            )?
+            return fail_run_with_alert(mut store, caller, run, payload, FailureInfo { event_kind: "failed", reason: "Gate 7 push rejected: ${pres.detail}", now_iso: now_iso.clone(), req_suffix: "g7_pushfail" })?
+        }
+        let _ = store.exec_params(
+            "UPDATE effects SET state = 'done', external_id = ?, error = NULL WHERE effect_id = ?",
+            [bsqlite.OwnedVal.text(pres.pushed_sha), bsqlite.OwnedVal.text(push_eff_id)],
+        )?
+    }
+
+    // 6. Best-effort worktree cleanup (never fails a landed merge).
+    match try VerifyAndGit.cleanup_worktree(run.project_path, wt, run.branch) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+
+    let _ = upsert_run_state(
+        mut store,
+        caller,
+        run,
+        payload,
+        "done",
+        run.generation,
+        .None,
+        .Some(approved_sha.clone()),
+        run.branch,
+        .None,
+        .Some("{\"outcome\":\"merged\",\"head\":\"$approved_sha\"}"),
+        .None,
+        now_iso,
+        "g7_done",
+    )?
+    DuxEvent {
+        run_id: run.run_id.clone(),
+        task_id: run.task_id.clone(),
+        kind: "merged",
+        phase: "done",
+        detail: "fast-forward pushed $approved_sha to ${payload.merge_target}",
+    }
+}

@@ -1,0 +1,1201 @@
+namespace cohors_server
+
+// Single-writer `ServerState` and zero-trap `http.Exchange` layer wiring:
+// - `cohors_board_web` live SSR pages (`/`, `/board`, `/inbox`, `/runs`, `/conflicts`, `/settings`, `/task/{key}`)
+// - Ticket redemption (`GET /auth/ticket?t=...`) -> `HttpOnly; SameSite=Lax` cookie
+// - Strict static asset allowlist (`/assets/blood-dom.min.js`, `/assets/base.css`)
+// - Live SSE stream (`/events?sid=...`) with principal binding & revocation eviction
+// - Live UI events (`/event?sid=...`) with `from_board_page` + CSRF
+// - Full JSON REST API (`/api/health`, `/api/board`, `/api/tasks`, `/api/task/{key}*`,
+//   `/api/inbox*`, `/api/runs*`, `/api/config`, `/api/projects`)
+
+/// Shared single-writer state owned by the daemon and accessed under one `Mutex`.
+/// Never perform blocking network/disk I/O or `SseHub` wakes while holding this mutex.
+pub linear struct ServerState {
+    pub store: cohors_store.Store
+    pub hub: cohors_board_web.BoardUiHub
+    pub sessions: SessionStore
+    pub clock: ClockGuard
+    pub allowed_hosts: AllowedHosts
+    pub web_assets_dir: str
+    pub data_dir: str
+    pub runtime_dir: str
+    pub local_node_id: str
+    pub local_user_id: str
+    pub host_id: str
+    pub port: u16
+    /// Tracks active SSE `ConnId`s per `sid` so revocation can unsubscribe them immediately.
+    pub sse_by_sid: Map<str, Vec<http.ConnId>>
+    /// Tracks which `sid` a `ConnId` is bound to for `on_close` cleanup.
+    pub sid_by_conn: Map<u64, str>
+    /// If `true`, loopback requests without a session cookie require a redeemed ticket cookie.
+    /// Defaults to `false` for direct loopback convenience; `cohors open` always mints a ticket.
+    pub require_ticket_cookie: bool
+    /// Optional collection gap warning surfaced in `/api/health` and the UI banner.
+    pub collection_gap_warning: Option<str>
+    /// Set to `true` by `shutdown` IPC op or signal handler to trigger clean drain.
+    pub shutdown_requested: bool
+    /// Count of commits since last peer sync trigger.
+    pub commit_epoch: u64
+    /// Optional notification hook record for tests / D-Bus event tracking.
+    pub opened_urls: Vec<str>
+}
+
+pub fn ServerState.close(move s: ServerState) needs { std.sys.Fs } {
+    let ServerState { store, .. } = move s
+    store.close()
+}
+
+/// Publishes `(sid, event_id, b64_bwop)` frames to `http.SseHub` OUTSIDE the `ServerState` mutex.
+pub fn publish_sse_frames(frames: Vec<(str, str, str)>) needs { http.SseHub } {
+    for i in 0..frames.len() {
+        let .Some((sid, ev_id, b64)) = frames.get_cloned(i) else { continue }
+        let topic = "sid:$sid"
+        let _ = http.SseHub.publish(topic, http.SseFrame {
+            event: "bw-op",
+            id: ev_id,
+            data: b64,
+        })
+    }
+}
+
+/// Unsubscribes all SSE connections belonging to evicted `sid`s OUTSIDE the `ServerState` mutex.
+pub fn evict_sse_conns(conns: Vec<http.ConnId>) needs { http.SseHub } {
+    for i in 0..conns.len() {
+        let .Some(cid) = conns.get_cloned(i) else { continue }
+        http.SseHub.unsubscribe_all(cid)
+    }
+}
+
+priv fn conn_key(cid: http.ConnId) -> u64 {
+    (cid.gen.to_u64() << 32u64) | cid.slot.to_u64()
+}
+
+/// Revokes `node_id` across `SessionStore` and `BoardUiHub`, returning SSE `ConnId`s to close.
+pub fn revoke_node_sessions(mut st: ServerState, node_id: str) -> Vec<http.ConnId> {
+    st.sessions.revoke_node(node_id)
+    let evicted_sids = st.hub.revoke_node(node_id)
+    let conns: Vec<http.ConnId> = []
+    for i in 0..evicted_sids.len() {
+        let .Some(sid) = evicted_sids.get_view(i) else { continue }
+        if st.sse_by_sid.remove(sid.clone()) is .Some(list) {
+            for j in 0..list.len() {
+                let .Some(cid) = list.get_cloned(j) else { continue }
+                let _ = st.sid_by_conn.remove(conn_key(cid))
+                conns.push(cid)
+            }
+        }
+    }
+    conns
+}
+
+// --- JSON response helpers ---
+
+priv fn json_response(status: u16, move body: str) -> http.Response {
+    http.Response.text(status, move body)
+        .with_content_type("application/json; charset=utf-8")
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+@derive(std.Json)
+priv struct ErrorBody {
+    error: str
+    code: str
+}
+
+priv fn error_response(status: u16, code: str, message: str) -> http.Response {
+    let payload = std.json.encode(ErrorBody { error: message.clone(), code: code.clone() })
+    json_response(status, move payload)
+}
+
+priv fn cohors_error_response(e: cohors_core.CohorsError) -> http.Response {
+    match e {
+        .NotFound { .. } => error_response(404u16, "not_found", e.text())
+        .InvalidInput { .. } => error_response(400u16, "invalid_input", e.text())
+        .GuardDenied { .. } => error_response(403u16, "guard_denied", e.text())
+        .Conflict { .. } => error_response(409u16, "conflict", e.text())
+        .Storage { .. } => error_response(500u16, "storage_error", e.text())
+        .External { .. } => error_response(502u16, "external_error", e.text())
+    }
+}
+
+priv fn now_ms_u64() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+priv fn decode_body_str(req: http.Request) -> Result<str, cohors_core.CohorsError> {
+    let raw = req.body_bytes()
+    match try std.text.from_utf8(raw.to_vec()) {
+        .Ok(s) => .Ok(s)
+        .Err(_) => .Err(cohors_core.CohorsError.invalid_input("request body is not valid UTF-8"))
+    }
+}
+
+/// Resolves the request's verified `Principal`:
+/// - If `pinned_principal` is `.Some(p)` (tailnet listener admitted via 08a), ALWAYS uses `p`.
+/// - Otherwise (loopback listener): checks `cohors_sess` HttpOnly cookie first; if absent and
+///   `!require_ticket_cookie`, falls back to the local owner principal.
+/// - Never trusts caller-supplied `X-Forwarded-*` or `owner_id`/`host_id` headers!
+priv fn resolve_principal(
+    mut st: ServerState,
+    req: http.Request,
+    pinned_principal: Option<cohors_board_web.Principal>,
+    now_ms: u64,
+) -> Result<cohors_board_web.Principal, cohors_core.CohorsError> {
+    if pinned_principal is .Some(p) {
+        return .Ok(p.clone())
+    }
+    if req.header("cookie") is .Some(cookie_hdr) {
+        if extract_cookie(cookie_hdr, SESSION_COOKIE_NAME) is .Some(tok) {
+            if st.sessions.verify_session(tok, now_ms) is .Some(p) {
+                return .Ok(p)
+            }
+            return .Err(cohors_core.CohorsError.guard_denied("invalid or expired session cookie"))
+        }
+    }
+    if st.require_ticket_cookie {
+        return .Err(cohors_core.CohorsError.guard_denied("authentication required: open via `cohors open`"))
+    }
+    .Ok(cohors_board_web.Principal.local(st.local_node_id, st.local_user_id))
+}
+
+// --- JSON request/response DTOs ---
+
+@derive(std.Json)
+priv struct UiEventBody {
+    slot: u32 = 0u32
+    kind: u8 = 0u8
+    value: str = ""
+    csrf_token: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct HealthResponse {
+    ok: bool
+    node_id: str
+    clock_trusted: bool
+    clock_reason: Option<str>
+    recovery_mode: bool
+    degraded: bool
+    collection_gap_warning: Option<str>
+    sessions: u64
+}
+
+@derive(std.Json)
+priv struct BoardApiResponse {
+    projects: Vec<cohors_core.ProjectRow>
+    tasks: Vec<cohors_core.TaskSummary>
+    inbox_count: u64
+    runs_count: u64
+    conflicts_count: u64
+}
+
+@derive(std.Json)
+priv struct CreateTaskBody {
+    project: str
+    title: str
+    description: Option<str> = .None
+    priority: Option<str> = .None
+    status: Option<str> = .None
+    parent_id: Option<str> = .None
+    sid: Option<str> = .None
+    csrf_token: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct UpdateStatusBody {
+    status: str
+    sid: Option<str> = .None
+    csrf_token: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct AddCommentBody {
+    body: str
+    author: Option<str> = .None
+    kind: Option<str> = .None
+    sid: Option<str> = .None
+    csrf_token: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct ResolveInboxBody {
+    request_id: str
+    generation: Option<i64> = .None
+    task_id: Option<str> = .None
+    run_id: Option<str> = .None
+    expected_head_sha: Option<str> = .None
+    actual_head_sha: Option<str> = .None
+    choice: str
+    note: Option<str> = .None
+    sid: Option<str> = .None
+    csrf_token: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct CreateProjectBody {
+    name: str
+    prefix: str
+    folder_id: Option<str> = .None
+    sid: Option<str> = .None
+    csrf_token: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct CancelRunBody {
+    reason: Option<str> = .None
+    sid: Option<str> = .None
+    csrf_token: Option<str> = .None
+}
+
+@derive(Copy, std.Json)
+priv struct OkResponse {
+    ok: bool
+}
+
+priv fn header_csrf(req: http.Request, fallback: Option<str>) -> str {
+    if req.header("x-cohors-csrf") is .Some(h) {
+        if !h.is_empty() {
+            return h
+        }
+    }
+    if fallback is .Some(f) { return f.clone() }
+    ""
+}
+
+priv fn header_sid(req: http.Request, fallback: Option<str>) -> str {
+    if query_param(req.query(), "sid") is .Some(q) {
+        if !q.is_empty() {
+            return q
+        }
+    }
+    if req.header("x-cohors-sid") is .Some(h) {
+        if !h.is_empty() {
+            return h
+        }
+    }
+    if fallback is .Some(f) { return f.clone() }
+    ""
+}
+
+// --- Route IDs ---
+
+const ROUTE_ROOT: u32 = 0u32
+const ROUTE_BOARD: u32 = 1u32
+const ROUTE_INBOX: u32 = 2u32
+const ROUTE_INBOX_ITEM: u32 = 3u32
+const ROUTE_RUNS: u32 = 4u32
+const ROUTE_CONFLICTS: u32 = 5u32
+const ROUTE_SETTINGS: u32 = 6u32
+const ROUTE_TASK_PAGE: u32 = 7u32
+const ROUTE_AUTH_TICKET: u32 = 8u32
+const ROUTE_ASSET: u32 = 9u32
+const ROUTE_EVENTS_SSE: u32 = 10u32
+const ROUTE_EVENT_POST: u32 = 11u32
+const ROUTE_API_HEALTH: u32 = 12u32
+const ROUTE_API_BOARD: u32 = 13u32
+const ROUTE_API_TASKS_LIST: u32 = 14u32
+const ROUTE_API_TASKS_CREATE: u32 = 15u32
+const ROUTE_API_TASK_SHOW: u32 = 16u32
+const ROUTE_API_TASK_STATUS: u32 = 17u32
+const ROUTE_API_TASK_COMMENT: u32 = 18u32
+const ROUTE_API_TASK_ATTACH: u32 = 19u32
+const ROUTE_API_INBOX_LIST: u32 = 20u32
+const ROUTE_API_INBOX_RESOLVE: u32 = 21u32
+const ROUTE_API_RUNS_LIST: u32 = 22u32
+const ROUTE_API_RUNS_START: u32 = 23u32
+const ROUTE_API_RUN_CANCEL: u32 = 24u32
+const ROUTE_API_CONFIG_GET: u32 = 25u32
+const ROUTE_API_CONFIG_SET: u32 = 26u32
+const ROUTE_API_PROJECTS_LIST: u32 = 27u32
+const ROUTE_API_PROJECTS_CREATE: u32 = 28u32
+
+/// `http.Exchange` layer serving the Cohors live board UI + JSON REST API.
+/// `pinned_principal`: `.None` on the loopback listener, `.Some(p)` on an admitted 08a tailnet listener.
+pub layer BoardHttpExchange(
+    shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    pinned_principal: Option<cohors_board_web.Principal>,
+): http.Exchange
+    needs { http.SseHub, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, cohors_dux.T3Client }
+{
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", ROUTE_ROOT)?
+        b.add(.Get, "/board", ROUTE_BOARD)?
+        b.add(.Get, "/inbox", ROUTE_INBOX)?
+        b.add(.Get, "/inbox/{id}", ROUTE_INBOX_ITEM)?
+        b.add(.Get, "/runs", ROUTE_RUNS)?
+        b.add(.Get, "/conflicts", ROUTE_CONFLICTS)?
+        b.add(.Get, "/settings", ROUTE_SETTINGS)?
+        b.add(.Get, "/task/{key}", ROUTE_TASK_PAGE)?
+        b.add(.Get, "/auth/ticket", ROUTE_AUTH_TICKET)?
+        b.add(.Get, "/assets/{name}", ROUTE_ASSET)?
+        b.add(.Get, "/events", ROUTE_EVENTS_SSE)?
+        b.add(.Post, "/event", ROUTE_EVENT_POST)?
+        b.add(.Get, "/api/health", ROUTE_API_HEALTH)?
+        b.add(.Get, "/api/board", ROUTE_API_BOARD)?
+        b.add(.Get, "/api/tasks", ROUTE_API_TASKS_LIST)?
+        b.add(.Post, "/api/tasks", ROUTE_API_TASKS_CREATE)?
+        b.add(.Get, "/api/task/{key}", ROUTE_API_TASK_SHOW)?
+        b.add(.Post, "/api/task/{key}/status", ROUTE_API_TASK_STATUS)?
+        b.add(.Post, "/api/task/{key}/comment", ROUTE_API_TASK_COMMENT)?
+        b.add(.Post, "/api/task/{key}/attach", ROUTE_API_TASK_ATTACH)?
+        b.add(.Get, "/api/inbox", ROUTE_API_INBOX_LIST)?
+        b.add(.Post, "/api/inbox/{id}/resolve", ROUTE_API_INBOX_RESOLVE)?
+        b.add(.Get, "/api/runs", ROUTE_API_RUNS_LIST)?
+        b.add(.Post, "/api/runs", ROUTE_API_RUNS_START)?
+        b.add(.Post, "/api/runs/{id}/cancel", ROUTE_API_RUN_CANCEL)?
+        b.add(.Get, "/api/config", ROUTE_API_CONFIG_GET)?
+        b.add(.Post, "/api/config", ROUTE_API_CONFIG_SET)?
+        b.add(.Get, "/api/projects", ROUTE_API_PROJECTS_LIST)?
+        b.add(.Post, "/api/projects", ROUTE_API_PROJECTS_CREATE)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let _ = body
+        if http.unmatched_response(req) is .Some(ans) {
+            return .Reply(ans)
+        }
+        let now_ms = now_ms_u64()
+        let rid = req.route_id
+
+        // --- Ticket redemption ---
+        if rid == ROUTE_AUTH_TICKET {
+            let .Some(tok) = query_param(req.query(), "t") else {
+                return .Reply(error_response(400u16, "missing_ticket", "missing ticket parameter"))
+            }
+            let res: Result<(str, str), cohors_core.CohorsError> = std.sync.Shared.with_mutex(shared, { mut st =>
+                let .Some((principal, redir)) = st.sessions.redeem_ticket(tok, now_ms) else {
+                    return .Err(cohors_core.CohorsError.guard_denied("invalid or expired auth ticket"))
+                }
+                match try st.sessions.create_session(principal, now_ms) {
+                    .Ok(sess_tok) => .Ok((sess_tok, redir))
+                    .Err(e) => .Err(e)
+                }
+            })
+            return match res {
+                .Ok((sess_tok, redir)) => {
+                    let resp = http.Response.text(302u16, "")
+                        .with_header("Location", redir)
+                        .with_header("Set-Cookie", session_set_cookie_header(sess_tok))
+                        .with_header("Cache-Control", "no-store")
+                    .Reply(resp)
+                }
+                .Err(e) => .Reply(cohors_error_response(e))
+            }
+        }
+
+        // --- Static assets (strict allowlist) ---
+        if rid == ROUTE_ASSET {
+            let .Some(name) = req.param(0u64) else {
+                return .Reply(error_response(404u16, "not_found", "asset not found"))
+            }
+            let assets_dir = std.sync.Shared.with_mutex(shared, { st => st.web_assets_dir.clone() })
+            let .Some(spec) = resolve_static_asset(name, assets_dir) else {
+                return .Reply(error_response(404u16, "not_found", "asset not allowed"))
+            }
+            let content_opt: Option<str> = try std.sys.Fs.read_text(spec.fs_path)
+            let .Some(content) = content_opt else {
+                return .Reply(error_response(404u16, "not_found", "asset file missing"))
+            }
+            let resp = http.Response.text(200u16, move content)
+                .with_content_type(spec.content_type)
+                .with_header("Cache-Control", "public, max-age=3600")
+                .with_header("X-Content-Type-Options", "nosniff")
+            return .Reply(resp)
+        }
+
+        // --- SSR HTML pages ---
+        if rid <= ROUTE_TASK_PAGE {
+            let path_bytes = req.path()
+            let route_str = match try std.text.from_utf8(path_bytes.to_vec()) {
+                .Ok(s) => s
+                .Err(_) => "/"
+            }
+            let requested_sid = query_param(req.query(), "sid") ?? ""
+            let html_res: Result<str, cohors_core.CohorsError> = std.sync.Shared.with_mutex(shared, { mut st =>
+                let principal = match resolve_principal(mut st, req, pinned_principal, now_ms) {
+                    .Ok(p) => p
+                    .Err(e) => return .Err(e)
+                }
+                let sid = if requested_sid.is_empty() {
+                    match try cohors_board_web.BoardUiHub.mint_sid() {
+                        .Ok(s) => s
+                        .Err(e) => return .Err(e)
+                    }
+                } else {
+                    requested_sid.clone()
+                }
+                try st.hub.render_initial_page(mut st.store, principal, sid, route_str)
+            })
+            return match html_res {
+                .Ok(html) => .Reply(
+                    http.Response.text(200u16, html)
+                        .with_content_type("text/html; charset=utf-8")
+                        .with_header("Cache-Control", "no-store")
+                        .with_header("X-Content-Type-Options", "nosniff")
+                )
+                .Err(e) => .Reply(cohors_error_response(e))
+            }
+        }
+
+        // --- Live SSE stream (`/events?sid=...`) ---
+        if rid == ROUTE_EVENTS_SSE {
+            let .Some(sid) = query_param(req.query(), "sid") else {
+                return .Reply(error_response(400u16, "missing_sid", "missing sid query parameter"))
+            }
+            if sid.is_empty() {
+                return .Reply(error_response(400u16, "missing_sid", "empty sid query parameter"))
+            }
+            let frame_res: Result<Option<(str, str)>, cohors_core.CohorsError> =
+                std.sync.Shared.with_mutex(shared, { mut st =>
+                    let principal = match resolve_principal(mut st, req, pinned_principal, now_ms) {
+                        .Ok(p) => p
+                        .Err(e) => return .Err(e)
+                    }
+                    let frame = match try st.hub.initial_resume_frame_for(mut st.store, principal, sid) {
+                        .Ok(f) => f
+                        .Err(e) => return .Err(e)
+                    }
+                    if frame is .Some {
+                        // Track conn_id -> sid for revocation eviction and on_close cleanup.
+                        let list = st.sse_by_sid.remove(sid.clone()) ?? []
+                        list.push(meta.conn_id)
+                        st.sse_by_sid.insert(sid.clone(), move list)
+                        st.sid_by_conn.insert(conn_key(meta.conn_id), sid.clone())
+                    }
+                    .Ok(frame)
+                })
+            return match frame_res {
+                .Err(e) => .Reply(cohors_error_response(e))
+                .Ok(.None) => .Reply(error_response(404u16, "unknown_session", "session not found"))
+                .Ok(.Some((ev_id, b64))) => {
+                    let topic = "sid:$sid"
+                    let _ = http.SseHub.subscribe(meta.conn_id, topic)
+                    let _ = http.SseHub.push_to(meta.conn_id, http.SseFrame {
+                        event: "bw-op",
+                        id: ev_id,
+                        data: b64,
+                    })
+                    .Sse { head: http.ResponseHead.new(200u16) }
+                }
+            }
+        }
+
+        // --- Live UI event (`POST /event?sid=...`) ---
+        if rid == ROUTE_EVENT_POST {
+            let .Some(sid) = query_param(req.query(), "sid") else {
+                return .Reply(error_response(400u16, "missing_sid", "missing sid query parameter"))
+            }
+            let body_str = match decode_body_str(req) {
+                .Ok(s) => s
+                .Err(e) => return .Reply(cohors_error_response(e))
+            }
+            let parsed = match try std.json.decode<UiEventBody>(body_str) {
+                .Ok(p) => p
+                .Err(_) => return .Reply(error_response(400u16, "invalid_json", "malformed event JSON"))
+            }
+            let csrf = header_csrf(req, parsed.csrf_token)
+            let res: Result<cohors_board_web.UiActionResult, cohors_core.CohorsError> =
+                std.sync.Shared.with_mutex(shared, { mut st =>
+                    let principal = match resolve_principal(mut st, req, pinned_principal, now_ms) {
+                        .Ok(p) => p
+                        .Err(e) => return .Err(e)
+                    }
+                    // Enforce `from_board_page` + CSRF on `/event`.
+                    if (try check_from_board_page(req, st.allowed_hosts, principal, st.hub, sid, csrf, true)) is .Err(e) {
+                        return .Err(e)
+                    }
+                    let out = st.hub.handle_event(mut st.store, principal, sid, parsed.slot, parsed.kind, parsed.value)
+                    if out is .Ok(r) {
+                        if r.mutated_store {
+                            st.commit_epoch += 1u64
+                        }
+                    }
+                    out
+                })
+            return match res {
+                .Ok(act) => {
+                    publish_sse_frames(act.frames)
+                    .Reply(json_response(200u16, std.json.encode(OkResponse { ok: true })))
+                }
+                .Err(e) => .Reply(cohors_error_response(e))
+            }
+        }
+
+        // --- GET /api/health ---
+        if rid == ROUTE_API_HEALTH {
+            let body_json = std.sync.Shared.with_mutex(shared, { mut st =>
+                let recovery = match try cohors_replica.local_identity(mut st.store) {
+                    .Ok(id) => id.recovery_mode
+                    .Err(_) => false
+                }
+                let degraded = !st.clock.trusted || recovery || (st.collection_gap_warning is .Some)
+                std.json.encode(HealthResponse {
+                    ok: true,
+                    node_id: st.local_node_id.clone(),
+                    clock_trusted: st.clock.trusted,
+                    clock_reason: st.clock.reason.clone(),
+                    recovery_mode: recovery,
+                    degraded,
+                    collection_gap_warning: st.collection_gap_warning.clone(),
+                    sessions: st.hub.session_count(),
+                })
+            })
+            return .Reply(json_response(200u16, body_json))
+        }
+
+        // --- GET /api/board ---
+        if rid == ROUTE_API_BOARD {
+            let res: Result<str, cohors_core.CohorsError> = std.sync.Shared.with_mutex(shared, { mut st =>
+                let _ = match resolve_principal(mut st, req, pinned_principal, now_ms) {
+                    .Ok(p) => p
+                    .Err(e) => return .Err(e)
+                }
+                try {
+                    let projects = cohors_domain.list_projects(mut st.store)?
+                    let tasks = cohors_domain.list_tasks(
+                        mut st.store,
+                        cohors_core.ListFilters {
+                            project: .None,
+                            statuses: [],
+                            priority: .None,
+                            label: .None,
+                            search: .None,
+                            limit: .None,
+                            all: true,
+                        },
+                    )?
+                    let inbox = cohors_rex_inbox.list_items(mut st.store, cohors_rex_inbox.ListInboxFilter.all())?
+                    let runs = cohors_dux.list_runs(mut st.store)?
+                    let conflicts = cohors_domain.list_conflicts(mut st.store)?
+                    std.json.encode(BoardApiResponse {
+                        projects,
+                        tasks,
+                        inbox_count: inbox.len(),
+                        runs_count: runs.len(),
+                        conflicts_count: conflicts.len(),
+                    })
+                }
+            })
+            return match res {
+                .Ok(j) => .Reply(json_response(200u16, j))
+                .Err(e) => .Reply(cohors_error_response(e))
+            }
+        }
+
+        // --- GET /api/tasks ---
+        if rid == ROUTE_API_TASKS_LIST {
+            let project_f = query_param(req.query(), "project")
+            let status_f = query_param(req.query(), "status")
+            let res: Result<str, cohors_core.CohorsError> = std.sync.Shared.with_mutex(shared, { mut st =>
+                let _ = match resolve_principal(mut st, req, pinned_principal, now_ms) {
+                    .Ok(p) => p
+                    .Err(e) => return .Err(e)
+                }
+                try {
+                    let statuses: Vec<str> = []
+                    if status_f is .Some(s) {
+                        if !s.is_empty() {
+                            statuses.push(s.clone())
+                        }
+                    }
+                    let filters = cohors_core.ListFilters {
+                        project: project_f.clone(),
+                        statuses,
+                        priority: .None,
+                        label: .None,
+                        search: .None,
+                        limit: .None,
+                        all: true,
+                    }
+                    let tasks = cohors_domain.list_tasks(mut st.store, filters)?
+                    std.json.encode(tasks)
+                }
+            })
+            return match res {
+                .Ok(j) => .Reply(json_response(200u16, j))
+                .Err(e) => .Reply(cohors_error_response(e))
+            }
+        }
+
+        // --- POST /api/tasks ---
+        if rid == ROUTE_API_TASKS_CREATE {
+            let body_str = match decode_body_str(req) {
+                .Ok(s) => s
+                .Err(e) => return .Reply(cohors_error_response(e))
+            }
+            let parsed = match try std.json.decode<CreateTaskBody>(body_str) {
+                .Ok(p) => p
+                .Err(_) => return .Reply(error_response(400u16, "invalid_json", "malformed task JSON"))
+            }
+            let sid = header_sid(req, parsed.sid)
+            let csrf = header_csrf(req, parsed.csrf_token)
+            let res: Result<(str, Vec<(str, str, str)>), cohors_core.CohorsError> =
+                std.sync.Shared.with_mutex(shared, { mut st =>
+                    let principal = match resolve_principal(mut st, req, pinned_principal, now_ms) {
+                        .Ok(p) => p
+                        .Err(e) => return .Err(e)
+                    }
+                    if (try check_from_board_page(req, st.allowed_hosts, principal, st.hub, sid, csrf, false)) is .Err(e) {
+                        return .Err(e)
+                    }
+                    try {
+                        let caller = principal.to_caller_context(st.host_id)
+                        let req_id = cohors_board_web.mint_random_token()?
+                        let created = cohors_domain.create_task(
+                            mut st.store,
+                            caller,
+                            cohors_domain.CreateTaskInput {
+                                project: parsed.project,
+                                title: parsed.title,
+                                description: parsed.description ?? "",
+                                priority: parsed.priority ?? "medium",
+                                status: parsed.status ?? "todo",
+                                parent: parsed.parent_id,
+                            },
+                            req_id,
+                        )?
+                        st.commit_epoch += 1u64
+                        let frames = st.hub.broadcast_refresh(mut st.store)?
+                        (std.json.encode(created), frames)
+                    }
+                })
+            return match res {
+                .Ok((j, frames)) => {
+                    publish_sse_frames(frames)
+                    .Reply(json_response(201u16, j))
+                }
+                .Err(e) => .Reply(cohors_error_response(e))
+            }
+        }
+
+        // --- GET /api/task/{key} ---
+        if rid == ROUTE_API_TASK_SHOW {
+            let .Some(key) = req.param(0u64) else {
+                return .Reply(error_response(400u16, "missing_key", "missing task key"))
+            }
+            let res: Result<str, cohors_core.CohorsError> = std.sync.Shared.with_mutex(shared, { mut st =>
+                let _ = match resolve_principal(mut st, req, pinned_principal, now_ms) {
+                    .Ok(p) => p
+                    .Err(e) => return .Err(e)
+                }
+                try {
+                    let shown = cohors_domain.show_task(mut st.store, key)?
+                    std.json.encode(shown)
+                }
+            })
+            return match res {
+                .Ok(j) => .Reply(json_response(200u16, j))
+                .Err(e) => .Reply(cohors_error_response(e))
+            }
+        }
+
+        // --- POST /api/task/{key}/status ---
+        if rid == ROUTE_API_TASK_STATUS {
+            let .Some(key) = req.param(0u64) else {
+                return .Reply(error_response(400u16, "missing_key", "missing task key"))
+            }
+            let body_str = match decode_body_str(req) {
+                .Ok(s) => s
+                .Err(e) => return .Reply(cohors_error_response(e))
+            }
+            let parsed = match try std.json.decode<UpdateStatusBody>(body_str) {
+                .Ok(p) => p
+                .Err(_) => return .Reply(error_response(400u16, "invalid_json", "malformed status JSON"))
+            }
+            let sid = header_sid(req, parsed.sid)
+            let csrf = header_csrf(req, parsed.csrf_token)
+            let res: Result<(str, Vec<(str, str, str)>), cohors_core.CohorsError> =
+                std.sync.Shared.with_mutex(shared, { mut st =>
+                    let principal = match resolve_principal(mut st, req, pinned_principal, now_ms) {
+                        .Ok(p) => p
+                        .Err(e) => return .Err(e)
+                    }
+                    if (try check_from_board_page(req, st.allowed_hosts, principal, st.hub, sid, csrf, false)) is .Err(e) {
+                        return .Err(e)
+                    }
+                    try {
+                        let caller = principal.to_caller_context(st.host_id)
+                        let req_id = cohors_board_web.mint_random_token()?
+                        let updated = cohors_domain.update_task(
+                            mut st.store,
+                            caller,
+                            key,
+                            cohors_domain.UpdateTaskInput {
+                                status: .Some(parsed.status),
+                            },
+                            req_id,
+                        )?
+                        st.commit_epoch += 1u64
+                        let frames = st.hub.broadcast_refresh(mut st.store)?
+                        (std.json.encode(updated), frames)
+                    }
+                })
+            return match res {
+                .Ok((j, frames)) => {
+                    publish_sse_frames(frames)
+                    .Reply(json_response(200u16, j))
+                }
+                .Err(e) => .Reply(cohors_error_response(e))
+            }
+        }
+
+        // --- POST /api/task/{key}/comment ---
+        if rid == ROUTE_API_TASK_COMMENT {
+            let .Some(key) = req.param(0u64) else {
+                return .Reply(error_response(400u16, "missing_key", "missing task key"))
+            }
+            let body_str = match decode_body_str(req) {
+                .Ok(s) => s
+                .Err(e) => return .Reply(cohors_error_response(e))
+            }
+            let parsed = match try std.json.decode<AddCommentBody>(body_str) {
+                .Ok(p) => p
+                .Err(_) => return .Reply(error_response(400u16, "invalid_json", "malformed comment JSON"))
+            }
+            let sid = header_sid(req, parsed.sid)
+            let csrf = header_csrf(req, parsed.csrf_token)
+            let res: Result<(str, Vec<(str, str, str)>), cohors_core.CohorsError> =
+                std.sync.Shared.with_mutex(shared, { mut st =>
+                    let principal = match resolve_principal(mut st, req, pinned_principal, now_ms) {
+                        .Ok(p) => p
+                        .Err(e) => return .Err(e)
+                    }
+                    if (try check_from_board_page(req, st.allowed_hosts, principal, st.hub, sid, csrf, false)) is .Err(e) {
+                        return .Err(e)
+                    }
+                    try {
+                        let caller = principal.to_caller_context(st.host_id)
+                        let req_id = cohors_board_web.mint_random_token()?
+                        let author = parsed.author ?? principal.user_id.clone()
+                        let added = cohors_domain.add_comment(
+                            mut st.store,
+                            caller,
+                            key,
+                            cohors_domain.AddCommentInput {
+                                author: .Some(author),
+                                body: parsed.body,
+                                kind: parsed.kind,
+                            },
+                            req_id,
+                        )?
+                        st.commit_epoch += 1u64
+                        let frames = st.hub.broadcast_refresh(mut st.store)?
+                        (std.json.encode(added), frames)
+                    }
+                })
+            return match res {
+                .Ok((j, frames)) => {
+                    publish_sse_frames(frames)
+                    .Reply(json_response(201u16, j))
+                }
+                .Err(e) => .Reply(cohors_error_response(e))
+            }
+        }
+
+        // --- POST /api/task/{key}/attach (multipart + CSRF) ---
+        if rid == ROUTE_API_TASK_ATTACH {
+            let .Some(key) = req.param(0u64) else {
+                return .Reply(error_response(400u16, "missing_key", "missing task key"))
+            }
+            let ct = req.header("content-type") ?? ""
+            let upload = match try parse_multipart_form(ct, req.body_bytes()) {
+                .Ok(u) => u
+                .Err(e) => return .Reply(cohors_error_response(e))
+            }
+            let form_sid = upload.fields.get_cloned("sid")
+            let form_csrf = upload.fields.get_cloned("csrf_token")
+            let sid = header_sid(req, form_sid)
+            let csrf = header_csrf(req, form_csrf)
+            let res: Result<(str, Vec<(str, str, str)>), cohors_core.CohorsError> =
+                std.sync.Shared.with_mutex(shared, { mut st =>
+                    let principal = match resolve_principal(mut st, req, pinned_principal, now_ms) {
+                        .Ok(p) => p
+                        .Err(e) => return .Err(e)
+                    }
+                    if (try check_from_board_page(req, st.allowed_hosts, principal, st.hub, sid, csrf, true)) is .Err(e) {
+                        return .Err(e)
+                    }
+                    try {
+                        let caller = principal.to_caller_context(st.host_id)
+                        let req_id = cohors_board_web.mint_random_token()?
+                        let att = cohors_domain.attach_file(
+                            mut st.store,
+                            caller,
+                            cohors_domain.AttachFileInput {
+                                task_key: .Some(key.clone()),
+                                file_name: upload.file_name,
+                                mime: .Some(upload.file_mime),
+                                bytes: upload.file_bytes,
+                            },
+                            req_id,
+                        )?
+                        st.commit_epoch += 1u64
+                        let frames = st.hub.broadcast_refresh(mut st.store)?
+                        (std.json.encode(att), frames)
+                    }
+                })
+            return match res {
+                .Ok((j, frames)) => {
+                    publish_sse_frames(frames)
+                    .Reply(json_response(201u16, j))
+                }
+                .Err(e) => .Reply(cohors_error_response(e))
+            }
+        }
+
+        // --- GET /api/inbox ---
+        if rid == ROUTE_API_INBOX_LIST {
+            let state_f = query_param(req.query(), "state")
+            let kind_f = query_param(req.query(), "kind")
+            let res: Result<str, cohors_core.CohorsError> = std.sync.Shared.with_mutex(shared, { mut st =>
+                let _ = match resolve_principal(mut st, req, pinned_principal, now_ms) {
+                    .Ok(p) => p
+                    .Err(e) => return .Err(e)
+                }
+                try {
+                    let items = cohors_rex_inbox.list_items(
+                        mut st.store,
+                        cohors_rex_inbox.ListInboxFilter {
+                            state: state_f,
+                            kind: kind_f,
+                            owner_id: .None,
+                            task_id: .None,
+                            run_id: .None,
+                        },
+                    )?
+                    std.json.encode(items)
+                }
+            })
+            return match res {
+                .Ok(j) => .Reply(json_response(200u16, j))
+                .Err(e) => .Reply(cohors_error_response(e))
+            }
+        }
+
+        // --- POST /api/inbox/{id}/resolve ---
+        if rid == ROUTE_API_INBOX_RESOLVE {
+            let .Some(item_id) = req.param(0u64) else {
+                return .Reply(error_response(400u16, "missing_id", "missing inbox item id"))
+            }
+            let body_str = match decode_body_str(req) {
+                .Ok(s) => s
+                .Err(e) => return .Reply(cohors_error_response(e))
+            }
+            let parsed = match try std.json.decode<ResolveInboxBody>(body_str) {
+                .Ok(p) => p
+                .Err(_) => return .Reply(error_response(400u16, "invalid_json", "malformed resolve JSON"))
+            }
+            let sid = header_sid(req, parsed.sid)
+            let csrf = header_csrf(req, parsed.csrf_token)
+            let now_iso = cohors_domain.now_rfc3339()
+            let res: Result<(u16, str, Vec<(str, str, str)>), cohors_core.CohorsError> =
+                std.sync.Shared.with_mutex(shared, { mut st =>
+                    let principal = match resolve_principal(mut st, req, pinned_principal, now_ms) {
+                        .Ok(p) => p
+                        .Err(e) => return .Err(e)
+                    }
+                    if (try check_from_board_page(req, st.allowed_hosts, principal, st.hub, sid, csrf, false)) is .Err(e) {
+                        return .Err(e)
+                    }
+                    try {
+                        let gen = if parsed.generation is .Some(g) {
+                            g
+                        } else {
+                            let existing = cohors_rex_inbox.get_item(mut st.store, item_id)?
+                            existing.generation
+                        }
+                        let outcome = cohors_rex_inbox.resolve_item(
+                            mut st.store,
+                            principal.to_inbox_caller(),
+                            cohors_rex_inbox.ResolveInput {
+                                request_id: parsed.request_id,
+                                item_id: item_id.clone(),
+                                generation: gen,
+                                task_id: parsed.task_id,
+                                run_id: parsed.run_id,
+                                expected_head_sha: parsed.expected_head_sha,
+                                choice: parsed.choice,
+                                note: parsed.note,
+                                now_iso,
+                                clock_trusted: st.clock.trusted,
+                                actual_head_sha: parsed.actual_head_sha,
+                            },
+                        )?
+                        st.commit_epoch += 1u64
+                        let frames = st.hub.broadcast_refresh(mut st.store)?
+                        let status_code = match outcome {
+                            .Pending { .. } => 202u16
+                            .Accepted { .. } => 200u16
+                            .Refused { .. } => 409u16
+                        }
+                        (status_code, std.json.encode(outcome), frames)
+                    }
+                })
+            return match res {
+                .Ok((code, j, frames)) => {
+                    publish_sse_frames(frames)
+                    .Reply(json_response(code, j))
+                }
+                .Err(e) => .Reply(cohors_error_response(e))
+            }
+        }
+
+        // --- GET /api/runs ---
+        if rid == ROUTE_API_RUNS_LIST {
+            let res: Result<str, cohors_core.CohorsError> = std.sync.Shared.with_mutex(shared, { mut st =>
+                let _ = match resolve_principal(mut st, req, pinned_principal, now_ms) {
+                    .Ok(p) => p
+                    .Err(e) => return .Err(e)
+                }
+                try {
+                    let runs = cohors_dux.list_runs(mut st.store)?
+                    std.json.encode(runs)
+                }
+            })
+            return match res {
+                .Ok(j) => .Reply(json_response(200u16, j))
+                .Err(e) => .Reply(cohors_error_response(e))
+            }
+        }
+
+        // --- POST /api/runs ---
+        if rid == ROUTE_API_RUNS_START {
+            let body_str = match decode_body_str(req) {
+                .Ok(s) => s
+                .Err(e) => return .Reply(cohors_error_response(e))
+            }
+            let parsed = match try std.json.decode<cohors_dux.StartRunInput>(body_str) {
+                .Ok(p) => p
+                .Err(_) => return .Reply(error_response(400u16, "invalid_json", "malformed start_run JSON"))
+            }
+            let sid = header_sid(req, .None)
+            let csrf = header_csrf(req, .None)
+            let res: Result<(str, Vec<(str, str, str)>), cohors_core.CohorsError> =
+                std.sync.Shared.with_mutex(shared, { mut st =>
+                    let principal = match resolve_principal(mut st, req, pinned_principal, now_ms) {
+                        .Ok(p) => p
+                        .Err(e) => return .Err(e)
+                    }
+                    if (try check_from_board_page(req, st.allowed_hosts, principal, st.hub, sid, csrf, false)) is .Err(e) {
+                        return .Err(e)
+                    }
+                    try {
+                        let req_id = cohors_dux.request_run_start(
+                            mut st.store,
+                            principal.to_inbox_caller(),
+                            parsed,
+                        )?
+                        st.commit_epoch += 1u64
+                        let frames = st.hub.broadcast_refresh(mut st.store)?
+                        (std.json.encode(req_id), frames)
+                    }
+                })
+            return match res {
+                .Ok((j, frames)) => {
+                    publish_sse_frames(frames)
+                    .Reply(json_response(202u16, j))
+                }
+                .Err(e) => .Reply(cohors_error_response(e))
+            }
+        }
+
+        // --- POST /api/runs/{id}/cancel ---
+        if rid == ROUTE_API_RUN_CANCEL {
+            let .Some(run_id) = req.param(0u64) else {
+                return .Reply(error_response(400u16, "missing_id", "missing run id"))
+            }
+            let body_str = match decode_body_str(req) {
+                .Ok(s) => s
+                .Err(e) => return .Reply(cohors_error_response(e))
+            }
+            let parsed = if body_str.trim().is_empty() {
+                CancelRunBody {}
+            } else {
+                match try std.json.decode<CancelRunBody>(body_str) {
+                    .Ok(p) => p
+                    .Err(_) => return .Reply(error_response(400u16, "invalid_json", "malformed cancel JSON"))
+                }
+            }
+            let sid = header_sid(req, parsed.sid)
+            let csrf = header_csrf(req, parsed.csrf_token)
+            let now_iso = cohors_domain.now_rfc3339()
+            let res: Result<(str, Vec<(str, str, str)>), cohors_core.CohorsError> =
+                std.sync.Shared.with_mutex(shared, { mut st =>
+                    let principal = match resolve_principal(mut st, req, pinned_principal, now_ms) {
+                        .Ok(p) => p
+                        .Err(e) => return .Err(e)
+                    }
+                    if (try check_from_board_page(req, st.allowed_hosts, principal, st.hub, sid, csrf, false)) is .Err(e) {
+                        return .Err(e)
+                    }
+                    try {
+                        let reason = parsed.reason ?? "cancelled via API"
+                        let run = cohors_dux.cancel_run(
+                            mut st.store,
+                            principal.to_inbox_caller(),
+                            run_id,
+                            reason,
+                            now_iso,
+                        )?
+                        st.commit_epoch += 1u64
+                        let frames = st.hub.broadcast_refresh(mut st.store)?
+                        (std.json.encode(run), frames)
+                    }
+                })
+            return match res {
+                .Ok((j, frames)) => {
+                    publish_sse_frames(frames)
+                    .Reply(json_response(200u16, j))
+                }
+                .Err(e) => .Reply(cohors_error_response(e))
+            }
+        }
+
+        // --- GET /api/config ---
+        if rid == ROUTE_API_CONFIG_GET {
+            let res: Result<str, cohors_core.CohorsError> = std.sync.Shared.with_mutex(shared, { mut st =>
+                let _ = match resolve_principal(mut st, req, pinned_principal, now_ms) {
+                    .Ok(p) => p
+                    .Err(e) => return .Err(e)
+                }
+                try {
+                    let cfg = cohors_domain.load_config(mut st.store)?
+                    std.json.encode(cfg)
+                }
+            })
+            return match res {
+                .Ok(j) => .Reply(json_response(200u16, j))
+                .Err(e) => .Reply(cohors_error_response(e))
+            }
+        }
+
+        // --- POST /api/config ---
+        if rid == ROUTE_API_CONFIG_SET {
+            let body_str = match decode_body_str(req) {
+                .Ok(s) => s
+                .Err(e) => return .Reply(cohors_error_response(e))
+            }
+            let parsed = match try std.json.decode<cohors_domain.CohorsConfig>(body_str) {
+                .Ok(p) => p
+                .Err(_) => return .Reply(error_response(400u16, "invalid_json", "malformed config JSON"))
+            }
+            let sid = header_sid(req, .None)
+            let csrf = header_csrf(req, .None)
+            let res: Result<(str, Vec<(str, str, str)>), cohors_core.CohorsError> =
+                std.sync.Shared.with_mutex(shared, { mut st =>
+                    let principal = match resolve_principal(mut st, req, pinned_principal, now_ms) {
+                        .Ok(p) => p
+                        .Err(e) => return .Err(e)
+                    }
+                    if (try check_from_board_page(req, st.allowed_hosts, principal, st.hub, sid, csrf, false)) is .Err(e) {
+                        return .Err(e)
+                    }
+                    try {
+                        let caller = principal.to_caller_context(st.host_id)
+                        let req_id = cohors_board_web.mint_random_token()?
+                        let saved = cohors_domain.save_config(mut st.store, caller, parsed, req_id)?
+                        st.commit_epoch += 1u64
+                        let frames = st.hub.broadcast_refresh(mut st.store)?
+                        (std.json.encode(saved), frames)
+                    }
+                })
+            return match res {
+                .Ok((j, frames)) => {
+                    publish_sse_frames(frames)
+                    .Reply(json_response(200u16, j))
+                }
+                .Err(e) => .Reply(cohors_error_response(e))
+            }
+        }
+
+        // --- GET /api/projects ---
+        if rid == ROUTE_API_PROJECTS_LIST {
+            let res: Result<str, cohors_core.CohorsError> = std.sync.Shared.with_mutex(shared, { mut st =>
+                let _ = match resolve_principal(mut st, req, pinned_principal, now_ms) {
+                    .Ok(p) => p
+                    .Err(e) => return .Err(e)
+                }
+                try {
+                    let projects = cohors_domain.list_projects(mut st.store)?
+                    std.json.encode(projects)
+                }
+            })
+            return match res {
+                .Ok(j) => .Reply(json_response(200u16, j))
+                .Err(e) => .Reply(cohors_error_response(e))
+            }
+        }
+
+        // --- POST /api/projects ---
+        if rid == ROUTE_API_PROJECTS_CREATE {
+            let body_str = match decode_body_str(req) {
+                .Ok(s) => s
+                .Err(e) => return .Reply(cohors_error_response(e))
+            }
+            let parsed = match try std.json.decode<CreateProjectBody>(body_str) {
+                .Ok(p) => p
+                .Err(_) => return .Reply(error_response(400u16, "invalid_json", "malformed project JSON"))
+            }
+            let sid = header_sid(req, parsed.sid)
+            let csrf = header_csrf(req, parsed.csrf_token)
+            let res: Result<(str, Vec<(str, str, str)>), cohors_core.CohorsError> =
+                std.sync.Shared.with_mutex(shared, { mut st =>
+                    let principal = match resolve_principal(mut st, req, pinned_principal, now_ms) {
+                        .Ok(p) => p
+                        .Err(e) => return .Err(e)
+                    }
+                    if (try check_from_board_page(req, st.allowed_hosts, principal, st.hub, sid, csrf, false)) is .Err(e) {
+                        return .Err(e)
+                    }
+                    try {
+                        let caller = principal.to_caller_context(st.host_id)
+                        let req_id = cohors_board_web.mint_random_token()?
+                        let proj = cohors_domain.create_project(
+                            mut st.store,
+                            caller,
+                            cohors_domain.CreateProjectInput {
+                                name: parsed.name,
+                                prefix: parsed.prefix,
+                                folder_id: parsed.folder_id,
+                            },
+                            req_id,
+                        )?
+                        st.commit_epoch += 1u64
+                        let frames = st.hub.broadcast_refresh(mut st.store)?
+                        (std.json.encode(proj), frames)
+                    }
+                })
+            return match res {
+                .Ok((j, frames)) => {
+                    publish_sse_frames(frames)
+                    .Reply(json_response(201u16, j))
+                }
+                .Err(e) => .Reply(cohors_error_response(e))
+            }
+        }
+
+        .Reply(error_response(404u16, "not_found", "route not found"))
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        let key = conn_key(meta.conn_id)
+        std.sync.Shared.with_mutex(shared, { mut st =>
+            if st.sid_by_conn.remove(key) is .Some(sid) {
+                if st.sse_by_sid.remove(sid.clone()) is .Some(list) {
+                    let kept: Vec<http.ConnId> = []
+                    for i in 0..list.len() {
+                        let .Some(cid) = list.get_cloned(i) else { continue }
+                        if conn_key(cid) != key {
+                            kept.push(cid)
+                        }
+                    }
+                    if !kept.is_empty() {
+                        st.sse_by_sid.insert(sid, move kept)
+                    }
+                }
+            }
+        })
+    }
+}

@@ -1,0 +1,24 @@
+/// Single-writer `cohors` daemon (`cohors_server`):
+/// - `pkg/http` `BoundServer` + `http.Exchange` + `http.SseHub.Memory` on loopback + exact Tailscale IP
+/// - Live `blood-web` UI + JSON REST API + multipart attachment upload + `from_board_page` CSRF guard
+/// - `0600` `AF_UNIX` control socket (`ctl.sock`) + `service.json` + blocking `inbox.wait` waiters
+/// - Isolated `0600` bootstrap service mode for empty-directory migration import
+/// - `DesktopNotifier` D-Bus action loop, periodic timers, clock-skew guard, and signal drain.
+Package {
+    name: "cohors_server"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "cohors_core", caps: [] }
+        Dep { name: "cohors_store", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "cohors_replica", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "cohors_notify", caps: [.Env, .Fs, .Net, .Process] }
+        Dep { name: "cohors_domain", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+        Dep { name: "cohors_rex_inbox", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+        Dep { name: "cohors_dux", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+        Dep { name: "cohors_feedback", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "cohors_board_web", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

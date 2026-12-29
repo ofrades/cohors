@@ -1,0 +1,779 @@
+namespace cohors_server
+
+// Security primitives for the `cohors` HTTP/SSE daemon:
+// - Strict `from_board_page` guard (verified principal, explicit allowed Host, matching Origin,
+//   `Sec-Fetch-Site != cross-site`, and per-tab CSRF token verification).
+// - Short-lived single-use browser auth tickets (`cohors open`) and HttpOnly SameSite sessions.
+// - Strict static asset allowlist (`/assets/blood-dom.min.js`, `/assets/base.css`).
+// - Zero-trap `multipart/form-data` attachment parser with 16 MiB cap.
+// - Monotonic vs wall-clock skew guard.
+
+pub const SESSION_COOKIE_NAME: str = "cohors_sess"
+pub const MAX_AUTH_TICKETS: u64 = 64u64
+pub const MAX_HTTP_SESSIONS: u64 = 64u64
+pub const TICKET_TTL_MS: u64 = 60_000u64
+pub const MAX_UPLOAD_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+pub const CLOCK_SKEW_TOLERANCE_NS: i64 = 5_000_000_000i64
+
+// --- Zero-trap byte / string helpers ---
+
+pub fn constant_time_eq_str(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    std.crypto.ct_eq(ab.view_of(), bb.view_of())
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+pub fn eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if ascii_lower(a.byte(i)) != ascii_lower(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+priv fn decode_utf8_opt(bytes: Vec<u8>) -> Option<str> {
+    match try std.text.from_utf8(bytes) {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+}
+
+/// Zero-trap percent-decoder for query string parameters (`+` -> space, `%XX` -> byte).
+pub fn percent_decode(raw: [u8]) -> Option<str> {
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw[i]
+        if b == '+' {
+            out.push(' ')
+            i += 1u64
+        } else if b == '%' && i + 2u64 < n {
+            if hex_val(raw[i + 1u64]) is .Some(hi) {
+                if hex_val(raw[i + 2u64]) is .Some(lo) {
+                    out.push((hi << 4u8) | lo)
+                    i += 3u64
+                    continue
+                }
+            }
+            out.push(b)
+            i += 1u64
+        } else {
+            out.push(b)
+            i += 1u64
+        }
+    }
+    decode_utf8_opt(out)
+}
+
+/// Extracts the first value of query parameter `name` from raw `?query` bytes.
+pub fn query_param(query: [u8], name: str) -> Option<str> {
+    if query.len() == 0u64 || name.is_empty() {
+        return .None
+    }
+    let start: u64 = 0u64
+    let n = query.len()
+    while start <= n {
+        let end = start
+        while end < n && query[end] != '&' {
+            end += 1u64
+        }
+        let eq = start
+        while eq < end && query[eq] != '=' {
+            eq += 1u64
+        }
+        if decode_utf8_opt(query[start..eq].to_vec()) is .Some(key_str) {
+            if key_str == name {
+                if eq < end {
+                    return percent_decode(query[(eq + 1u64)..end])
+                }
+                return .Some("")
+            }
+        }
+        if end >= n {
+            break
+        }
+        start = end + 1u64
+    }
+    .None
+}
+
+/// Extracts the value of cookie `name` from a `Cookie` header.
+pub fn extract_cookie(cookie_header: str, name: str) -> Option<str> {
+    if cookie_header.is_empty() || name.is_empty() {
+        return .None
+    }
+    for part in cookie_header.split(";") {
+        let trimmed = part.trim()
+        let bytes = std.bytes.of_str(trimmed)
+        let v = bytes.view_of()
+        let eq: u64 = 0u64
+        while eq < v.len() && v[eq] != '=' {
+            eq += 1u64
+        }
+        if eq < v.len() {
+            if decode_utf8_opt(v[0u64..eq].to_vec()) is .Some(k) {
+                if k.trim() == name {
+                    if decode_utf8_opt(v[(eq + 1u64)..v.len()].to_vec()) is .Some(val) {
+                        return .Some(val.trim().clone())
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Strips sensitive query parameters (`sid`, `t`, `ticket`) before logging any request target.
+pub fn redact_target_for_log(target: str) -> str {
+    let bytes = std.bytes.of_str(target)
+    let v = bytes.view_of()
+    let q: u64 = 0u64
+    while q < v.len() && v[q] != '?' {
+        q += 1u64
+    }
+    if q >= v.len() {
+        return target.clone()
+    }
+    let path_only = try { std.text.from_utf8(v[0u64..q].to_vec())? } catch { std.Malformed { .. } => "/" }
+    "$path_only?<redacted>"
+}
+
+// --- Allowed Host / Origin policy ---
+
+@derive(Eq, Show)
+pub struct AllowedHosts {
+    pub hosts: Vec<str>
+}
+
+pub fn AllowedHosts.for_loopback(port: u16) -> AllowedHosts {
+    AllowedHosts {
+        hosts: [
+            "127.0.0.1:$port",
+            "localhost:$port",
+        ],
+    }
+}
+
+pub fn AllowedHosts.with_extra(mut a: AllowedHosts, host: str) {
+    let h = host.trim()
+    if h.is_empty() {
+        return
+    }
+    for i in 0..a.hosts.len() {
+        let .Some(existing) = a.hosts.get_view(i) else { continue }
+        if eq_ascii_ci(existing, h) {
+            return
+        }
+    }
+    a.hosts.push(h.clone())
+}
+
+pub fn AllowedHosts.contains(a: AllowedHosts, host: str) -> bool {
+    let h = host.trim()
+    if h.is_empty() {
+        return false
+    }
+    for i in 0..a.hosts.len() {
+        let .Some(existing) = a.hosts.get_view(i) else { continue }
+        if eq_ascii_ci(existing, h) {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks whether `origin` is `http://<host>` or `https://<host>` matching `req_host`.
+pub fn origin_matches_host(origin: str, req_host: str) -> bool {
+    let o = origin.trim()
+    let h = req_host.trim()
+    if o.is_empty() || h.is_empty() {
+        return false
+    }
+    if o.starts_with("http://") {
+        let rest: view str = o[7u64..o.len()]
+        return eq_ascii_ci(rest.to_owned(), h)
+    }
+    if o.starts_with("https://") {
+        let rest: view str = o[8u64..o.len()]
+        return eq_ascii_ci(rest.to_owned(), h)
+    }
+    false
+}
+
+// --- Ticket & HttpOnly Session Store ---
+
+pub struct AuthTicket {
+    pub token: str
+    pub principal: cohors_board_web.Principal
+    pub redirect_path: str
+    pub expires_at_ms: u64
+}
+
+pub struct HttpSession {
+    pub token: str
+    pub principal: cohors_board_web.Principal
+    pub created_ms: u64
+    pub last_seen_ms: u64
+}
+
+pub struct SessionStore {
+    priv tickets: std.SecureMap<str, AuthTicket>
+    priv sessions: std.SecureMap<str, HttpSession>
+    priv revoked_nodes: Set<str>
+}
+
+pub fn SessionStore.new(sip_key: std.crypto.SipKey) -> SessionStore {
+    SessionStore {
+        tickets: std.SecureMap.with_key<str, AuthTicket>(sip_key),
+        sessions: std.SecureMap.with_key<str, HttpSession>(sip_key),
+        revoked_nodes: Set.new(),
+    }
+}
+
+pub fn SessionStore.mint_ticket(
+    mut s: SessionStore,
+    principal: cohors_board_web.Principal,
+    redirect_path: str,
+    now_ms: u64,
+) -> str
+    needs { std.sys.Random }
+    fails { cohors_core.CohorsError } {
+    if s.revoked_nodes.contains(principal.node_id) {
+        fail cohors_core.CohorsError.guard_denied("principal node is revoked")
+    }
+    // Evict expired or oldest tickets if at cap.
+    prune_tickets(mut s, now_ms)
+    while s.tickets.len() >= MAX_AUTH_TICKETS {
+        let oldest: Option<str> = .None
+        let min_exp: u64 = std.u64.MAX
+        for t in s.tickets.values_view() {
+            if t.expires_at_ms < min_exp {
+                min_exp = t.expires_at_ms
+                oldest = .Some(t.token.clone())
+            }
+        }
+        if oldest is .Some(tok) {
+            let _ = s.tickets.remove(tok)
+        } else {
+            break
+        }
+    }
+    let token = cohors_board_web.mint_random_token()?
+    let safe_path = sanitize_redirect_path(redirect_path)
+    let expires_at_ms = now_ms.checked_add(TICKET_TTL_MS) ?? std.u64.MAX
+    s.tickets.insert(token.clone(), AuthTicket {
+        token: token.clone(),
+        principal: principal.clone(),
+        redirect_path: safe_path,
+        expires_at_ms,
+    })
+    token
+}
+
+/// Redeems a single-use ticket, returning `(principal, redirect_path)` on success.
+pub fn SessionStore.redeem_ticket(
+    mut s: SessionStore,
+    token: str,
+    now_ms: u64,
+) -> Option<(cohors_board_web.Principal, str)> {
+    if token.is_empty() {
+        return .None
+    }
+    let .Some(t) = s.tickets.remove(token.clone()) else {
+        return .None
+    }
+    if now_ms > t.expires_at_ms {
+        return .None
+    }
+    if s.revoked_nodes.contains(t.principal.node_id) {
+        return .None
+    }
+    .Some((t.principal, t.redirect_path))
+}
+
+pub fn SessionStore.create_session(
+    mut s: SessionStore,
+    principal: cohors_board_web.Principal,
+    now_ms: u64,
+) -> str
+    needs { std.sys.Random }
+    fails { cohors_core.CohorsError } {
+    if s.revoked_nodes.contains(principal.node_id) {
+        fail cohors_core.CohorsError.guard_denied("principal node is revoked")
+    }
+    while s.sessions.len() >= MAX_HTTP_SESSIONS {
+        let oldest: Option<str> = .None
+        let min_seen: u64 = std.u64.MAX
+        for sess in s.sessions.values_view() {
+            if sess.last_seen_ms < min_seen {
+                min_seen = sess.last_seen_ms
+                oldest = .Some(sess.token.clone())
+            }
+        }
+        if oldest is .Some(tok) {
+            let _ = s.sessions.remove(tok)
+        } else {
+            break
+        }
+    }
+    let token = cohors_board_web.mint_random_token()?
+    s.sessions.insert(token.clone(), HttpSession {
+        token: token.clone(),
+        principal: principal.clone(),
+        created_ms: now_ms,
+        last_seen_ms: now_ms,
+    })
+    token
+}
+
+pub fn SessionStore.verify_session(
+    mut s: SessionStore,
+    token: str,
+    now_ms: u64,
+) -> Option<cohors_board_web.Principal> {
+    if token.is_empty() {
+        return .None
+    }
+    let .Some(sess) = s.sessions.remove(token.clone()) else {
+        return .None
+    }
+    if s.revoked_nodes.contains(sess.principal.node_id) {
+        return .None
+    }
+    sess.last_seen_ms = now_ms
+    let p = sess.principal.clone()
+    s.sessions.insert(token.clone(), move sess)
+    .Some(p)
+}
+
+pub fn SessionStore.revoke_node(mut s: SessionStore, node_id: str) {
+    s.revoked_nodes.insert(node_id.clone())
+    let rm_tickets: Vec<str> = []
+    for t in s.tickets.values_view() {
+        if t.principal.node_id == node_id {
+            rm_tickets.push(t.token.clone())
+        }
+    }
+    for i in 0..rm_tickets.len() {
+        let .Some(tok) = rm_tickets.get_view(i) else { continue }
+        let _ = s.tickets.remove(tok.clone())
+    }
+    let rm_sessions: Vec<str> = []
+    for sess in s.sessions.values_view() {
+        if sess.principal.node_id == node_id {
+            rm_sessions.push(sess.token.clone())
+        }
+    }
+    for i in 0..rm_sessions.len() {
+        let .Some(tok) = rm_sessions.get_view(i) else { continue }
+        let _ = s.sessions.remove(tok.clone())
+    }
+}
+
+priv fn prune_tickets(mut s: SessionStore, now_ms: u64) {
+    let expired: Vec<str> = []
+    for t in s.tickets.values_view() {
+        if now_ms > t.expires_at_ms {
+            expired.push(t.token.clone())
+        }
+    }
+    for i in 0..expired.len() {
+        let .Some(tok) = expired.get_view(i) else { continue }
+        let _ = s.tickets.remove(tok.clone())
+    }
+}
+
+/// Ensures redirect targets are strictly local relative paths (no scheme, no `//`).
+pub fn sanitize_redirect_path(path: str) -> str {
+    let p = path.trim()
+    if p.is_empty() || !p.starts_with("/") || p.starts_with("//") {
+        return "/"
+    }
+    for i in 0..p.len() {
+        let b = p.byte(i)
+        if b == '\r' || b == '\n' || b == 0u8 {
+            return "/"
+        }
+    }
+    p.clone()
+}
+
+/// Builds a safe RFC 6265 `Set-Cookie` header value for the session cookie.
+pub fn session_set_cookie_header(token: str) -> str {
+    "$SESSION_COOKIE_NAME=$token; HttpOnly; SameSite=Lax; Path=/"
+}
+
+// --- `from_board_page` mutating route guard ---
+
+/// Enforces `from_board_page` on every mutating board route:
+/// 1. Explicit allowed `Host` header.
+/// 2. Explicit `Origin` header matching `http://<Host>` or `https://<Host>`.
+/// 3. `Sec-Fetch-Site` must NOT be `cross-site`.
+/// 4. If `require_csrf` is true (or `sid` is provided), validates per-tab CSRF token
+///    bound to `principal` via `BoardUiHub.verify_csrf`.
+pub fn check_from_board_page(
+    req: http.Request,
+    allowed_hosts: AllowedHosts,
+    principal: cohors_board_web.Principal,
+    hub: cohors_board_web.BoardUiHub,
+    sid: str,
+    csrf_token: str,
+    require_csrf: bool,
+) fails { cohors_core.CohorsError } {
+    let .Some(host) = req.header("host") else {
+        fail cohors_core.CohorsError.guard_denied("missing Host header")
+    }
+    if !allowed_hosts.contains(host) {
+        fail cohors_core.CohorsError.guard_denied("Host header not in allowed listeners")
+    }
+    let .Some(origin) = req.header("origin") else {
+        fail cohors_core.CohorsError.guard_denied("missing Origin header")
+    }
+    if !origin_matches_host(origin, host) {
+        fail cohors_core.CohorsError.guard_denied("Origin header does not match allowed Host")
+    }
+    if req.header("sec-fetch-site") is .Some(sfs) {
+        if eq_ascii_ci(sfs.trim(), "cross-site") {
+            fail cohors_core.CohorsError.guard_denied("cross-site request refused")
+        }
+    }
+    if require_csrf || !sid.is_empty() {
+        if !hub.verify_csrf(principal, sid, csrf_token) {
+            fail cohors_core.CohorsError.guard_denied("invalid or missing CSRF token for session")
+        }
+    }
+}
+
+// --- Strict static asset allowlist ---
+
+@derive(Eq, Show)
+pub struct StaticAsset {
+    pub fs_path: str
+    pub content_type: str
+}
+
+/// Resolves ONLY `/assets/blood-dom.min.js` and `/assets/base.css`.
+/// Rejects any path traversal (`..`, `/`, `\`, NUL) or unknown asset name.
+pub fn resolve_static_asset(asset_name: str, web_assets_dir: str) -> Option<StaticAsset> {
+    if asset_name == "blood-dom.min.js" {
+        return .Some(StaticAsset {
+            fs_path: "$web_assets_dir/blood-dom.min.js",
+            content_type: "application/javascript; charset=utf-8",
+        })
+    }
+    if asset_name == "base.css" {
+        return .Some(StaticAsset {
+            fs_path: "$web_assets_dir/base.css",
+            content_type: "text/css; charset=utf-8",
+        })
+    }
+    .None
+}
+
+// --- Zero-trap multipart/form-data parser ---
+
+@derive(Eq, Show)
+pub struct MultipartUpload {
+    pub fields: Map<str, str>
+    pub file_name: str
+    pub file_mime: str
+    pub file_bytes: Vec<u8>
+}
+
+priv fn extract_boundary(content_type: str) -> Option<str> {
+    for part in content_type.split(";") {
+        let t = part.trim()
+        if t.len() >= 9u64 {
+            let prefix: view str = t[0u64..9u64]
+            if eq_ascii_ci(prefix.to_owned(), "boundary=") {
+                let raw: view str = t[9u64..t.len()]
+                let unquoted = raw.trim()
+                if unquoted.len() >= 2u64 && unquoted.byte(0u64) == '"' && unquoted.byte(unquoted.len() - 1u64) == '"' {
+                    let inner: view str = unquoted[1u64..(unquoted.len() - 1u64)]
+                    if !inner.is_empty() && inner.len() <= 70u64 {
+                        return .Some(inner.to_owned())
+                    }
+                    return .None
+                }
+                if !unquoted.is_empty() && unquoted.len() <= 70u64 {
+                    return .Some(unquoted.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_subslice(hay: [u8], start: u64, needle: [u8]) -> Option<u64> {
+    let nlen = needle.len()
+    let hlen = hay.len()
+    if nlen == 0u64 || start + nlen > hlen {
+        return .None
+    }
+    let limit = hlen - nlen
+    let i = start
+    while i <= limit {
+        let matched = true
+        let j: u64 = 0u64
+        while j < nlen {
+            if hay[i + j] != needle[j] {
+                matched = false
+                break
+            }
+            j += 1u64
+        }
+        if matched {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn extract_quoted_param(header_line: str, key: str) -> Option<str> {
+    let needle = "$key=\""
+    let hbytes = std.bytes.of_str(header_line)
+    let nbytes = std.bytes.of_str(needle)
+    let .Some(pos) = find_subslice(hbytes.view_of(), 0u64, nbytes.view_of()) else {
+        return .None
+    }
+    let val_start = pos + nbytes.len()
+    let hv = hbytes.view_of()
+    let end = val_start
+    while end < hv.len() && hv[end] != '"' {
+        end += 1u64
+    }
+    if end >= hv.len() {
+        return .None
+    }
+    let val = try { std.text.from_utf8(hv[val_start..end].to_vec())? } catch { std.Malformed { .. } => return .None }
+    .Some(val)
+}
+
+pub fn sanitize_upload_filename(raw: str) -> str {
+    let cleaned = raw.trim()
+    // Keep only the basename after any `/` or `\`.
+    let last_sep: Option<u64> = .None
+    for i in 0..cleaned.len() {
+        let b = cleaned.byte(i)
+        if b == '/' || b == '\\' {
+            last_sep = .Some(i)
+        }
+    }
+    let leaf = if last_sep is .Some(idx) {
+        if idx + 1u64 < cleaned.len() {
+            let sub: view str = cleaned[(idx + 1u64)..cleaned.len()]
+            sub.to_owned()
+        } else {
+            ""
+        }
+    } else {
+        cleaned.clone()
+    }
+    let out: Vec<u8> = Vec.with_capacity(leaf.len())
+    for i in 0..leaf.len() {
+        let b = leaf.byte(i)
+        if b >= 0x20u8 && b != 0x7fu8 && b != '/' && b != '\\' {
+            out.push(b)
+        }
+    }
+    let safe = try { std.text.from_utf8(out)? } catch { std.Malformed { .. } => "attachment.bin" }
+    if safe.is_empty() || safe == "." || safe == ".." {
+        return "attachment.bin"
+    }
+    safe
+}
+
+/// Parses a `multipart/form-data` request body without trapping on malformed input.
+pub fn parse_multipart_form(content_type: str, body: [u8]) -> MultipartUpload
+    fails { cohors_core.CohorsError } {
+    if body.len() > MAX_UPLOAD_BYTES {
+        fail cohors_core.CohorsError.invalid_input("multipart upload exceeds 16 MiB limit")
+    }
+    let .Some(boundary) = extract_boundary(content_type) else {
+        fail cohors_core.CohorsError.invalid_input("missing or invalid multipart boundary")
+    }
+    let delim_str = "--$boundary"
+    let delim = std.bytes.of_str(delim_str)
+    let delim_v = delim.view_of()
+    let crlfcrlf = std.bytes.of_str("\r\n\r\n")
+    let crlfcrlf_v = crlfcrlf.view_of()
+
+    let fields: Map<str, str> = Map.new()
+    let file_name = ""
+    let file_mime = ""
+    let file_bytes: Vec<u8> = []
+    let has_file = false
+
+    let .Some(first_pos) = find_subslice(body, 0u64, delim_v) else {
+        fail cohors_core.CohorsError.invalid_input("multipart boundary not found in body")
+    }
+    let pos = first_pos + delim_v.len()
+    let part_count: u64 = 0u64
+
+    while pos < body.len() && part_count < 32u64 {
+        part_count += 1u64
+        // Closing `--` boundary ends parsing.
+        if pos + 2u64 <= body.len() && body[pos] == '-' && body[pos + 1u64] == '-' {
+            break
+        }
+        // Skip leading CRLF or LF after boundary line.
+        if pos + 2u64 <= body.len() && body[pos] == '\r' && body[pos + 1u64] == '\n' {
+            pos += 2u64
+        } else if pos < body.len() && body[pos] == '\n' {
+            pos += 1u64
+        } else {
+            break
+        }
+        let .Some(next_delim) = find_subslice(body, pos, delim_v) else {
+            break
+        }
+        let part_end = next_delim
+        // Trim trailing CRLF before the next boundary delimiter.
+        if part_end >= pos + 2u64 && body[part_end - 2u64] == '\r' && body[part_end - 1u64] == '\n' {
+            part_end -= 2u64
+        } else if part_end >= pos + 1u64 && body[part_end - 1u64] == '\n' {
+            part_end -= 1u64
+        }
+
+        let .Some(hdr_sep) = find_subslice(body[pos..part_end], 0u64, crlfcrlf_v) else {
+            pos = next_delim + delim_v.len()
+            continue
+        }
+        let hdr_bytes = body[pos..(pos + hdr_sep)]
+        let val_start = pos + hdr_sep + 4u64
+        let val_bytes = if val_start <= part_end { body[val_start..part_end] } else { b"" }
+        let .Some(hdr_str) = decode_utf8_opt(hdr_bytes.to_vec()) else {
+            pos = next_delim + delim_v.len()
+            continue
+        }
+
+        let part_name = ""
+        let part_filename: Option<str> = .None
+        let part_mime = "application/octet-stream"
+        for line in hdr_str.lines() {
+            let trimmed = line.trim()
+            if trimmed.len() >= 19u64 {
+                let pfx: view str = trimmed[0u64..19u64]
+                if eq_ascii_ci(pfx.to_owned(), "content-disposition") {
+                    if extract_quoted_param(trimmed, "name") is .Some(n) {
+                        part_name = n
+                    }
+                    if extract_quoted_param(trimmed, "filename") is .Some(fnm) {
+                        part_filename = .Some(fnm)
+                    }
+                }
+            }
+            if trimmed.len() >= 13u64 {
+                let pfx2: view str = trimmed[0u64..13u64]
+                if eq_ascii_ci(pfx2.to_owned(), "content-type:") {
+                    let rest: view str = trimmed[13u64..trimmed.len()]
+                    let m = rest.trim()
+                    if !m.is_empty() {
+                        part_mime = m.clone()
+                    }
+                }
+            }
+        }
+
+        if part_filename is .Some(raw_fn) {
+            file_name = sanitize_upload_filename(raw_fn)
+            file_mime = part_mime
+            file_bytes = Vec.with_capacity(val_bytes.len())
+            for k in 0..val_bytes.len() {
+                file_bytes.push(val_bytes[k])
+            }
+            has_file = true
+        } else if !part_name.is_empty() {
+            if decode_utf8_opt(val_bytes.to_vec()) is .Some(val_str) {
+                fields.insert(part_name, val_str)
+            }
+        }
+
+        pos = next_delim + delim_v.len()
+    }
+
+    if !has_file {
+        fail cohors_core.CohorsError.invalid_input("multipart form missing file part")
+    }
+    MultipartUpload {
+        fields,
+        file_name,
+        file_mime,
+        file_bytes,
+    }
+}
+
+// --- Monotonic vs wall-clock skew guard ---
+
+@derive(Eq, Show)
+pub struct ClockGuard {
+    pub base_mono_ns: u64
+    pub base_wall_ns: i64
+    pub last_wall_ns: i64
+    pub trusted: bool
+    pub reason: Option<str>
+}
+
+pub fn ClockGuard.start() -> ClockGuard needs { std.sys.Clock } {
+    let mono = std.sys.Clock.now()
+    let wall = std.sys.Clock.wall().ns
+    ClockGuard {
+        base_mono_ns: mono,
+        base_wall_ns: wall,
+        last_wall_ns: wall,
+        trusted: wall > 1_577_836_800_000_000_000i64,
+        reason: if wall > 1_577_836_800_000_000_000i64 { .None } else { .Some("system wall clock precedes 2020-01-01") },
+    }
+}
+
+/// Checks current monotonic vs wall-clock progression and flags suspicious jumps.
+pub fn ClockGuard.check(mut g: ClockGuard) -> bool needs { std.sys.Clock } {
+    let mono = std.sys.Clock.now()
+    let wall = std.sys.Clock.wall().ns
+    g.check_samples(mono, wall)
+}
+
+/// Pure testable sample check for monotonic vs wall-clock drift.
+pub fn ClockGuard.check_samples(mut g: ClockGuard, mono_ns: u64, wall_ns: i64) -> bool {
+    if wall_ns < g.last_wall_ns {
+        g.trusted = false
+        g.reason = .Some("wall clock jumped backwards")
+        g.last_wall_ns = wall_ns
+        return false
+    }
+    g.last_wall_ns = wall_ns
+    if mono_ns < g.base_mono_ns {
+        g.trusted = false
+        g.reason = .Some("monotonic clock regressed")
+        return false
+    }
+    let mono_delta: i64 = (mono_ns - g.base_mono_ns).to_i64()
+    let wall_delta: i64 = wall_ns - g.base_wall_ns
+    let diff = if wall_delta >= mono_delta { wall_delta - mono_delta } else { mono_delta - wall_delta }
+    if diff > CLOCK_SKEW_TOLERANCE_NS {
+        g.trusted = false
+        g.reason = .Some("wall clock drifted from monotonic clock by more than 5s")
+        return false
+    }
+    g.trusted
+}

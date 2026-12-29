@@ -1702,55 +1702,61 @@ pub fn rebuild_projections(mut store: cohors_store.Store)
     needs { std.sys.Fs }
     fails { cohors_core.CohorsError } {
     let _ = store.transaction_immediate<(), cohors_core.CohorsError> { tx =>
-        // Clear projection tables in reverse FK order. Never touch change_log,
-        // membership_log, members, kv_meta, frontier, held_changes, blobs, or effects.
-        let clear_sql: [str; 21] = [
-            "DELETE FROM field_heads",
-            "DELETE FROM feedback_messages",
-            "DELETE FROM workflow_steps",
-            "DELETE FROM workflow_runs",
-            "DELETE FROM requests",
-            "DELETE FROM assignments",
-            "DELETE FROM answers",
-            "DELETE FROM inbox_items",
-            "DELETE FROM read_comments",
-            "DELETE FROM comment_refs",
-            "DELETE FROM handoff_notices",
-            "DELETE FROM task_threads",
-            "DELETE FROM attachments",
-            "DELETE FROM comments",
-            "DELETE FROM task_labels",
-            "DELETE FROM labels",
-            "DELETE FROM tasks",
-            "DELETE FROM workspaces",
-            "DELETE FROM projects",
-            "DELETE FROM folders",
-            "DELETE FROM config_values",
-        ]
-        for stmt in clear_sql {
-            let _ = tx.exec(stmt)?
-        }
-        let rows = tx.query(
-            "SELECT origin, seq, deps_json, kind, entity_id, payload FROM change_log ORDER BY depth ASC, origin ASC, seq ASC",
-        )?
-        for i in 0..rows.len() {
-            let origin = row_str(rows, i, 0)
-            let seq = row_i64(rows, i, 1)
-            let deps_text = row_str(rows, i, 2)
-            let kind = row_str(rows, i, 3)
-            let entity_id = row_str(rows, i, 4)
-            let payload_bytes: Vec<u8> = if rows.cell(i, 5) is .Some(v) {
-                if v.as_blob() is .Some(b) { b.to_vec() } else { [] }
-            } else { [] }
-            let payload_text = try { std.text.from_utf8(payload_bytes)? } catch { _ =>
-                fail cohors_core.CohorsError.storage("non-UTF8 payload in change_log ($origin:$seq)")
-            }
-            let deps = try { std.json.decode<Vec<cohors_core.Frontier>>(deps_text)? } catch { e =>
-                fail cohors_core.CohorsError.storage("corrupt deps_json in change_log ($origin:$seq): $e")
-            }
-            let _ = apply_change_to_projection(mut tx, origin, seq, deps, kind, entity_id, payload_text)?
-        }
+        rebuild_projections_in_tx(mut tx)?
     }?
+}
+
+/// Used by membership reconciliation to publish the cutoff and rebuilt views atomically.
+pub fn rebuild_projections_in_tx(mut tx: cohors_store.Store)
+    needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    // Clear projection tables in reverse FK order. Never touch change_log,
+    // membership_log, members, kv_meta, frontier, held_changes, blobs, or effects.
+    let clear_sql: [str; 21] = [
+        "DELETE FROM field_heads",
+        "DELETE FROM feedback_messages",
+        "DELETE FROM workflow_steps",
+        "DELETE FROM workflow_runs",
+        "DELETE FROM requests",
+        "DELETE FROM assignments",
+        "DELETE FROM answers",
+        "DELETE FROM inbox_items",
+        "DELETE FROM read_comments",
+        "DELETE FROM comment_refs",
+        "DELETE FROM handoff_notices",
+        "DELETE FROM task_threads",
+        "DELETE FROM attachments",
+        "DELETE FROM comments",
+        "DELETE FROM task_labels",
+        "DELETE FROM labels",
+        "DELETE FROM tasks",
+        "DELETE FROM workspaces",
+        "DELETE FROM projects",
+        "DELETE FROM folders",
+        "DELETE FROM config_values",
+    ]
+    for stmt in clear_sql {
+        let _ = tx.exec(stmt)?
+    }
+    let rows = tx.query(
+        "SELECT origin, seq, deps_json, kind, entity_id, payload FROM change_log ORDER BY depth ASC, origin ASC, seq ASC",
+    )?
+    for i in 0..rows.len() {
+        let origin = row_str(rows, i, 0)
+        let seq = row_i64(rows, i, 1)
+        let deps_text = row_str(rows, i, 2)
+        let kind = row_str(rows, i, 3)
+        let entity_id = row_str(rows, i, 4)
+        let payload_bytes: Vec<u8> = if rows.cell(i, 5) is .Some(v) {
+            if v.as_blob() is .Some(b) { b.to_vec() } else { [] }
+        } else { [] }
+        let payload_text = try { std.text.from_utf8(payload_bytes)? } catch { _ =>
+            fail cohors_core.CohorsError.storage("non-UTF8 payload in change_log ($origin:$seq)")
+        }
+        let deps = try { std.json.decode<Vec<cohors_core.Frontier>>(deps_text)? } catch { e =>
+            fail cohors_core.CohorsError.storage("corrupt deps_json in change_log ($origin:$seq): $e")
+        }
+        let _ = apply_change_to_projection(mut tx, origin, seq, deps, kind, entity_id, payload_text)?
+    }
 }
 
 /// Lists all unresolved conflicts:

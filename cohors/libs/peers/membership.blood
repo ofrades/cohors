@@ -38,7 +38,11 @@ pub fn install(mut db: cohors_store.Store, sm: cohors_replica.SignedMembership) 
             if !retained { fail cohors_core.CohorsError.guard_denied("member removed or rewritten") }
         }
     }
-    cohors_replica.apply_membership(mut db, sm)?
+    db.transaction_immediate<cohors_replica.MembershipDocument, cohors_core.CohorsError> { tx =>
+        let doc = cohors_replica.apply_membership_in_tx(mut tx, sm)?
+        reconcile(mut tx, doc)?
+        doc
+    }?
 }
 
 priv fn publish(mut db: cohors_store.Store, doc: cohors_replica.MembershipDocument) -> cohors_replica.SignedMembership

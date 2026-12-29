@@ -1,0 +1,72 @@
+namespace cohors_peers
+
+/// Walk signed envelopes in causal order. Once a dependency is outside the
+/// trusted prefix, that writer's suffix must also wait for owner reconciliation.
+priv fn reconcile(mut db: cohors_store.Store, doc: cohors_replica.MembershipDocument)
+    needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    let limits: Map<str, i64> = Map.new()
+    let applied = cohors_replica.frontier(mut db)?
+    for m in doc.members {
+        if m.revoked.is_none() { continue }
+        let .Some(origin) = m.origin else { continue }
+        let limit = m.revoked_last_seq ?? -1
+        if limit < 0 || !cohors_replica.is_valid_sha256_hex(m.revoked_prefix_digest ?? "") {
+            fail cohors_core.CohorsError.invalid_input("invalid revocation cutoff")
+        }
+        let have = for f in applied {
+            if f.origin == origin { break f.applied }
+        } else { 0 }
+        if have >= limit && m.revoked_prefix_digest != .Some(prefix(mut db, origin, limit)?) {
+            limits.insert(origin.clone(), 0)
+        } else if have > limit {
+            limits.insert(origin.clone(), limit)
+        }
+        let _ = db.exec_params("UPDATE held_changes SET reason='fork: revoked suffix' WHERE origin=? AND seq>?",
+            [bsqlite.OwnedVal.text(origin), bsqlite.OwnedVal.Int(limit)])?
+    }
+    if limits.len() == 0 { return }
+    let cursor: Map<str, i64> = Map.new()
+    loop {
+        let known: Vec<cohors_core.Frontier> = []
+        for id in cursor.keys_view() {
+            known.push(cohors_core.Frontier { origin: id.clone(), applied: cursor.lookup(id) ?? 0 })
+        }
+        let page = cohors_replica.missing(mut db, known, cohors_replica.SyncLimits.default())?
+        for raw in page.envelopes {
+            let env = cohors_replica.decode_signed_envelope(raw.view_of())?
+            cursor.insert(env.origin.clone(), env.seq)
+            let dependent = for dep in env.deps {
+                if dep.applied > (limits.lookup(dep.origin) ?? std.i64.MAX) { break true }
+            } else { false }
+            if dependent && env.seq <= (limits.lookup(env.origin) ?? std.i64.MAX) {
+                limits.insert(env.origin.clone(), env.seq - 1)
+            }
+            if env.seq <= (limits.lookup(env.origin) ?? std.i64.MAX) { continue }
+            let reason = if dependent { "fork: depends on revoked history" } else { "fork: revoked or divergent prefix" }
+            let _ = db.exec_params("INSERT OR REPLACE INTO held_changes(origin,seq,digest,envelope,reason) VALUES(?,?,?,?,?)",
+                [bsqlite.OwnedVal.text(env.origin), bsqlite.OwnedVal.Int(env.seq),
+                 bsqlite.OwnedVal.text(cohors_replica.sha256_hex(raw.view_of())), bsqlite.OwnedVal.Blob(raw.clone()),
+                 bsqlite.OwnedVal.text(reason)])?
+        }
+        if !page.has_more { break }
+    }
+    let winners = db.query("SELECT * FROM answers WHERE state='accepted'")?
+    let items = db.query("SELECT i.* FROM inbox_items i JOIN answers a ON i.id=a.item_id WHERE a.state='accepted'")?
+    let me = cohors_replica.local_identity(mut db)?
+    if limits.contains(me.origin) {
+        let _ = db.exec("UPDATE kv_meta SET value='true' WHERE key='replica.recovery_mode'")?
+    }
+    let _ = db.exec("DELETE FROM field_heads")?
+    for id in limits.keys_view() {
+        let limit = limits.lookup(id) ?? 0
+        let _ = db.exec_params("DELETE FROM change_log WHERE origin=? AND seq>?", [bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.Int(limit)])?
+        let _ = db.exec_params("UPDATE frontier SET applied=? WHERE origin=?", [bsqlite.OwnedVal.Int(limit), bsqlite.OwnedVal.text(id)])?
+    }
+    cohors_replica.rebuild_projections_in_tx(mut db)?
+    for row in items.rows {
+        let _ = db.exec_params("INSERT OR REPLACE INTO inbox_items VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", row.vals.view_of())?
+    }
+    for row in winners.rows {
+        let _ = db.exec_params("INSERT OR REPLACE INTO answers VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", row.vals.view_of())?
+    }
+}

@@ -191,3 +191,39 @@ test "single use challenge rejects replay, Origin, altered content and revoked m
         }
     }
 }
+
+test "offline suffix and causal dependents leave projections while effects survive" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors-cutoff")?
+        defer cleanup(move tmp)
+        let dir = tmp.path()
+        let a = desktop(dir)?
+        defer cohors_store.Store.close(move a)
+        let b = cohors_store.Store.open("$dir/b/db")?
+        defer cohors_store.Store.close(move b)
+        pair(mut a, mut b, "b")?
+        let c = cohors_store.Store.open("$dir/c/db")?
+        defer cohors_store.Store.close(move c)
+        pair(mut a, mut c, "c")?
+        project(mut b, "b", "KEEP")?
+        let first = cohors_replica.missing(mut b, [], cohors_replica.SyncLimits.default())?
+        let _ = cohors_replica.ingest(mut a, first, .None)?
+        let cutoff = remove(mut a, "b")?
+        project(mut b, "b", "LATE")?
+        let both = cohors_replica.missing(mut b, [], cohors_replica.SyncLimits.default())?
+        let _ = cohors_replica.ingest(mut c, both, .None)?
+        project(mut c, "c", "CHILD")?
+        let _ = c.exec("INSERT INTO effects(effect_id,owner_id,epoch,kind,target_id,state) VALUES('once','c',1,'notify','test','sent')")?
+        let _ = c.exec("INSERT INTO inbox_items(id,kind,state,owner_id,generation,title,summary,choices_json,created_at) VALUES('item','decision','resolved','c',1,'title','summary','[]','now')")?
+        let _ = c.exec("INSERT INTO answers(request_id,item_id,submitter_id,actor_node,generation,choice,note,state,receipt_id) VALUES('decision','item','42','c',1,'yes','','accepted','receipt')")?
+        assert c.scalar_i64("SELECT count(*) FROM projects")? == .Some(3)
+        let _ = try { install(mut c, cutoff)? } catch { e => { std.sys.Stdio.eprintln(e.text())
+            fail e } }
+        assert c.scalar_i64("SELECT count(*) FROM projects")? == .Some(1)
+        assert c.scalar_i64("SELECT count(*) FROM projects WHERE id='KEEP'")? == .Some(1)
+        assert c.scalar_i64("SELECT count(*) FROM held_changes WHERE reason LIKE 'fork:%'")? == .Some(2)
+        assert cohors_replica.local_identity(mut c)?.recovery_mode
+        assert c.scalar_i64("SELECT count(*) FROM answers WHERE receipt_id='receipt' AND state='accepted'")? == .Some(1)
+        assert c.scalar_i64("SELECT count(*) FROM effects WHERE state='sent'")? == .Some(1)
+    }
+}

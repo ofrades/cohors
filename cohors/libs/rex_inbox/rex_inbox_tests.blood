@@ -1,0 +1,1107 @@
+namespace cohors_rex_inbox
+
+// Comprehensive tests for `cohors_rex_inbox`:
+// - decision & merge_approval lifecycle, idempotency, changed-payload refusal
+// - missing/wrong/changed head SHA, stale generation, competing & late answers
+// - (run_id, ask_name) supersession
+// - reply_thread_id delivery formatting, transient retry, crash-after-claim &
+//   crash-after-external-success reconciliation (zero blind retries)
+// - two partitioned hosts submitting distinct answers in both arrival orders
+// - clock rollback, untrusted clock, revoked host, restored backup fencing
+// - agent thread authority & run-host merge-gate authority
+
+const SHA_A: str = "1111111111111111111111111111111111111111"
+const SHA_B: str = "2222222222222222222222222222222222222222"
+const NOW_1: str = "2026-12-29T10:00:00Z"
+const NOW_2: str = "2026-12-29T10:05:00Z"
+const NOW_LATE: str = "2026-12-31T12:00:00Z"
+const EXPIRES_FUTURE: str = "2026-12-30T10:00:00Z"
+
+priv fn desktop_caller() -> InboxCaller {
+    InboxCaller {
+        node_id: "desktop",
+        user_id: "rex",
+        is_owner: true,
+        thread_id: .None,
+    }
+}
+
+priv fn laptop_caller() -> InboxCaller {
+    InboxCaller {
+        node_id: "laptop",
+        user_id: "rex",
+        is_owner: true,
+        thread_id: .None,
+    }
+}
+
+/// Seeds a single authority replica ("desktop") with a project, workspace, task,
+/// repo assignment, and workflow run in `await_merge` phase at `SHA_A`.
+priv fn setup_desktop_fixture(mut store: cohors_store.Store) -> (cohors_replica.LocalIdentity, Vec<u8>, cohors_replica.SignedMembership)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { cohors_core.CohorsError } {
+    let (ident, auth_seed, sm) = cohors_replica.init_authority_replica(
+        mut store, "cohors-test", "desktop", "rex",
+    )?
+    let actor = desktop_caller().to_actor()
+
+    let _ = cohors_replica.record(
+        mut store,
+        cohors_replica.Mutation {
+            kind: "project_create",
+            entity_id: "proj_1",
+            payload_json: std.json.encode(cohors_replica.ProjectCreatePayload {
+                name: "Home",
+                prefix: "HOM",
+                next_task_number: 1,
+                color: "#3b82f6",
+                folder_id: .None,
+                created_at: NOW_1,
+            }),
+        },
+        cohors_replica.Observed.empty(),
+        actor,
+        "seed:proj",
+    )?
+
+    let _ = cohors_replica.record(
+        mut store,
+        cohors_replica.Mutation {
+            kind: "workspace_upsert",
+            entity_id: "ws_1",
+            payload_json: std.json.encode(cohors_replica.WorkspaceUpsertPayload {
+                host_id: "desktop",
+                repo_id: .Some("cohors"),
+                path: .Some("/tmp/fake-repo"),
+                t3_project_id: .None,
+                environment_id: .None,
+            }),
+        },
+        cohors_replica.Observed.empty(),
+        actor,
+        "seed:ws",
+    )?
+
+    let _ = cohors_replica.record(
+        mut store,
+        cohors_replica.Mutation {
+            kind: "task_create",
+            entity_id: "task_1",
+            payload_json: std.json.encode(cohors_replica.TaskCreatePayload {
+                project_id: "proj_1",
+                home_id: "desktop",
+                workspace_id: "ws_1",
+                number: 1,
+                title: "Implement inbox",
+                description: "",
+                status: "in_progress",
+                priority: "high",
+                due_date: .None,
+                parent_task_id: .None,
+                position: 1.0,
+                created_at: NOW_1,
+                updated_at: NOW_1,
+            }),
+        },
+        cohors_replica.Observed.empty(),
+        actor,
+        "seed:task",
+    )?
+
+    let _ = cohors_replica.record(
+        mut store,
+        cohors_replica.Mutation {
+            kind: "assignment_set",
+            entity_id: "repo:cohors",
+            payload_json: std.json.encode(cohors_replica.AssignmentSetPayload {
+                owner_id: "desktop",
+                epoch: 1,
+            }),
+        },
+        cohors_replica.Observed.empty(),
+        actor,
+        "seed:assign",
+    )?
+
+    let _ = cohors_replica.record(
+        mut store,
+        cohors_replica.Mutation {
+            kind: "workflow_run_upsert",
+            entity_id: "run_1",
+            payload_json: std.json.encode(cohors_replica.WorkflowRunUpsertPayload {
+                request_id: "req_run_1",
+                host_id: "desktop",
+                epoch: 1,
+                repo_id: "cohors",
+                workspace_id: "ws_1",
+                project_path: "/tmp/fake-repo",
+                task_id: "task_1",
+                task_key: .Some("HOM-1"),
+                base_ref: "main",
+                branch: "hom-1",
+                head_sha: .Some(SHA_A),
+                phase: "await_merge",
+                generation: 1,
+                active_thread_id: .None,
+                deadline_at: .Some(EXPIRES_FUTURE),
+                payload_json: .None,
+                result_json: .None,
+                error: .None,
+                created_at: NOW_1,
+                updated_at: NOW_1,
+            }),
+        },
+        cohors_replica.Observed.empty(),
+        actor,
+        "seed:run",
+    )?
+
+    (ident, auth_seed, sm)
+}
+
+/// Syncs all missing envelopes from `src` to `dst` in bounded pages.
+priv fn sync_one_way(mut src: cohors_store.Store, mut dst: cohors_store.Store)
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    loop {
+        let f = cohors_replica.frontier(mut dst)?
+        let page = cohors_replica.missing(mut src, f, cohors_replica.SyncLimits.default())?
+        if page.envelopes.is_empty() {
+            break
+        }
+        let _ = cohors_replica.ingest(mut dst, page, .None)?
+    }
+}
+
+priv fn pub_from_seed(seed: [u8]) -> Vec<u8> fails { cohors_core.CohorsError } {
+    let arr = cohors_replica.slice_to_array32(seed)?
+    let p = std.crypto.ed25519_public(arr)
+    let out: Vec<u8> = Vec.with_capacity(32)
+    for i in 0..32 {
+        out.push(p[i])
+    }
+    out
+}
+
+priv fn count_rows(mut store: cohors_store.Store, sql: str) -> i64
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    store.scalar_i64(sql)? ?? 0
+}
+
+test "decision item resolution logs user comment, is idempotent, and refuses changed payload" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors_rex_decision")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let store = cohors_store.Store.open(std.path.join(tmp.path(), "cohors.db"))?
+        defer cohors_store.Store.close(move store)
+        let _ = setup_desktop_fixture(mut store)?
+
+        let item = create_item(
+            mut store,
+            desktop_caller(),
+            CreateInboxItemInput {
+                owner_id: "desktop",
+                generation: 1,
+                reply_host: .None,
+                kind: .Decision,
+                task_id: .Some("task_1"),
+                task_key: .Some("HOM-1"),
+                run_id: .Some("run_1"),
+                ask_name: .Some("decision"),
+                reply_thread_id: .None,
+                expected_head_sha: .None,
+                title: "Choose approach",
+                summary: "Should praefectus resume?",
+                payload_json: .None,
+                choices: ["resume", "cancel"],
+                expires_at: .Some(EXPIRES_FUTURE),
+            },
+            "create:dec1",
+            NOW_1,
+        )?
+        assert item.state == "open"
+        assert list_items(mut store, ListInboxFilter.all())?.len() == 1
+
+        let res1 = resolve_item(
+            mut store,
+            desktop_caller(),
+            ResolveInput {
+                request_id: "ans:1",
+                item_id: item.id.clone(),
+                generation: 1,
+                task_id: .Some("task_1"),
+                run_id: .Some("run_1"),
+                expected_head_sha: .None,
+                choice: "resume",
+                note: .Some("proceed with option A"),
+                now_iso: NOW_2,
+                clock_trusted: true,
+                actual_head_sha: .None,
+            },
+        )?
+        assert res1 is .Accepted { .. }
+
+        // User comment logged on linked task.
+        assert count_rows(mut store, "SELECT count(*) FROM comments WHERE task_id = 'task_1' AND kind = 'user'")? == 1
+
+        // Repeating the exact same request_id + payload returns the original Accepted outcome.
+        let res1_dup = resolve_item(
+            mut store,
+            desktop_caller(),
+            ResolveInput {
+                request_id: "ans:1",
+                item_id: item.id.clone(),
+                generation: 1,
+                task_id: .Some("task_1"),
+                run_id: .Some("run_1"),
+                expected_head_sha: .None,
+                choice: "resume",
+                note: .Some("proceed with option A"),
+                now_iso: NOW_2,
+                clock_trusted: true,
+                actual_head_sha: .None,
+            },
+        )?
+        assert res1_dup == res1
+
+        // Reusing the same request_id with a changed payload is refused with Conflict.
+        let changed_err = try resolve_item(
+            mut store,
+            desktop_caller(),
+            ResolveInput {
+                request_id: "ans:1",
+                item_id: item.id.clone(),
+                generation: 1,
+                task_id: .Some("task_1"),
+                run_id: .Some("run_1"),
+                expected_head_sha: .None,
+                choice: "cancel",
+                note: .Some("changed mind"),
+                now_iso: NOW_2,
+                clock_trusted: true,
+                actual_head_sha: .None,
+            },
+        )
+        assert changed_err is .Err(cohors_core.CohorsError.Conflict { .. })
+
+        // Competing late answer with a new request_id gets its own visible Refused outcome.
+        let late = resolve_item(
+            mut store,
+            desktop_caller(),
+            ResolveInput {
+                request_id: "ans:2",
+                item_id: item.id.clone(),
+                generation: 1,
+                task_id: .Some("task_1"),
+                run_id: .Some("run_1"),
+                expected_head_sha: .None,
+                choice: "cancel",
+                note: .None,
+                now_iso: NOW_2,
+                clock_trusted: true,
+                actual_head_sha: .None,
+            },
+        )?
+        assert late is .Refused { is_conflict: true, .. }
+        assert count_rows(mut store, "SELECT count(*) FROM comments WHERE task_id = 'task_1' AND kind = 'user'")? == 1
+    }
+}
+
+test "merge_approval refuses missing, wrong, stale-generation, and changed head SHA" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors_rex_merge_sha")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let store = cohors_store.Store.open(std.path.join(tmp.path(), "cohors.db"))?
+        defer cohors_store.Store.close(move store)
+        let _ = setup_desktop_fixture(mut store)?
+
+        let item = create_item(
+            mut store,
+            desktop_caller(),
+            CreateInboxItemInput {
+                owner_id: "desktop",
+                generation: 1,
+                reply_host: .None,
+                kind: .MergeApproval,
+                task_id: .Some("task_1"),
+                task_key: .Some("HOM-1"),
+                run_id: .Some("run_1"),
+                ask_name: .Some("merge"),
+                reply_thread_id: .None,
+                expected_head_sha: .Some(SHA_A),
+                title: "Merge HOM-1?",
+                summary: "All gates passed at $SHA_A",
+                payload_json: .None,
+                choices: ["merge", "hold"],
+                expires_at: .Some(EXPIRES_FUTURE),
+            },
+            "create:merge1",
+            NOW_1,
+        )?
+
+        // 1. Missing expected_head_sha refused.
+        let r_missing = resolve_item(
+            mut store,
+            desktop_caller(),
+            ResolveInput {
+                request_id: "m:missing",
+                item_id: item.id.clone(),
+                generation: 1,
+                task_id: .Some("task_1"),
+                run_id: .Some("run_1"),
+                expected_head_sha: .None,
+                choice: "merge",
+                note: .None,
+                now_iso: NOW_2,
+                clock_trusted: true,
+                actual_head_sha: .Some(SHA_A),
+            },
+        )?
+        assert r_missing is .Refused { is_conflict: true, .. }
+
+        // 2. Wrong expected_head_sha refused.
+        let r_wrong = resolve_item(
+            mut store,
+            desktop_caller(),
+            ResolveInput {
+                request_id: "m:wrong",
+                item_id: item.id.clone(),
+                generation: 1,
+                task_id: .Some("task_1"),
+                run_id: .Some("run_1"),
+                expected_head_sha: .Some(SHA_B),
+                choice: "merge",
+                note: .None,
+                now_iso: NOW_2,
+                clock_trusted: true,
+                actual_head_sha: .Some(SHA_A),
+            },
+        )?
+        assert r_wrong is .Refused { is_conflict: true, .. }
+
+        // 3. Stale generation refused.
+        let r_stale_gen = resolve_item(
+            mut store,
+            desktop_caller(),
+            ResolveInput {
+                request_id: "m:gen",
+                item_id: item.id.clone(),
+                generation: 99,
+                task_id: .Some("task_1"),
+                run_id: .Some("run_1"),
+                expected_head_sha: .Some(SHA_A),
+                choice: "merge",
+                note: .None,
+                now_iso: NOW_2,
+                clock_trusted: true,
+                actual_head_sha: .Some(SHA_A),
+            },
+        )?
+        assert r_stale_gen is .Refused { is_conflict: true, .. }
+
+        // 4. Changed actual branch head invalidates item to `superseded`!
+        let r_changed = resolve_item(
+            mut store,
+            desktop_caller(),
+            ResolveInput {
+                request_id: "m:changed",
+                item_id: item.id.clone(),
+                generation: 1,
+                task_id: .Some("task_1"),
+                run_id: .Some("run_1"),
+                expected_head_sha: .Some(SHA_A),
+                choice: "merge",
+                note: .None,
+                now_iso: NOW_2,
+                clock_trusted: true,
+                actual_head_sha: .Some(SHA_B),
+            },
+        )?
+        assert r_changed is .Refused { is_conflict: true, .. }
+        let after = get_item(mut store, item.id)?
+        assert after.state == "superseded"
+        assert count_rows(mut store, "SELECT count(*) FROM comments WHERE task_id = 'task_1' AND kind = 'user'")? == 0
+    }
+}
+
+test "supersede old open (run_id, ask_name) and reject late answer to old generation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors_rex_supersede")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let store = cohors_store.Store.open(std.path.join(tmp.path(), "cohors.db"))?
+        defer cohors_store.Store.close(move store)
+        let _ = setup_desktop_fixture(mut store)?
+
+        let item1 = create_item(
+            mut store,
+            desktop_caller(),
+            CreateInboxItemInput {
+                owner_id: "desktop",
+                generation: 1,
+                reply_host: .None,
+                kind: .Decision,
+                task_id: .Some("task_1"),
+                task_key: .Some("HOM-1"),
+                run_id: .Some("run_1"),
+                ask_name: .Some("decision"),
+                reply_thread_id: .None,
+                expected_head_sha: .None,
+                title: "Gen 1 question",
+                summary: "Old question",
+                payload_json: .None,
+                choices: ["resume", "cancel"],
+                expires_at: .Some(EXPIRES_FUTURE),
+            },
+            "sup:1",
+            NOW_1,
+        )?
+
+        let item2 = create_item(
+            mut store,
+            desktop_caller(),
+            CreateInboxItemInput {
+                owner_id: "desktop",
+                generation: 2,
+                reply_host: .None,
+                kind: .Decision,
+                task_id: .Some("task_1"),
+                task_key: .Some("HOM-1"),
+                run_id: .Some("run_1"),
+                ask_name: .Some("decision"),
+                reply_thread_id: .None,
+                expected_head_sha: .None,
+                title: "Gen 2 question",
+                summary: "New question",
+                payload_json: .None,
+                choices: ["resume", "cancel"],
+                expires_at: .Some(EXPIRES_FUTURE),
+            },
+            "sup:2",
+            NOW_2,
+        )?
+
+        assert get_item(mut store, item1.id)?.state == "superseded"
+        assert get_item(mut store, item2.id)?.state == "open"
+
+        let late_old = resolve_item(
+            mut store,
+            desktop_caller(),
+            ResolveInput {
+                request_id: "sup:ans_old",
+                item_id: item1.id,
+                generation: 1,
+                task_id: .Some("task_1"),
+                run_id: .Some("run_1"),
+                expected_head_sha: .None,
+                choice: "resume",
+                note: .None,
+                now_iso: NOW_2,
+                clock_trusted: true,
+                actual_head_sha: .None,
+            },
+        )?
+        assert late_old is .Refused { is_conflict: true, .. }
+    }
+}
+
+test "reply_thread_id delivers choice+note+item_id once and retries transient definite failure" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors_rex_reply")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let store = cohors_store.Store.open(std.path.join(tmp.path(), "cohors.db"))?
+        defer cohors_store.Store.close(move store)
+        let _ = setup_desktop_fixture(mut store)?
+
+        let item = create_item(
+            mut store,
+            desktop_caller(),
+            CreateInboxItemInput {
+                owner_id: "desktop",
+                generation: 1,
+                reply_host: .Some("desktop"),
+                kind: .Decision,
+                task_id: .Some("task_1"),
+                task_key: .Some("HOM-1"),
+                run_id: .None,
+                ask_name: .None,
+                reply_thread_id: .Some("thr_chat_42"),
+                expected_head_sha: .None,
+                title: "API naming",
+                summary: "Use v1 or v2?",
+                payload_json: .None,
+                choices: ["v1", "v2"],
+                expires_at: .Some(EXPIRES_FUTURE),
+            },
+            "reply:create",
+            NOW_1,
+        )?
+
+        let acc = resolve_item(
+            mut store,
+            desktop_caller(),
+            ResolveInput {
+                request_id: "reply:ans",
+                item_id: item.id.clone(),
+                generation: 1,
+                task_id: .Some("task_1"),
+                run_id: .None,
+                expected_head_sha: .None,
+                choice: "v2",
+                note: .Some("cleaner schema"),
+                now_iso: NOW_2,
+                clock_trusted: true,
+                actual_head_sha: .None,
+            },
+        )?
+        assert acc is .Accepted { .. }
+
+        let stub = StubReplyDelivery.new()
+        defer StubReplyDelivery.release(move stub)
+        // First delivery attempt fails definitely (e.g., transient exit 1); second succeeds.
+        stub.push_behavior(.FailDefinite { message: "transient daemon busy" })
+        stub.push_behavior(.Succeed)
+
+        provide { ReplyDelivery.Stub(stub.share()) } {
+            let rep1 = retry_pending_deliveries(mut store, desktop_caller(), NOW_2)?
+            assert rep1.delivered == 0
+            assert rep1.retried_failed == 1
+
+            let rep2 = retry_pending_deliveries(mut store, desktop_caller(), NOW_2)?
+            assert rep2.delivered == 1
+            assert rep2.retried_failed == 0
+
+            // Third pass does nothing (already done).
+            let rep3 = retry_pending_deliveries(mut store, desktop_caller(), NOW_2)?
+            assert rep3.delivered == 0
+        }
+
+        let sent = stub.sent_messages()
+        assert sent.len() == 2
+        assert sent[1].thread_id == "thr_chat_42"
+        assert sent[1].body == "[cohors inbox ${item.id}] v2: cleaner schema"
+        let reloaded = get_item(mut store, item.id)?
+        assert reloaded.signal_delivered_at == .Some(NOW_2)
+    }
+}
+
+test "crash after claim and crash after external success reconcile with zero blind retries" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors_rex_crash")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let store = cohors_store.Store.open(std.path.join(tmp.path(), "cohors.db"))?
+        defer cohors_store.Store.close(move store)
+        let _ = setup_desktop_fixture(mut store)?
+
+        // Case A: crash AFTER claiming delivery, BEFORE external send landed.
+        let item_a = create_item(
+            mut store,
+            desktop_caller(),
+            CreateInboxItemInput {
+                owner_id: "desktop",
+                generation: 1,
+                reply_host: .Some("desktop"),
+                kind: .Decision,
+                task_id: .None,
+                task_key: .None,
+                run_id: .None,
+                ask_name: .None,
+                reply_thread_id: .Some("thr_a"),
+                expected_head_sha: .None,
+                title: "Crash after claim",
+                summary: "Test A",
+                payload_json: .None,
+                choices: ["yes", "no"],
+                expires_at: .None,
+            },
+            "crash:a",
+            NOW_1,
+        )?
+        let res_a = resolve_item(
+            mut store,
+            desktop_caller(),
+            ResolveInput {
+                request_id: "crash:ans_a",
+                item_id: item_a.id.clone(),
+                generation: 1,
+                task_id: .None,
+                run_id: .None,
+                expected_head_sha: .None,
+                choice: "yes",
+                note: .None,
+                now_iso: NOW_2,
+                clock_trusted: true,
+                actual_head_sha: .None,
+            },
+        )?
+        let .Accepted { effect_id: .Some(eff_a), .. } = res_a else {
+            assert false
+            return
+        }
+        // Simulate process crash right after marking effect `claimed`.
+        let _ = store.exec_params(
+            "UPDATE effects SET state = 'claimed' WHERE effect_id = ?",
+            [bsqlite.OwnedVal.text(eff_a)],
+        )?
+
+        let stub_a = StubReplyDelivery.new()
+        defer StubReplyDelivery.release(move stub_a)
+        provide { ReplyDelivery.Stub(stub_a.share()) } {
+            let rep = retry_pending_deliveries(mut store, desktop_caller(), NOW_2)?
+            assert rep.flagged_reconciliation == 1
+            assert rep.delivered == 0
+        }
+        // Zero blind retries!
+        assert stub_a.sent_messages().len() == 0
+        assert stub_a.inspect_count() == 1
+        assert store.scalar_text("SELECT state FROM effects WHERE effect_id = '$eff_a'")? == .Some("needs_reconciliation")
+
+        // Case B: crash AFTER external send succeeded, BEFORE recording `done` in SQLite.
+        let item_b = create_item(
+            mut store,
+            desktop_caller(),
+            CreateInboxItemInput {
+                owner_id: "desktop",
+                generation: 1,
+                reply_host: .Some("desktop"),
+                kind: .Decision,
+                task_id: .None,
+                task_key: .None,
+                run_id: .None,
+                ask_name: .None,
+                reply_thread_id: .Some("thr_b"),
+                expected_head_sha: .None,
+                title: "Crash after external success",
+                summary: "Test B",
+                payload_json: .None,
+                choices: ["yes", "no"],
+                expires_at: .None,
+            },
+            "crash:b",
+            NOW_1,
+        )?
+        let res_b = resolve_item(
+            mut store,
+            desktop_caller(),
+            ResolveInput {
+                request_id: "crash:ans_b",
+                item_id: item_b.id.clone(),
+                generation: 1,
+                task_id: .None,
+                run_id: .None,
+                expected_head_sha: .None,
+                choice: "yes",
+                note: .Some("ship it"),
+                now_iso: NOW_2,
+                clock_trusted: true,
+                actual_head_sha: .None,
+            },
+        )?
+        let .Accepted { effect_id: .Some(eff_b), .. } = res_b else {
+            assert false
+            return
+        }
+        let _ = store.exec_params(
+            "UPDATE effects SET state = 'claimed' WHERE effect_id = ?",
+            [bsqlite.OwnedVal.text(eff_b)],
+        )?
+
+        let stub_b = StubReplyDelivery.new()
+        defer StubReplyDelivery.release(move stub_b)
+        // Seed thread history with the message that actually landed before the crash.
+        stub_b.seed_thread_message("thr_b", format_reply_body(item_b.id, "yes", .Some("ship it")))
+        provide { ReplyDelivery.Stub(stub_b.share()) } {
+            let rep = retry_pending_deliveries(mut store, desktop_caller(), NOW_2)?
+            assert rep.reconciled == 1
+            assert rep.delivered == 0
+            assert rep.flagged_reconciliation == 0
+        }
+        // Reconciled without resending!
+        assert stub_b.sent_messages().len() == 0
+        assert stub_b.inspect_count() == 1
+        assert store.scalar_text("SELECT state FROM effects WHERE effect_id = '$eff_b'")? == .Some("done")
+    }
+}
+
+priv fn run_partition_scenario(laptop_first_req_id: str, desktop_req_id: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env }
+    fails { cohors_core.CohorsError, std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("cohors_rex_part")?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+    let desktop = cohors_store.Store.open(std.path.join(std.path.join(tmp.path(), "desktop"), "cohors.db"))?
+    defer cohors_store.Store.close(move desktop)
+    let laptop = cohors_store.Store.open(std.path.join(std.path.join(tmp.path(), "laptop"), "cohors.db"))?
+    defer cohors_store.Store.close(move laptop)
+
+    let (d_ident, auth_seed, sm1) = setup_desktop_fixture(mut desktop)?
+    let auth_pub = pub_from_seed(auth_seed.view_of())?
+    let l_ident = cohors_replica.init_replica(mut laptop, "cohors-test", "laptop", "desktop", auth_pub.view_of())?
+    let _ = cohors_replica.apply_membership(mut laptop, sm1)?
+
+    // Enroll laptop in membership rev 2.
+    let doc2 = cohors_replica.MembershipDocument {
+        revision: 2,
+        cluster_id: "cohors-test",
+        authority_node_id: "desktop",
+        authority_public_key: auth_pub,
+        members: [
+            cohors_replica.MemberEntry {
+                node_id: "desktop",
+                user_id: "rex",
+                role: "replica",
+                origin: .Some(d_ident.origin.clone()),
+                public_key: .Some(d_ident.public_key.clone()),
+                joined: 1,
+                revoked: .None,
+                revoked_last_seq: .None,
+                revoked_prefix_digest: .None,
+            },
+            cohors_replica.MemberEntry {
+                node_id: "laptop",
+                user_id: "rex",
+                role: "replica",
+                origin: .Some(l_ident.origin.clone()),
+                public_key: .Some(l_ident.public_key.clone()),
+                joined: 2,
+                revoked: .None,
+                revoked_last_seq: .None,
+                revoked_prefix_digest: .None,
+            },
+        ],
+    }
+    let sm2 = cohors_replica.sign_membership(doc2, auth_seed.view_of())?
+    let _ = cohors_replica.apply_membership(mut desktop, sm2)?
+    let _ = cohors_replica.apply_membership(mut laptop, sm2)?
+
+    // Desktop creates a merge_approval item and syncs it to laptop before partition.
+    let item = create_item(
+        mut desktop,
+        desktop_caller(),
+        CreateInboxItemInput {
+            owner_id: "desktop",
+            generation: 1,
+            reply_host: .None,
+            kind: .MergeApproval,
+            task_id: .Some("task_1"),
+            task_key: .Some("HOM-1"),
+            run_id: .Some("run_1"),
+            ask_name: .Some("merge"),
+            reply_thread_id: .None,
+            expected_head_sha: .Some(SHA_A),
+            title: "Merge HOM-1?",
+            summary: "Ready at $SHA_A",
+            payload_json: .None,
+            choices: ["merge", "hold"],
+            expires_at: .Some(EXPIRES_FUTURE),
+        },
+        "part:create",
+        NOW_1,
+    )?
+    sync_one_way(mut desktop, mut laptop)?
+
+    // --- PARTITION: both hosts submit distinct answers ---
+    // Laptop (non-owner) submits "hold" -> MUST return Pending and emit zero receipts/comments/effects!
+    let l_out = resolve_item(
+        mut laptop,
+        laptop_caller(),
+        ResolveInput {
+            request_id: laptop_first_req_id.clone(),
+            item_id: item.id.clone(),
+            generation: 1,
+            task_id: .Some("task_1"),
+            run_id: .Some("run_1"),
+            expected_head_sha: .Some(SHA_A),
+            choice: "hold",
+            note: .Some("wait from laptop"),
+            now_iso: NOW_2,
+            clock_trusted: true,
+            actual_head_sha: .None,
+        },
+    )?
+    assert l_out is .Pending { owner_id: "desktop", .. }
+    assert get_item(mut laptop, item.id)?.state == "open"
+    assert count_rows(mut laptop, "SELECT count(*) FROM effects")? == 0
+    assert count_rows(mut laptop, "SELECT count(*) FROM comments WHERE kind = 'user'")? == 0
+
+    // Desktop (owner) submits "merge" locally if desktop_req_id < laptop_first_req_id,
+    // OR we sync laptop's pending answer first so laptop's answer arrives before desktop's!
+    if cohors_replica.cmp_str_bytes(laptop_first_req_id, desktop_req_id) == .Less {
+        // Order B: laptop's answer arrives at desktop first and wins!
+        sync_one_way(mut laptop, mut desktop)?
+        let processed = process_pending_answers(mut desktop, desktop_caller(), NOW_2, true) { _ => .Some(SHA_A) }?
+        assert processed.len() == 1
+        assert processed[0] is .Accepted { .. }
+
+        let d_out = resolve_item(
+            mut desktop,
+            desktop_caller(),
+            ResolveInput {
+                request_id: desktop_req_id.clone(),
+                item_id: item.id.clone(),
+                generation: 1,
+                task_id: .Some("task_1"),
+                run_id: .Some("run_1"),
+                expected_head_sha: .Some(SHA_A),
+                choice: "merge",
+                note: .Some("ship from desktop"),
+                now_iso: NOW_2,
+                clock_trusted: true,
+                actual_head_sha: .Some(SHA_A),
+            },
+        )?
+        assert d_out is .Refused { is_conflict: true, .. }
+    } else {
+        // Order A: desktop commits first and wins; laptop's answer arrives later and is refused!
+        let d_out = resolve_item(
+            mut desktop,
+            desktop_caller(),
+            ResolveInput {
+                request_id: desktop_req_id.clone(),
+                item_id: item.id.clone(),
+                generation: 1,
+                task_id: .Some("task_1"),
+                run_id: .Some("run_1"),
+                expected_head_sha: .Some(SHA_A),
+                choice: "merge",
+                note: .Some("ship from desktop"),
+                now_iso: NOW_2,
+                clock_trusted: true,
+                actual_head_sha: .Some(SHA_A),
+            },
+        )?
+        assert d_out is .Accepted { .. }
+
+        sync_one_way(mut laptop, mut desktop)?
+        let processed = process_pending_answers(mut desktop, desktop_caller(), NOW_2, true) { _ => .Some(SHA_A) }?
+        assert processed.len() == 1
+        assert processed[0] is .Refused { is_conflict: true, .. }
+    }
+
+    // Sync desktop receipts back to laptop; verify exact convergence!
+    sync_one_way(mut desktop, mut laptop)?
+    assert count_rows(mut desktop, "SELECT count(*) FROM answers WHERE state = 'accepted'")? == 1
+    assert count_rows(mut desktop, "SELECT count(*) FROM answers WHERE state = 'refused'")? == 1
+    assert count_rows(mut desktop, "SELECT count(*) FROM comments WHERE kind = 'user'")? == 1
+    assert count_rows(mut desktop, "SELECT count(*) FROM effects")? == 1
+
+    assert count_rows(mut laptop, "SELECT count(*) FROM answers WHERE state = 'accepted'")? == 1
+    assert count_rows(mut laptop, "SELECT count(*) FROM answers WHERE state = 'refused'")? == 1
+    assert count_rows(mut laptop, "SELECT count(*) FROM comments WHERE kind = 'user'")? == 1
+    assert get_item(mut laptop, item.id)? == get_item(mut desktop, item.id)?
+}
+
+test "two partitioned hosts converge with one winner in both arrival orders" {
+    provide { std.sys.Host } {
+        // Order A: desktop wins, laptop refused.
+        run_partition_scenario("req_z_laptop", "req_a_desktop")?
+        // Order B: laptop arrives first and wins, desktop refused.
+        run_partition_scenario("req_a_laptop", "req_z_desktop")?
+    }
+}
+
+test "clock rollback, untrusted clock, and restored backup fencing block approvals" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors_rex_guards")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let store = cohors_store.Store.open(std.path.join(tmp.path(), "cohors.db"))?
+        defer cohors_store.Store.close(move store)
+        let _ = setup_desktop_fixture(mut store)?
+
+        let item = create_item(
+            mut store,
+            desktop_caller(),
+            CreateInboxItemInput {
+                owner_id: "desktop",
+                generation: 1,
+                reply_host: .None,
+                kind: .MergeApproval,
+                task_id: .Some("task_1"),
+                task_key: .Some("HOM-1"),
+                run_id: .Some("run_1"),
+                ask_name: .Some("merge"),
+                reply_thread_id: .None,
+                expected_head_sha: .Some(SHA_A),
+                title: "Merge HOM-1?",
+                summary: "Clock check",
+                payload_json: .None,
+                choices: ["merge", "hold"],
+                expires_at: .Some(EXPIRES_FUTURE),
+            },
+            "clk:create",
+            NOW_1,
+        )?
+
+        // 1. Untrusted clock refused.
+        let r_untrusted = resolve_item(
+            mut store,
+            desktop_caller(),
+            ResolveInput {
+                request_id: "clk:untrusted",
+                item_id: item.id.clone(),
+                generation: 1,
+                task_id: .Some("task_1"),
+                run_id: .Some("run_1"),
+                expected_head_sha: .Some(SHA_A),
+                choice: "merge",
+                note: .None,
+                now_iso: NOW_2,
+                clock_trusted: false,
+                actual_head_sha: .Some(SHA_A),
+            },
+        )?
+        assert r_untrusted is .Refused { .. }
+
+        // 2. Advance trusted clock to NOW_2, then roll back to NOW_1 -> refused!
+        let _ = store.transaction_immediate<(), cohors_core.CohorsError> { tx =>
+            cohors_replica.meta_set(mut tx, "rex_inbox.last_trusted_time", NOW_2)?
+        }?
+        let r_rollback = resolve_item(
+            mut store,
+            desktop_caller(),
+            ResolveInput {
+                request_id: "clk:rollback",
+                item_id: item.id.clone(),
+                generation: 1,
+                task_id: .Some("task_1"),
+                run_id: .Some("run_1"),
+                expected_head_sha: .Some(SHA_A),
+                choice: "merge",
+                note: .None,
+                now_iso: NOW_1,
+                clock_trusted: true,
+                actual_head_sha: .Some(SHA_A),
+            },
+        )?
+        assert r_rollback is .Refused { .. }
+
+        // 3. Restored backup (`enter_recovery_mode`) blocks approvals and fences effects.
+        let _ = cohors_replica.enter_recovery_mode(mut store, "restored backup")?
+        let r_rec = try resolve_item(
+            mut store,
+            desktop_caller(),
+            ResolveInput {
+                request_id: "clk:after_restore",
+                item_id: item.id,
+                generation: 1,
+                task_id: .Some("task_1"),
+                run_id: .Some("run_1"),
+                expected_head_sha: .Some(SHA_A),
+                choice: "merge",
+                note: .None,
+                now_iso: NOW_2,
+                clock_trusted: true,
+                actual_head_sha: .Some(SHA_A),
+            },
+        )
+        assert r_rec is .Err(cohors_core.CohorsError.GuardDenied { .. })
+    }
+}
+
+test "agent thread authority and revoked host enforcement" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors_rex_auth")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let store = cohors_store.Store.open(std.path.join(tmp.path(), "cohors.db"))?
+        defer cohors_store.Store.close(move store)
+        let (ident, auth_seed, _sm) = setup_desktop_fixture(mut store)?
+
+        // Agent on thr_1 cannot create an inbox item asking on behalf of thr_2.
+        let agent_caller = InboxCaller {
+            node_id: "desktop",
+            user_id: "praefectus",
+            is_owner: false,
+            thread_id: .Some("thr_1"),
+        }
+        let wrong_thread = try create_item(
+            mut store,
+            agent_caller,
+            CreateInboxItemInput {
+                owner_id: "desktop",
+                generation: 1,
+                reply_host: .Some("desktop"),
+                kind: .Decision,
+                task_id: .Some("task_1"),
+                task_key: .Some("HOM-1"),
+                run_id: .None,
+                ask_name: .None,
+                reply_thread_id: .Some("thr_2"),
+                expected_head_sha: .None,
+                title: "Spoofed thread",
+                summary: "Should fail",
+                payload_json: .None,
+                choices: ["ok"],
+                expires_at: .None,
+            },
+            "auth:spoof",
+            NOW_1,
+        )
+        assert wrong_thread is .Err(cohors_core.CohorsError.GuardDenied { .. })
+
+        // Revoke desktop in membership rev 2 -> subsequent resolve_item must fail!
+        let item = create_item(
+            mut store,
+            desktop_caller(),
+            CreateInboxItemInput {
+                owner_id: "desktop",
+                generation: 1,
+                reply_host: .None,
+                kind: .Decision,
+                task_id: .None,
+                task_key: .None,
+                run_id: .None,
+                ask_name: .None,
+                reply_thread_id: .None,
+                expected_head_sha: .None,
+                title: "Before revoke",
+                summary: "Open",
+                payload_json: .None,
+                choices: ["ok"],
+                expires_at: .None,
+            },
+            "auth:open",
+            NOW_1,
+        )?
+        let auth_pub = pub_from_seed(auth_seed.view_of())?
+        let revoked_doc = cohors_replica.MembershipDocument {
+            revision: 2,
+            cluster_id: "cohors-test",
+            authority_node_id: "desktop",
+            authority_public_key: auth_pub,
+            members: [
+                cohors_replica.MemberEntry {
+                    node_id: "desktop",
+                    user_id: "rex",
+                    role: "replica",
+                    origin: .Some(ident.origin),
+                    public_key: .Some(ident.public_key),
+                    joined: 1,
+                    revoked: .Some(2),
+                    revoked_last_seq: .Some(10),
+                    revoked_prefix_digest: .None,
+                },
+            ],
+        }
+        let sm_rev = cohors_replica.sign_membership(revoked_doc, auth_seed.view_of())?
+        let _ = cohors_replica.apply_membership(mut store, sm_rev)?
+
+        let after_revoke = try resolve_item(
+            mut store,
+            desktop_caller(),
+            ResolveInput {
+                request_id: "auth:revoked_ans",
+                item_id: item.id,
+                generation: 1,
+                task_id: .None,
+                run_id: .None,
+                expected_head_sha: .None,
+                choice: "ok",
+                note: .None,
+                now_iso: NOW_2,
+                clock_trusted: true,
+                actual_head_sha: .None,
+            },
+        )
+        assert after_revoke is .Err(cohors_core.CohorsError.GuardDenied { .. })
+    }
+}

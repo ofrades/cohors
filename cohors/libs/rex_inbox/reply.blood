@@ -1,0 +1,271 @@
+namespace cohors_rex_inbox
+
+// ReplyDelivery service: delivers rex inbox resolutions to T3 chat threads
+// via `t3 thread send <thread_id> "[cohors inbox <id>] <choice>: <note>"`
+// and inspects thread history to reconcile ambiguous outcomes without blind retries.
+
+/// Outcome of a single `ReplyDelivery.send_thread` attempt.
+@derive(Eq, Show)
+pub enum SendOutcome {
+    /// Confirmed delivered by the remote/CLI.
+    Delivered { external_id: str }
+    /// Definite failure before/without delivery: safe to retry later.
+    DefiniteFailure { message: str }
+    /// Ambiguous failure (e.g., timeout/disconnect after send): must inspect thread before retrying.
+    AmbiguousFailure { message: str }
+}
+
+/// Outward reply delivery service (live `t3` CLI or in-memory test stub).
+pub service ReplyDelivery {
+    fn send_thread(thread_id: str, body: str) -> SendOutcome fails { cohors_core.CohorsError }
+    fn inspect_thread_has_item(thread_id: str, item_id: str) -> bool fails { cohors_core.CohorsError }
+}
+
+/// Formats the canonical reply message sent to a T3 thread for a resolved inbox item.
+/// Always includes `[cohors inbox <item_id>]`, `<choice>`, and `<note>` (when present).
+pub fn format_reply_body(item_id: str, choice: str, note: Option<str>) -> str {
+    match note {
+        .Some(n) => {
+            let trimmed = n.trim()
+            if trimmed.is_empty() {
+                "[cohors inbox $item_id] $choice"
+            } else {
+                "[cohors inbox $item_id] $choice: $trimmed"
+            }
+        }
+        .None => "[cohors inbox $item_id] $choice"
+    }
+}
+
+/// Marker substring checked when reconciling whether a thread already received an item reply.
+pub fn reply_item_marker(item_id: str) -> str {
+    "[cohors inbox $item_id]"
+}
+
+// --- Live `t3` CLI implementation ---
+
+priv fn find_t3_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("COHORS_T3") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() {
+            return .Some(t)
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let candidate = std.path.join(home, ".local/bin/t3")
+        let exists = try { std.sys.Fs.exists(candidate)? } catch { std.sys.IoError { .. } => false }
+        if exists {
+            return .Some(candidate)
+        }
+    }
+    .Some("t3")
+}
+
+/// Live `ReplyDelivery` layer backed by the local `t3` CLI (`t3 thread send` and `t3 thread show`).
+pub layer ReplyDelivery.Live: ReplyDelivery needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    fn send_thread(thread_id: str, body: str) -> SendOutcome fails { cohors_core.CohorsError } {
+        let .Some(bin) = find_t3_bin() else {
+            return .DefiniteFailure { message: "t3 binary not found" }
+        }
+        let cmd = std.sys.command(bin)
+        std.sys.arg(mut cmd, "thread")
+        std.sys.arg(mut cmd, "send")
+        std.sys.arg(mut cmd, "--json")
+        std.sys.arg(mut cmd, thread_id)
+        std.sys.arg(mut cmd, body)
+        let out = try { std.sys.run_bytes(cmd, 1024 * 1024)? } catch { e =>
+            return .DefiniteFailure { message: "failed to spawn t3 thread send: $e" }
+        }
+        let stdout = std.bytes.Bytes.from_vec(move out.stdout).to_str() ?? ""
+        let stderr = std.bytes.Bytes.from_vec(move out.stderr).to_str() ?? ""
+        match out.status {
+            .Code { code } => {
+                if code == 0 {
+                    .Delivered { external_id: "t3:$thread_id" }
+                } else {
+                    let msg = "t3 thread send exited $code: $stderr $stdout"
+                    if msg.contains("timeout") || msg.contains("timed out") || msg.contains("ECONNRESET") {
+                        .AmbiguousFailure { message: msg }
+                    } else {
+                        .DefiniteFailure { message: msg }
+                    }
+                }
+            }
+            .Signal { number } => .AmbiguousFailure { message: "t3 thread send killed by signal $number" }
+            .Unknown => .AmbiguousFailure { message: "t3 thread send exited with unknown status" }
+        }
+    }
+
+    fn inspect_thread_has_item(thread_id: str, item_id: str) -> bool fails { cohors_core.CohorsError } {
+        let .Some(bin) = find_t3_bin() else {
+            fail cohors_core.CohorsError.external("t3 binary not found")
+        }
+        let cmd = std.sys.command(bin)
+        std.sys.arg(mut cmd, "thread")
+        std.sys.arg(mut cmd, "show")
+        std.sys.arg(mut cmd, "--messages")
+        std.sys.arg(mut cmd, "30")
+        std.sys.arg(mut cmd, "--json")
+        std.sys.arg(mut cmd, thread_id)
+        let out = try { std.sys.run_bytes(cmd, 2 * 1024 * 1024)? } catch { e =>
+            fail cohors_core.CohorsError.external("failed to run t3 thread show: $e")
+        }
+        let stdout = std.bytes.Bytes.from_vec(move out.stdout).to_str() ?? ""
+        match out.status {
+            .Code { code } => {
+                if code != 0 {
+                    fail cohors_core.CohorsError.external("t3 thread show exited $code")
+                }
+                stdout.contains(reply_item_marker(item_id))
+            }
+            _ => fail cohors_core.CohorsError.external("t3 thread show terminated abnormally")
+        }
+    }
+}
+
+// --- In-memory test double (`ReplyDelivery.Stub`) ---
+
+/// One recorded `send_thread` call captured by `StubReplyDelivery`.
+@derive(Eq, Show)
+pub struct SentThreadMessage {
+    pub thread_id: str
+    pub body: str
+}
+
+/// Scripted behavior for the next `send_thread` call in `StubReplyDelivery`.
+@derive(Eq, Show)
+pub enum StubSendBehavior {
+    Succeed
+    FailDefinite { message: str }
+    /// Simulates an ambiguous failure; if `actually_delivered` is true, the message
+    /// still lands in the thread's visible history so `inspect_thread_has_item` finds it.
+    FailAmbiguous { message: str, actually_delivered: bool }
+}
+
+priv struct StubReplyState {
+    sent: Vec<SentThreadMessage>
+    thread_history: Map<str, Vec<str>>
+    scripted: Vec<StubSendBehavior>
+    inspect_calls: u64
+    inspect_fail: bool
+}
+
+/// Shared handle for driving and asserting on `ReplyDelivery.Stub` in tests.
+pub linear struct StubReplyDelivery {
+    priv inner: std.sync.Shared<std.sync.Mutex<StubReplyState>>
+}
+
+pub fn StubReplyDelivery.new() -> StubReplyDelivery {
+    let st = StubReplyState {
+        sent: [],
+        thread_history: Map.new<str, Vec<str>>(),
+        scripted: [],
+        inspect_calls: 0,
+        inspect_fail: false,
+    }
+    StubReplyDelivery {
+        inner: std.sync.Shared.new_mutex<StubReplyState>(move st),
+    }
+}
+
+pub fn StubReplyDelivery.share(s: StubReplyDelivery) -> StubReplyDelivery {
+    StubReplyDelivery { inner: s.inner.share() }
+}
+
+pub fn StubReplyDelivery.release(move s: StubReplyDelivery) {
+    let StubReplyDelivery { inner } = s
+    std.sync.Shared.release_mutex(move inner)
+}
+
+pub fn StubReplyDelivery.push_behavior(s: StubReplyDelivery, behavior: StubSendBehavior) {
+    std.sync.Shared.with_mutex(s.inner) { st =>
+        st.scripted.push(behavior.clone())
+    }
+}
+
+pub fn StubReplyDelivery.set_inspect_fail(s: StubReplyDelivery, should_fail: bool) {
+    std.sync.Shared.with_mutex(s.inner) { st =>
+        st.inspect_fail = should_fail
+    }
+}
+
+pub fn StubReplyDelivery.seed_thread_message(s: StubReplyDelivery, thread_id: str, body: str) {
+    std.sync.Shared.with_mutex(s.inner) { st =>
+        let existing = st.thread_history.lookup(thread_id) ?? []
+        existing.push(body.clone())
+        st.thread_history.insert(thread_id.clone(), existing)
+    }
+}
+
+pub fn StubReplyDelivery.sent_messages(s: StubReplyDelivery) -> Vec<SentThreadMessage> {
+    std.sync.Shared.with_mutex(s.inner) { st => st.sent.clone() }
+}
+
+pub fn StubReplyDelivery.inspect_count(s: StubReplyDelivery) -> u64 {
+    std.sync.Shared.with_mutex(s.inner) { st => st.inspect_calls }
+}
+
+priv fn release_stub_reply(move s: StubReplyDelivery) {
+    StubReplyDelivery.release(move s)
+}
+
+/// In-memory test layer for `ReplyDelivery` (never invokes real `t3`).
+pub layer ReplyDelivery.Stub(move stub: StubReplyDelivery): ReplyDelivery {
+    defer release_stub_reply(move stub)
+
+    fn send_thread(thread_id: str, body: str) -> SendOutcome fails { cohors_core.CohorsError } {
+        std.sync.Shared.with_mutex(stub.inner) { st =>
+            st.sent.push(SentThreadMessage {
+                thread_id: thread_id.clone(),
+                body: body.clone(),
+            })
+            let behavior = if st.scripted.is_empty() {
+                StubSendBehavior.Succeed
+            } else {
+                let first = st.scripted.get_cloned(0) ?? StubSendBehavior.Succeed
+                let rest: Vec<StubSendBehavior> = []
+                for i in 1..st.scripted.len() {
+                    if st.scripted.get_cloned(i) is .Some(b) {
+                        rest.push(b)
+                    }
+                }
+                st.scripted = rest
+                first
+            }
+            match behavior {
+                .Succeed => {
+                    let hist = st.thread_history.lookup(thread_id) ?? []
+                    hist.push(body.clone())
+                    st.thread_history.insert(thread_id.clone(), hist)
+                    .Delivered { external_id: "stub:$thread_id:${st.sent.len()}" }
+                }
+                .FailDefinite { message } => .DefiniteFailure { message }
+                .FailAmbiguous { message, actually_delivered } => {
+                    if actually_delivered {
+                        let hist = st.thread_history.lookup(thread_id) ?? []
+                        hist.push(body.clone())
+                        st.thread_history.insert(thread_id.clone(), hist)
+                    }
+                    .AmbiguousFailure { message }
+                }
+            }
+        }
+    }
+
+    fn inspect_thread_has_item(thread_id: str, item_id: str) -> bool fails { cohors_core.CohorsError } {
+        std.sync.Shared.with_mutex(stub.inner) { st =>
+            st.inspect_calls += 1
+            if st.inspect_fail {
+                fail cohors_core.CohorsError.external("stub inspect failed")
+            }
+            let marker = reply_item_marker(item_id)
+            let hist = st.thread_history.lookup(thread_id) ?? []
+            for msg in hist {
+                if msg.contains(marker) {
+                    return true
+                }
+            }
+            false
+        }
+    }
+}

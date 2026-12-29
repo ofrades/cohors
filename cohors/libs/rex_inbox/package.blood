@@ -1,0 +1,14 @@
+/// Rex decision inbox: explicit decision / merge_approval / app_message / fyi items,
+/// atomic single-winner resolution bound to (item_id, task_id, run_id, generation, head_sha),
+/// strict refusal of late/duplicate/stale-head answers, and crash-safe reply delivery.
+Package {
+    name: "cohors_rex_inbox"
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
+    deps: [
+        Dep { name: "cohors_core", caps: [] }
+        Dep { name: "cohors_store", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "cohors_replica", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

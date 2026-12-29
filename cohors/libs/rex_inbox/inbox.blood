@@ -1,0 +1,1435 @@
+namespace cohors_rex_inbox
+
+// Rex decision inbox engine:
+// - `create_item`: authority-checked creation with `(run_id, ask_name)` supersession
+// - `list_items` / `get_item`: read projections
+// - `resolve_item`: atomic single-winner resolution on the item owner; pending intent on non-owners
+// - `process_pending_answers`: owner evaluates replicated pending answers deterministically
+// - `retry_pending_deliveries`: crash-safe effect delivery & ambiguous-outcome reconciliation
+
+/// Local-only `kv_meta` key tracking the highest trusted wall time seen on this host.
+const META_LAST_TRUSTED_TIME: str = "rex_inbox.last_trusted_time"
+
+/// Caller identity for inbox operations (derived from the local session).
+@derive(std.Json, Eq, Show)
+pub struct InboxCaller {
+    pub node_id: str
+    pub user_id: str
+    pub is_owner: bool
+    pub thread_id: Option<str> = .None
+}
+
+pub fn InboxCaller.to_actor(c: InboxCaller) -> cohors_replica.Actor {
+    cohors_replica.Actor {
+        node_id: c.node_id.clone(),
+        user_id: c.user_id.clone(),
+        is_owner: c.is_owner,
+        thread_id: c.thread_id.clone(),
+    }
+}
+
+/// Input for creating an inbox item.
+@derive(Eq, Show)
+pub struct CreateInboxItemInput {
+    pub owner_id: str
+    pub generation: i64
+    pub reply_host: Option<str> = .None
+    pub kind: cohors_core.InboxItemKind
+    pub task_id: Option<str> = .None
+    pub task_key: Option<str> = .None
+    pub run_id: Option<str> = .None
+    pub ask_name: Option<str> = .None
+    pub reply_thread_id: Option<str> = .None
+    pub expected_head_sha: Option<str> = .None
+    pub title: str
+    pub summary: str
+    pub payload_json: Option<str> = .None
+    pub choices: Vec<str> = []
+    pub expires_at: Option<str> = .None
+}
+
+/// Input for resolving an inbox item.
+@derive(std.Json, Eq, Show)
+pub struct ResolveInput {
+    pub request_id: str
+    pub item_id: str
+    pub generation: i64
+    pub task_id: Option<str> = .None
+    pub run_id: Option<str> = .None
+    pub expected_head_sha: Option<str> = .None
+    pub choice: str
+    pub note: Option<str> = .None
+    pub now_iso: str
+    pub clock_trusted: bool = true
+    /// For `MergeApproval`: the actual branch/worktree HEAD SHA checked under repo lock.
+    pub actual_head_sha: Option<str> = .None
+}
+
+/// Durable outcome of `resolve_item`.
+@derive(std.Json, Eq, Show)
+pub enum ResolveOutcome {
+    /// Non-owner submitted a pending answer; waiting for the item owner's signed receipt.
+    Pending {
+        request_id: str
+        item_id: str
+        owner_id: str
+    }
+    /// Item owner accepted this request as the sole winner.
+    Accepted {
+        request_id: str
+        receipt_id: str
+        item: cohors_core.InboxItemRow
+        effect_id: Option<str>
+    }
+    /// Item owner durably refused this request with a visible receipt and reason.
+    Refused {
+        request_id: str
+        receipt_id: str
+        reason: str
+        is_conflict: bool
+    }
+}
+
+/// Filters for `list_items`.
+@derive(std.Json, Eq, Show)
+pub struct ListInboxFilter {
+    pub state: Option<str> = .None
+    pub kind: Option<str> = .None
+    pub owner_id: Option<str> = .None
+    pub task_id: Option<str> = .None
+    pub run_id: Option<str> = .None
+}
+
+pub fn ListInboxFilter.all() -> ListInboxFilter {
+    ListInboxFilter {
+        state: .None,
+        kind: .None,
+        owner_id: .None,
+        task_id: .None,
+        run_id: .None,
+    }
+}
+
+/// Summary returned by `retry_pending_deliveries`.
+@derive(Copy, std.Json, Eq, Show)
+pub struct DeliveryReport {
+    pub delivered: u64
+    pub reconciled: u64
+    pub retried_failed: u64
+    pub flagged_reconciliation: u64
+    pub skipped_fenced: u64
+}
+
+/// Stored payload for an `inbox_reply` effect row in local `effects`.
+@derive(std.Json, Eq, Show)
+priv struct ReplyEffectPayload {
+    item_id: str
+    choice: str
+    note: Option<str> = .None
+    reply_host: Option<str> = .None
+    reply_thread_id: Option<str> = .None
+    run_id: Option<str> = .None
+}
+
+// --- Validation helpers ---
+
+/// True when `sha` is a valid 40-char (SHA-1) or 64-char (SHA-256) lowercase/uppercase hex commit ID.
+pub fn is_valid_git_sha(sha: str) -> bool {
+    let n = sha.len()
+    if n != 40 && n != 64 {
+        return false
+    }
+    for i in 0..n {
+        let b = sha.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn col_str(rows: bsqlite.RowSet, r: u64, c: u64) -> str {
+    if rows.cell(r, c) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+priv fn col_opt_str(rows: bsqlite.RowSet, r: u64, c: u64) -> Option<str> {
+    if rows.cell(r, c) is .Some(v) { v.as_str() } else { .None }
+}
+
+priv fn col_i64(rows: bsqlite.RowSet, r: u64, c: u64) -> i64 {
+    if rows.cell(r, c) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+}
+
+priv fn decode_inbox_row(rows: bsqlite.RowSet, r: u64) -> cohors_core.InboxItemRow {
+    cohors_core.InboxItemRow {
+        id: col_str(rows, r, 0),
+        kind: col_str(rows, r, 1),
+        state: col_str(rows, r, 2),
+        owner_id: col_str(rows, r, 3),
+        task_id: col_opt_str(rows, r, 4),
+        task_key: col_opt_str(rows, r, 5),
+        run_id: col_opt_str(rows, r, 6),
+        ask_name: col_opt_str(rows, r, 7),
+        generation: col_i64(rows, r, 8),
+        reply_host: col_opt_str(rows, r, 9),
+        reply_thread_id: col_opt_str(rows, r, 10),
+        expected_head_sha: col_opt_str(rows, r, 11),
+        title: col_str(rows, r, 12),
+        summary: col_str(rows, r, 13),
+        payload_json: col_opt_str(rows, r, 14),
+        choices_json: col_opt_str(rows, r, 15),
+        resolution_choice: col_opt_str(rows, r, 16),
+        resolution_note: col_opt_str(rows, r, 17),
+        resolved_by: col_opt_str(rows, r, 18),
+        resolved_at: col_opt_str(rows, r, 19),
+        signal_delivered_at: col_opt_str(rows, r, 20),
+        signal_error: col_opt_str(rows, r, 21),
+        expires_at: col_opt_str(rows, r, 22),
+        created_at: col_str(rows, r, 23),
+    }
+}
+
+const INBOX_SELECT_COLS: str = """
+    id, kind, state, owner_id, task_id, task_key, run_id, ask_name, generation,
+    reply_host, reply_thread_id, expected_head_sha, title, summary, payload_json,
+    choices_json, resolution_choice, resolution_note, resolved_by, resolved_at,
+    signal_delivered_at, signal_error, expires_at, created_at
+"""
+
+/// Returns one `InboxItemRow` by permanent ID, or `NotFound`.
+pub fn get_item(mut store: cohors_store.Store, item_id: str) -> cohors_core.InboxItemRow
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let rows = store.query_params(
+        "SELECT $INBOX_SELECT_COLS FROM inbox_items WHERE id = ?",
+        [bsqlite.OwnedVal.text(item_id)],
+    )?
+    if rows.len() == 0 {
+        fail cohors_core.CohorsError.not_found("inbox_item", item_id.clone())
+    }
+    decode_inbox_row(rows, 0)
+}
+
+/// Lists inbox items matching `filter`, ordered newest-first (`created_at DESC, id DESC`).
+pub fn list_items(mut store: cohors_store.Store, filter: ListInboxFilter) -> Vec<cohors_core.InboxItemRow>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let rows = store.query(
+        "SELECT $INBOX_SELECT_COLS FROM inbox_items ORDER BY created_at DESC, id DESC",
+    )?
+    let out: Vec<cohors_core.InboxItemRow> = []
+    for i in 0..rows.len() {
+        let item = decode_inbox_row(rows, i)
+        if filter.state is .Some(st) {
+            if item.state != st { continue }
+        }
+        if filter.kind is .Some(k) {
+            if item.kind != k { continue }
+        }
+        if filter.owner_id is .Some(o) {
+            if item.owner_id != o { continue }
+        }
+        if filter.task_id is .Some(tid) {
+            if item.task_id != .Some(tid.clone()) { continue }
+        }
+        if filter.run_id is .Some(rid) {
+            if item.run_id != .Some(rid.clone()) { continue }
+        }
+        out.push(item)
+    }
+    out
+}
+
+/// Checks for clock rollback against `kv_meta["rex_inbox.last_trusted_time"]`.
+/// Returns `true` if `now_iso` moved backwards relative to the last trusted timestamp.
+priv fn check_and_advance_clock(
+    mut store: cohors_store.Store,
+    now_iso: str,
+    clock_trusted: bool,
+) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    if !clock_trusted {
+        return .Some("untrusted wall clock: time-sensitive approval paused")
+    }
+    if now_iso.trim().is_empty() {
+        return .Some("missing current timestamp")
+    }
+    if cohors_replica.meta_get(mut store, META_LAST_TRUSTED_TIME)? is .Some(prev) {
+        if cohors_replica.cmp_str_bytes(now_iso, prev) == .Less {
+            return .Some("clock rollback detected ($now_iso < $prev)")
+        }
+    }
+    let _ = store.transaction_immediate<(), cohors_core.CohorsError> { tx =>
+        cohors_replica.meta_set(mut tx, META_LAST_TRUSTED_TIME, now_iso)?
+    }?
+    .None
+}
+
+/// Acquires the per-repository lock file beside the store DB.
+priv fn acquire_repo_lock(store_path: str, repo_id: str) -> std.sys.Fs.Lock
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    let dir = std.path.parent(store_path) ?? "."
+    let safe_repo = repo_id.replace("/", "_").replace(":", "_")
+    let lock_path = std.path.join(dir, "repo-$safe_repo.lock")
+    cohors_store.take_service_lock(lock_path)?
+}
+
+// --- Create Item ---
+
+/// Creates a new rex inbox item, enforcing ownership, thread authority, merge-gate
+/// SHA binding, and superseding any prior open item with the same `(run_id, ask_name)`.
+pub fn create_item(
+    mut store: cohors_store.Store,
+    caller: InboxCaller,
+    input: CreateInboxItemInput,
+    request_id: str,
+    now_iso: str,
+) -> cohors_core.InboxItemRow
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    let ident = cohors_replica.local_identity(mut store)?
+    if ident.recovery_mode {
+        fail cohors_core.CohorsError.guard_denied("cannot create inbox item while in recovery mode")
+    }
+    if input.owner_id.trim().is_empty() {
+        fail cohors_core.CohorsError.invalid_input("owner_id is required")
+    }
+    if input.generation < 1 {
+        fail cohors_core.CohorsError.invalid_input("generation must be >= 1")
+    }
+    if input.title.trim().is_empty() {
+        fail cohors_core.CohorsError.invalid_input("title is required")
+    }
+    if request_id.trim().is_empty() {
+        fail cohors_core.CohorsError.invalid_input("request_id is required")
+    }
+    if input.reply_thread_id is .Some(rtid) {
+        if rtid.trim().is_empty() {
+            fail cohors_core.CohorsError.invalid_input("reply_thread_id must not be empty")
+        }
+        let .Some(rhost) = input.reply_host else {
+            fail cohors_core.CohorsError.invalid_input("reply_host is required when reply_thread_id is set")
+        }
+        if rhost.trim().is_empty() {
+            fail cohors_core.CohorsError.invalid_input("reply_host must not be empty")
+        }
+        // An agent may ask only on behalf of its actual thread.
+        if !caller.is_owner {
+            let .Some(ctid) = caller.thread_id else {
+                fail cohors_core.CohorsError.guard_denied(
+                    "agent cannot create a thread-bound inbox item without its own thread_id",
+                )
+            }
+            if ctid != rtid {
+                fail cohors_core.CohorsError.guard_denied(
+                    "agent thread $ctid cannot ask on behalf of another thread $rtid",
+                )
+            }
+        }
+    }
+
+    // MergeApproval strict binding & run-host authority.
+    if input.kind == .MergeApproval {
+        let .Some(tid) = input.task_id else {
+            fail cohors_core.CohorsError.invalid_input("merge_approval requires task_id")
+        }
+        let .Some(rid) = input.run_id else {
+            fail cohors_core.CohorsError.invalid_input("merge_approval requires run_id")
+        }
+        let .Some(aname) = input.ask_name else {
+            fail cohors_core.CohorsError.invalid_input("merge_approval requires ask_name")
+        }
+        if tid.is_empty() || rid.is_empty() || aname.is_empty() {
+            fail cohors_core.CohorsError.invalid_input("merge_approval requires non-empty task_id, run_id, ask_name")
+        }
+        let .Some(sha) = input.expected_head_sha else {
+            fail cohors_core.CohorsError.invalid_input("merge_approval requires expected_head_sha")
+        }
+        if !is_valid_git_sha(sha) {
+            fail cohors_core.CohorsError.invalid_input("merge_approval expected_head_sha must be 40 or 64 hex chars")
+        }
+        // Only the run host can create a merge gate, and it must own the item.
+        if input.owner_id != ident.node_id {
+            fail cohors_core.CohorsError.guard_denied(
+                "only the run host (${ident.node_id}) can create a merge gate owned by itself (got owner_id=${input.owner_id})",
+            )
+        }
+        let run_rows = store.query_params(
+            "SELECT host_id, repo_id, epoch FROM workflow_runs WHERE run_id = ?",
+            [bsqlite.OwnedVal.text(rid)],
+        )?
+        if run_rows.len() > 0 {
+            let run_host = col_str(run_rows, 0, 0)
+            let repo_id = col_str(run_rows, 0, 1)
+            let epoch = col_i64(run_rows, 0, 2)
+            if run_host != ident.node_id {
+                fail cohors_core.CohorsError.guard_denied(
+                    "only run host $run_host may create merge gate for run $rid (local is ${ident.node_id})",
+                )
+            }
+            verify_repo_assignment(mut store, repo_id, ident.node_id, epoch)?
+        }
+    }
+
+    // Supersede any open inbox item with the same (run_id, ask_name) owned by this host.
+    if input.run_id is .Some(rid) {
+        if input.ask_name is .Some(aname) {
+            let old_rows = store.query_params(
+                "SELECT id, owner_id FROM inbox_items WHERE run_id = ? AND ask_name = ? AND state = 'open'",
+                [bsqlite.OwnedVal.text(rid), bsqlite.OwnedVal.text(aname)],
+            )?
+            for i in 0..old_rows.len() {
+                let old_id = col_str(old_rows, i, 0)
+                let old_owner = col_str(old_rows, i, 1)
+                if old_owner == ident.node_id {
+                    let term = cohors_replica.InboxItemTerminalPayload {
+                        state: "superseded",
+                        resolution_choice: .None,
+                        resolution_note: .Some("superseded by newer generation ${input.generation}"),
+                        resolved_by: .Some(ident.node_id.clone()),
+                        resolved_at: .Some(now_iso.clone()),
+                    }
+                    let _ = cohors_replica.record(
+                        mut store,
+                        cohors_replica.Mutation {
+                            kind: "inbox_item_terminal",
+                            entity_id: old_id.clone(),
+                            payload_json: std.json.encode(term),
+                        },
+                        cohors_replica.Observed.empty(),
+                        caller.to_actor(),
+                        "$request_id:supersede:$old_id",
+                    )?
+                }
+            }
+        }
+    }
+
+    let choices_json: Option<str> = if input.choices.is_empty() {
+        .None
+    } else {
+        .Some(std.json.encode(input.choices))
+    }
+    let item_id = "inbox_${cohors_replica.sha256_hex(std.bytes.of_str("${ident.origin}:$request_id").view_of())[..16]}"
+    let payload = cohors_replica.InboxItemCreatePayload {
+        kind: cohors_core.InboxItemKind.as_str(input.kind),
+        owner_id: input.owner_id.clone(),
+        task_id: input.task_id.clone(),
+        task_key: input.task_key.clone(),
+        run_id: input.run_id.clone(),
+        ask_name: input.ask_name.clone(),
+        generation: input.generation,
+        reply_host: input.reply_host.clone(),
+        reply_thread_id: input.reply_thread_id.clone(),
+        expected_head_sha: input.expected_head_sha.clone(),
+        title: input.title.clone(),
+        summary: input.summary.clone(),
+        payload_json: input.payload_json.clone(),
+        choices_json,
+        expires_at: input.expires_at.clone(),
+        created_at: now_iso.clone(),
+    }
+    let _ = cohors_replica.record(
+        mut store,
+        cohors_replica.Mutation {
+            kind: "inbox_item_create",
+            entity_id: item_id.clone(),
+            payload_json: std.json.encode(payload),
+        },
+        cohors_replica.Observed.empty(),
+        caller.to_actor(),
+        request_id,
+    )?
+    get_item(mut store, item_id)?
+}
+
+// --- Resolution & Authority checks ---
+
+priv fn verify_repo_assignment(
+    mut store: cohors_store.Store,
+    repo_id: str,
+    node_id: str,
+    epoch: i64,
+) needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    let scope = "repo:$repo_id"
+    let rows = store.query_params(
+        "SELECT owner_id, epoch FROM assignments WHERE scope = ?",
+        [bsqlite.OwnedVal.text(scope)],
+    )?
+    if rows.len() == 0 {
+        fail cohors_core.CohorsError.guard_denied("no assignment pinned for $scope")
+    }
+    let owner = col_str(rows, 0, 0)
+    let cur_epoch = col_i64(rows, 0, 1)
+    if owner != node_id {
+        fail cohors_core.CohorsError.guard_denied("host $node_id is not pinned owner ($owner) of $scope")
+    }
+    if epoch != cur_epoch {
+        fail cohors_core.CohorsError.guard_denied("stale assignment epoch for $scope ($epoch != $cur_epoch)")
+    }
+}
+
+priv fn validate_choice(item: cohors_core.InboxItemRow, choice: str) fails { cohors_core.CohorsError } {
+    if choice.trim().is_empty() {
+        fail cohors_core.CohorsError.invalid_input("choice must not be empty")
+    }
+    if item.choices_json is .Some(cj) {
+        if !cj.trim().is_empty() {
+            let allowed = try { std.json.decode<Vec<str>>(cj)? } catch { e =>
+                fail cohors_core.CohorsError.storage("corrupt choices_json on ${item.id}: $e")
+            }
+            if !allowed.is_empty() && !allowed.contains(choice) {
+                fail cohors_core.CohorsError.invalid_input("choice '$choice' is not allowed for item ${item.id}")
+            }
+        }
+    }
+}
+
+priv fn check_existing_answer_idempotency(
+    mut store: cohors_store.Store,
+    input: ResolveInput,
+) -> Option<ResolveOutcome>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let rows = store.query_params(
+        """
+        SELECT item_id, generation, task_id, run_id, expected_head_sha, choice, note, state, receipt_id, reason
+          FROM answers
+         WHERE request_id = ?
+        """,
+        [bsqlite.OwnedVal.text(input.request_id)],
+    )?
+    if rows.len() == 0 {
+        return .None
+    }
+    let ex_item = col_str(rows, 0, 0)
+    let ex_gen = col_i64(rows, 0, 1)
+    let ex_task = col_opt_str(rows, 0, 2)
+    let ex_run = col_opt_str(rows, 0, 3)
+    let ex_sha = col_opt_str(rows, 0, 4)
+    let ex_choice = col_str(rows, 0, 5)
+    let ex_note = col_opt_str(rows, 0, 6)
+    let ex_state = col_str(rows, 0, 7)
+    let ex_receipt = col_opt_str(rows, 0, 8) ?? ""
+    let ex_reason = col_opt_str(rows, 0, 9) ?? ""
+
+    if ex_item != input.item_id
+        || ex_gen != input.generation
+        || ex_task != input.task_id
+        || ex_run != input.run_id
+        || ex_sha != input.expected_head_sha
+        || ex_choice != input.choice
+        || ex_note != input.note {
+        fail cohors_core.CohorsError.conflict(
+            "request_id ${input.request_id} was already used with a different answer payload",
+        )
+    }
+
+    if ex_state == "pending" {
+        let item = get_item(mut store, ex_item)?
+        return .Some(.Pending {
+            request_id: input.request_id.clone(),
+            item_id: ex_item,
+            owner_id: item.owner_id,
+        })
+    }
+    if ex_state == "accepted" {
+        let item = get_item(mut store, ex_item)?
+        let eff_id = "inbox_reply:${item.id}:$ex_receipt"
+        let eff_rows = store.query_params(
+            "SELECT effect_id FROM effects WHERE effect_id = ?",
+            [bsqlite.OwnedVal.text(eff_id)],
+        )?
+        let eff_opt: Option<str> = if eff_rows.len() > 0 { .Some(eff_id) } else { .None }
+        return .Some(.Accepted {
+            request_id: input.request_id.clone(),
+            receipt_id: ex_receipt,
+            item,
+            effect_id: eff_opt,
+        })
+    }
+    .Some(.Refused {
+        request_id: input.request_id.clone(),
+        receipt_id: ex_receipt,
+        reason: ex_reason,
+        is_conflict: true,
+    })
+}
+
+/// Checks if a task has any unresolved `field_heads` conflicts or is deleted/hidden.
+priv fn check_task_clean_for_approval(mut store: cohors_store.Store, task_id: str) -> Option<str>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let rows = store.query_params("SELECT 1 FROM tasks WHERE id = ?", [bsqlite.OwnedVal.text(task_id)])?
+    if rows.len() == 0 {
+        return .Some("linked task $task_id not found")
+    }
+    if !cohors_replica.is_entity_visible(mut store, task_id)? {
+        return .Some("linked task $task_id is deleted or has lifecycle conflict")
+    }
+    let all_conflicts = cohors_replica.conflicts(mut store)?
+    for c in all_conflicts {
+        if c.entity_id == task_id {
+            return .Some("linked task $task_id has unresolved conflict on ${c.field}")
+        }
+    }
+    .None
+}
+
+/// Records a durable refusal receipt for `request_id` without waking anything or adding a user comment.
+priv fn commit_refusal(
+    mut store: cohors_store.Store,
+    caller: InboxCaller,
+    request_id: str,
+    item_id: str,
+    reason: str,
+) -> ResolveOutcome
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    let receipt_id = "rcpt_ref_${cohors_replica.sha256_hex(std.bytes.of_str("$item_id:$request_id:refused").view_of())[..16]}"
+    let payload = cohors_replica.AnswerVerdictPayload {
+        item_id: item_id.clone(),
+        state: "refused",
+        receipt_id: .Some(receipt_id.clone()),
+        reason: .Some(reason.clone()),
+    }
+    let _ = cohors_replica.record(
+        mut store,
+        cohors_replica.Mutation {
+            kind: "answer_verdict",
+            entity_id: request_id.clone(),
+            payload_json: std.json.encode(payload),
+        },
+        cohors_replica.Observed.empty(),
+        caller.to_actor(),
+        "verdict:$request_id",
+    )?
+    .Refused {
+        request_id: request_id.clone(),
+        receipt_id,
+        reason: reason.clone(),
+        is_conflict: true,
+    }
+}
+
+/// Evaluates an already-submitted `answers` row on the item owner, emitting either
+/// the sole `accepted` receipt (plus terminal item state, user comment, and delivery effect)
+/// or a durable `refused` receipt.
+priv fn evaluate_answer_as_owner(
+    mut store: cohors_store.Store,
+    caller: InboxCaller,
+    request_id: str,
+    item_id: str,
+    generation: i64,
+    task_id: Option<str>,
+    run_id: Option<str>,
+    expected_head_sha: Option<str>,
+    choice: str,
+    note: Option<str>,
+    now_iso: str,
+    clock_trusted: bool,
+    actual_head_sha: Option<str>,
+) -> ResolveOutcome
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    let ident = cohors_replica.local_identity(mut store)?
+    let item = get_item(mut store, item_id)?
+    let is_merge = item.kind == "merge_approval"
+
+    // Acquire repo lock for merge approvals before any checks.
+    let repo_epoch: i64 = 1
+    let run_repo_id = ""
+    let has_repo = false
+    if is_merge {
+        if item.run_id is .Some(rid) {
+            let run_rows = store.query_params(
+                "SELECT repo_id, epoch FROM workflow_runs WHERE run_id = ?",
+                [bsqlite.OwnedVal.text(rid)],
+            )?
+            if run_rows.len() > 0 {
+                run_repo_id = col_str(run_rows, 0, 0)
+                repo_epoch = col_i64(run_rows, 0, 1)
+                has_repo = true
+            }
+        }
+    }
+    let repo_lock_opt: Option<std.sys.Fs.Lock> = if has_repo {
+        .Some(acquire_repo_lock(store.path, run_repo_id)?)
+    } else {
+        .None
+    }
+    defer release_opt_lock(move repo_lock_opt)
+
+    // Re-read item under lock.
+    let item = get_item(mut store, item_id)?
+
+    // 1. Must still be open.
+    if item.state != "open" {
+        return commit_refusal(
+            mut store,
+            caller,
+            request_id,
+            item_id,
+            "item $item_id is already ${item.state}",
+        )?
+    }
+
+    // 2. Clock trust & rollback check (mandatory for merges and items with expires_at).
+    if is_merge || item.expires_at is .Some(_) {
+        if check_and_advance_clock(mut store, now_iso, clock_trusted)? is .Some(clock_err) {
+            return commit_refusal(mut store, caller, request_id, item_id, clock_err)?
+        }
+    }
+
+    // 3. Expiry check.
+    if item.expires_at is .Some(exp) {
+        if !exp.is_empty() && cohors_replica.cmp_str_bytes(now_iso, exp) == .Greater {
+            let exp_term = cohors_replica.InboxItemTerminalPayload {
+                state: "expired",
+                resolution_choice: .None,
+                resolution_note: .Some("expired at $exp"),
+                resolved_by: .Some(ident.node_id.clone()),
+                resolved_at: .Some(now_iso.clone()),
+            }
+            let _ = cohors_replica.record(
+                mut store,
+                cohors_replica.Mutation {
+                    kind: "inbox_item_terminal",
+                    entity_id: item_id.clone(),
+                    payload_json: std.json.encode(exp_term),
+                },
+                cohors_replica.Observed.empty(),
+                caller.to_actor(),
+                "expire:$item_id:$request_id",
+            )?
+            return commit_refusal(mut store, caller, request_id, item_id, "item $item_id expired at $exp")?
+        }
+    }
+
+    // 4. Generation binding.
+    if generation != item.generation {
+        return commit_refusal(
+            mut store,
+            caller,
+            request_id,
+            item_id,
+            "stale generation: got $generation, expected ${item.generation}",
+        )?
+    }
+
+    // 5. Task ID and Run ID binding.
+    if item.task_id is .Some(itid) {
+        if task_id != .Some(itid.clone()) {
+            return commit_refusal(mut store, caller, request_id, item_id, "task_id mismatch")?
+        }
+        if check_task_clean_for_approval(mut store, itid)? is .Some(task_err) {
+            return commit_refusal(mut store, caller, request_id, item_id, task_err)?
+        }
+    }
+    if item.run_id is .Some(irid) {
+        if run_id != .Some(irid.clone()) {
+            return commit_refusal(mut store, caller, request_id, item_id, "run_id mismatch")?
+        }
+    }
+
+    // 6. Choice validation (re-checked for replicated answers).
+    if item.choices_json is .Some(cj) {
+        if !cj.trim().is_empty() {
+            let allowed = try { std.json.decode<Vec<str>>(cj)? } catch { std.json.Bad { .. } => [] }
+            if !allowed.is_empty() && !allowed.contains(choice) {
+                return commit_refusal(
+                    mut store,
+                    caller,
+                    request_id,
+                    item_id,
+                    "invalid choice '$choice'",
+                )?
+            }
+        }
+    }
+
+    // 7. MergeApproval strict verification: assignment, open run phase, generation,
+    //    and 4-way exact SHA match (requested == stored == reviewed/run == actual branch head).
+    if is_merge {
+        let .Some(req_sha) = expected_head_sha else {
+            return commit_refusal(
+                mut store,
+                caller,
+                request_id,
+                item_id,
+                "merge_approval requires expected_head_sha",
+            )?
+        }
+        if !is_valid_git_sha(req_sha) {
+            return commit_refusal(
+                mut store,
+                caller,
+                request_id,
+                item_id,
+                "invalid expected_head_sha format",
+            )?
+        }
+        let .Some(stored_sha) = item.expected_head_sha else {
+            return commit_refusal(
+                mut store,
+                caller,
+                request_id,
+                item_id,
+                "inbox item missing expected_head_sha",
+            )?
+        }
+        if req_sha != stored_sha {
+            return commit_refusal(
+                mut store,
+                caller,
+                request_id,
+                item_id,
+                "expected_head_sha mismatch: requested $req_sha != item $stored_sha",
+            )?
+        }
+        let .Some(rid) = item.run_id else {
+            return commit_refusal(mut store, caller, request_id, item_id, "merge_approval missing run_id")?
+        }
+        let run_rows = store.query_params(
+            "SELECT host_id, repo_id, epoch, phase, generation, head_sha FROM workflow_runs WHERE run_id = ?",
+            [bsqlite.OwnedVal.text(rid)],
+        )?
+        if run_rows.len() == 0 {
+            return commit_refusal(
+                mut store,
+                caller,
+                request_id,
+                item_id,
+                "workflow run $rid not found",
+            )?
+        }
+        let run_host = col_str(run_rows, 0, 0)
+        let repo_id = col_str(run_rows, 0, 1)
+        let epoch = col_i64(run_rows, 0, 2)
+        let run_phase = col_str(run_rows, 0, 3)
+        let run_gen = col_i64(run_rows, 0, 4)
+        let run_head = col_opt_str(run_rows, 0, 5)
+
+        if run_host != ident.node_id {
+            return commit_refusal(mut store, caller, request_id, item_id, "local host is not run host $run_host")?
+        }
+        // Verify current assignment.
+        let assign_ok = match try verify_repo_assignment(mut store, repo_id, ident.node_id, epoch) {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+        if !assign_ok {
+            return commit_refusal(
+                mut store,
+                caller,
+                request_id,
+                item_id,
+                "host ${ident.node_id} does not hold current assignment for repo:$repo_id at epoch $epoch",
+            )?
+        }
+        if run_phase != "await_merge" {
+            return commit_refusal(
+                mut store,
+                caller,
+                request_id,
+                item_id,
+                "run $rid is in phase '$run_phase', not 'await_merge'",
+            )?
+        }
+        if run_gen != item.generation {
+            return commit_refusal(
+                mut store,
+                caller,
+                request_id,
+                item_id,
+                "run generation $run_gen != item generation ${item.generation}",
+            )?
+        }
+        let .Some(reviewed_sha) = run_head else {
+            return commit_refusal(
+                mut store,
+                caller,
+                request_id,
+                item_id,
+                "run $rid missing reviewed head_sha",
+            )?
+        }
+        if reviewed_sha != stored_sha {
+            return commit_refusal(
+                mut store,
+                caller,
+                request_id,
+                item_id,
+                "reviewed run head $reviewed_sha != stored $stored_sha",
+            )?
+        }
+        // For "merge" choice, actual branch HEAD must be provided and match exactly.
+        // If the head changed underneath, invalidate the item so a fresh review is required!
+        if choice == "merge" {
+            let .Some(actual_sha) = actual_head_sha else {
+                return commit_refusal(
+                    mut store,
+                    caller,
+                    request_id,
+                    item_id,
+                    "missing actual branch head_sha evidence; cannot approve merge",
+                )?
+            }
+            if !is_valid_git_sha(actual_sha) {
+                return commit_refusal(
+                    mut store,
+                    caller,
+                    request_id,
+                    item_id,
+                    "invalid actual branch head_sha",
+                )?
+            }
+            if actual_sha != stored_sha {
+                // Invalidate the item so it can never be approved against the old head.
+                let inv_term = cohors_replica.InboxItemTerminalPayload {
+                    state: "superseded",
+                    resolution_choice: .None,
+                    resolution_note: .Some("branch head changed from $stored_sha to $actual_sha; new review required"),
+                    resolved_by: .Some(ident.node_id.clone()),
+                    resolved_at: .Some(now_iso.clone()),
+                }
+                let _ = cohors_replica.record(
+                    mut store,
+                    cohors_replica.Mutation {
+                        kind: "inbox_item_terminal",
+                        entity_id: item_id.clone(),
+                        payload_json: std.json.encode(inv_term),
+                    },
+                    cohors_replica.Observed.empty(),
+                    caller.to_actor(),
+                    "invalidate:$item_id:$request_id",
+                )?
+                return commit_refusal(
+                    mut store,
+                    caller,
+                    request_id,
+                    item_id,
+                    "head changed ($actual_sha != $stored_sha); item invalidated, new review required",
+                )?
+            }
+        }
+    }
+
+    // 8. Atomic single-winner acceptance:
+    //    `answer_verdict` sets `answers.state = 'accepted'` (guarded by SQLite `one_winner`
+    //    unique partial index) and its in-transaction hook verifies `inbox_items.state == 'open'`
+    //    and queues the unique local delivery intent in `effects`.
+    let receipt_id = "rcpt_acc_${cohors_replica.sha256_hex(std.bytes.of_str("$item_id:$request_id:accepted").view_of())[..16]}"
+    let needs_thread_delivery = item.reply_thread_id is .Some(_)
+    let eff_id = "inbox_reply:$item_id:$receipt_id"
+    let eff_payload = ReplyEffectPayload {
+        item_id: item_id.clone(),
+        choice: choice.clone(),
+        note: note.clone(),
+        reply_host: item.reply_host.clone(),
+        reply_thread_id: item.reply_thread_id.clone(),
+        run_id: item.run_id.clone(),
+    }
+    let eff_payload_json = std.json.encode(eff_payload)
+    let eff_target = item.reply_thread_id ?? (item.run_id ?? item_id.clone())
+    let eff_kind = if needs_thread_delivery { "inbox_thread_reply" } else { "inbox_run_wake" }
+
+    let verdict_payload = cohors_replica.AnswerVerdictPayload {
+        item_id: item_id.clone(),
+        state: "accepted",
+        receipt_id: .Some(receipt_id.clone()),
+        reason: .None,
+    }
+
+    let verdict_res = try cohors_replica.record_with_hook<cohors_core.CohorsError>(
+        mut store,
+        cohors_replica.Mutation {
+            kind: "answer_verdict",
+            entity_id: request_id.clone(),
+            payload_json: std.json.encode(verdict_payload),
+        },
+        cohors_replica.Observed.empty(),
+        caller.to_actor(),
+        "verdict:$request_id",
+    ) { tx, _ctx =>
+        // Conditionally verify & transition the matching open row (require 1 affected row).
+        let changed = tx.exec_params(
+            """
+            UPDATE inbox_items
+               SET state = 'resolved',
+                   resolution_choice = ?,
+                   resolution_note = ?,
+                   resolved_by = ?,
+                   resolved_at = ?
+             WHERE id = ? AND state = 'open'
+            """,
+            [
+                bsqlite.OwnedVal.text(choice.clone()),
+                match note { .Some(n) => bsqlite.OwnedVal.text(n), .None => bsqlite.OwnedVal.Null },
+                bsqlite.OwnedVal.text(caller.user_id.clone()),
+                bsqlite.OwnedVal.text(now_iso.clone()),
+                bsqlite.OwnedVal.text(item_id.clone()),
+            ],
+        )?
+        if changed != 1 {
+            fail cohors_core.CohorsError.conflict("inbox item $item_id is no longer open")
+        }
+        // Enqueue unique delivery intent in local `effects` atomically with acceptance.
+        let _ = tx.exec_params(
+            """
+            INSERT OR IGNORE INTO effects(
+                effect_id, owner_id, epoch, kind, target_id, state, payload_json, external_id, error
+            ) VALUES (?, ?, ?, ?, ?, 'pending', ?, NULL, NULL)
+            """,
+            [
+                bsqlite.OwnedVal.text(eff_id.clone()),
+                bsqlite.OwnedVal.text(ident.node_id.clone()),
+                bsqlite.OwnedVal.Int(repo_epoch),
+                bsqlite.OwnedVal.text(eff_kind),
+                bsqlite.OwnedVal.text(eff_target.clone()),
+                bsqlite.OwnedVal.text(eff_payload_json.clone()),
+            ],
+        )?
+    }
+    let won = match verdict_res {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+
+    if !won {
+        return commit_refusal(
+            mut store,
+            caller,
+            request_id,
+            item_id,
+            "competing answer already won for item $item_id",
+        )?
+    }
+
+    // Replicate the terminal `inbox_items` state so peers see `resolved` with choice/note.
+    let term_payload = cohors_replica.InboxItemTerminalPayload {
+        state: "resolved",
+        resolution_choice: .Some(choice.clone()),
+        resolution_note: note.clone(),
+        resolved_by: .Some(caller.user_id.clone()),
+        resolved_at: .Some(now_iso.clone()),
+    }
+    let _ = cohors_replica.record(
+        mut store,
+        cohors_replica.Mutation {
+            kind: "inbox_item_terminal",
+            entity_id: item_id.clone(),
+            payload_json: std.json.encode(term_payload),
+        },
+        cohors_replica.Observed.empty(),
+        caller.to_actor(),
+        "terminal:$item_id:$receipt_id",
+    )?
+
+    // Log a `user` comment on the linked task (never runs git merge/push).
+    if item.task_id is .Some(tid) {
+        let note_part = match note {
+            .Some(n) => if n.trim().is_empty() { "" } else { " — ${n.trim()}" }
+            .None => ""
+        }
+        let body = "[rex inbox $item_id] Resolved (${item.kind}): $choice$note_part"
+        let comment_id = "cmt_inbox_${cohors_replica.sha256_hex(std.bytes.of_str("$item_id:$receipt_id").view_of())[..16]}"
+        let seq_rows = store.query_params(
+            "SELECT coalesce(max(seq), 0) + 1 FROM comments WHERE task_id = ?",
+            [bsqlite.OwnedVal.text(tid)],
+        )?
+        let next_seq = col_i64(seq_rows, 0, 0)
+        let cmt = cohors_replica.CommentAddPayload {
+            task_id: tid.clone(),
+            kind: "user",
+            author_name: caller.user_id.clone(),
+            role_name: .Some("rex"),
+            thread_host: .None,
+            thread_id: .None,
+            body,
+            created_at: now_iso.clone(),
+            seq: .Some(next_seq),
+            citations: [],
+        }
+        let _ = cohors_replica.record(
+            mut store,
+            cohors_replica.Mutation {
+                kind: "comment_add",
+                entity_id: comment_id,
+                payload_json: std.json.encode(cmt),
+            },
+            cohors_replica.Observed.empty(),
+            caller.to_actor(),
+            "comment:$item_id:$receipt_id",
+        )?
+    }
+
+    let updated = get_item(mut store, item_id)?
+    .Accepted {
+        request_id: request_id.clone(),
+        receipt_id,
+        item: updated,
+        effect_id: .Some(eff_id),
+    }
+}
+
+/// Resolves an inbox item.
+/// - Non-owners persist a pending `answers` intent and return `ResolveOutcome.Pending`.
+/// - The item owner atomically evaluates and commits either the sole `Accepted` receipt
+///   (with terminal state, task user comment, and delivery effect) or a durable `Refused` receipt.
+/// - Never runs `git merge` or `git push`.
+pub fn resolve_item(
+    mut store: cohors_store.Store,
+    caller: InboxCaller,
+    input: ResolveInput,
+) -> ResolveOutcome
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    if !caller.is_owner {
+        fail cohors_core.CohorsError.guard_denied("only the owner (rex) session may resolve inbox items")
+    }
+    if input.request_id.trim().is_empty() || input.item_id.trim().is_empty() {
+        fail cohors_core.CohorsError.invalid_input("request_id and item_id are required")
+    }
+    let ident = cohors_replica.local_identity(mut store)?
+    if ident.recovery_mode {
+        fail cohors_core.CohorsError.guard_denied(
+            "replica is in recovery mode; restored backup cannot execute approvals",
+        )
+    }
+
+    // Check idempotency / conflicting reuse of request_id first.
+    if check_existing_answer_idempotency(mut store, input)? is .Some(prev) {
+        return prev
+    }
+
+    let item = get_item(mut store, input.item_id)?
+    validate_choice(item, input.choice)?
+
+    // Persist the pending answer intent via 01a replication (works even if owner is unreachable).
+    let submit = cohors_replica.AnswerSubmitPayload {
+        item_id: input.item_id.clone(),
+        submitter_id: caller.user_id.clone(),
+        actor_node: ident.node_id.clone(),
+        generation: input.generation,
+        task_id: input.task_id.clone(),
+        run_id: input.run_id.clone(),
+        expected_head_sha: input.expected_head_sha.clone(),
+        choice: input.choice.clone(),
+        note: input.note.clone(),
+    }
+    let _ = cohors_replica.record(
+        mut store,
+        cohors_replica.Mutation {
+            kind: "answer_submit",
+            entity_id: input.request_id.clone(),
+            payload_json: std.json.encode(submit),
+        },
+        cohors_replica.Observed.empty(),
+        caller.to_actor(),
+        "answer:${input.request_id}",
+    )?
+
+    // Non-owner stops here and waits for the owner's signed receipt on sync.
+    if ident.node_id != item.owner_id {
+        return .Pending {
+            request_id: input.request_id.clone(),
+            item_id: item.id,
+            owner_id: item.owner_id,
+        }
+    }
+
+    evaluate_answer_as_owner(
+        mut store,
+        caller,
+        input.request_id,
+        input.item_id,
+        input.generation,
+        input.task_id,
+        input.run_id,
+        input.expected_head_sha,
+        input.choice,
+        input.note,
+        input.now_iso,
+        input.clock_trusted,
+        input.actual_head_sha,
+    )?
+}
+
+/// Evaluates all `pending` answers in `answers` for items owned by the local host
+/// (e.g., after two partitioned replicas sync). Processes in deterministic `request_id ASC`
+/// order, producing at most one `Accepted` receipt per item and durable `Refused` receipts
+/// for all competing answers.
+pub fn process_pending_answers(
+    mut store: cohors_store.Store,
+    caller: InboxCaller,
+    now_iso: str,
+    clock_trusted: bool,
+    actual_head_for_item: (str) -> Option<str> from { actual_head_for_item },
+) -> Vec<ResolveOutcome>
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    let ident = cohors_replica.local_identity(mut store)?
+    if ident.recovery_mode {
+        fail cohors_core.CohorsError.guard_denied("cannot process pending answers in recovery mode")
+    }
+    let rows = store.query_params(
+        """
+        SELECT a.request_id, a.item_id, a.generation, a.task_id, a.run_id,
+               a.expected_head_sha, a.choice, a.note
+          FROM answers a
+          JOIN inbox_items i ON i.id = a.item_id
+         WHERE a.state = 'pending' AND i.owner_id = ?
+         ORDER BY a.request_id ASC
+        """,
+        [bsqlite.OwnedVal.text(ident.node_id)],
+    )?
+    let out: Vec<ResolveOutcome> = []
+    for i in 0..rows.len() {
+        let req_id = col_str(rows, i, 0)
+        let item_id = col_str(rows, i, 1)
+        let gen = col_i64(rows, i, 2)
+        let task_id = col_opt_str(rows, i, 3)
+        let run_id = col_opt_str(rows, i, 4)
+        let exp_sha = col_opt_str(rows, i, 5)
+        let choice = col_str(rows, i, 6)
+        let note = col_opt_str(rows, i, 7)
+        let actual_sha = actual_head_for_item(item_id)
+        let res = evaluate_answer_as_owner(
+            mut store,
+            caller,
+            req_id,
+            item_id,
+            gen,
+            task_id,
+            run_id,
+            exp_sha,
+            choice,
+            note,
+            now_iso,
+            clock_trusted,
+            actual_sha,
+        )?
+        out.push(res)
+    }
+    out
+}
+
+// --- Crash-safe Effect Delivery & Reconciliation ---
+
+/// Claims and delivers pending or retryable inbox reply effects on the local host,
+/// and reconciles any previously `claimed` effects (from a crash mid-delivery) by
+/// inspecting the destination thread before deciding — never blindly resending!
+pub fn retry_pending_deliveries(
+    mut store: cohors_store.Store,
+    caller: InboxCaller,
+    now_iso: str,
+) -> DeliveryReport
+    needs { std.sys.Fs, std.sys.Clock, ReplyDelivery }
+    fails { cohors_core.CohorsError } {
+    let ident = cohors_replica.local_identity(mut store)?
+    let delivered: u64 = 0
+    let reconciled: u64 = 0
+    let retried_failed: u64 = 0
+    let flagged_reconciliation: u64 = 0
+    let skipped_fenced: u64 = 0
+
+    let rows = store.query_params(
+        """
+        SELECT effect_id, kind, target_id, state, payload_json
+          FROM effects
+         WHERE owner_id = ?
+           AND kind IN ('inbox_thread_reply', 'inbox_run_wake')
+           AND state IN ('pending', 'retry', 'claimed', 'fenced')
+         ORDER BY effect_id ASC
+        """,
+        [bsqlite.OwnedVal.text(ident.node_id)],
+    )?
+
+    for i in 0..rows.len() {
+        let effect_id = col_str(rows, i, 0)
+        let kind = col_str(rows, i, 1)
+        let state = col_str(rows, i, 3)
+        let payload_json = col_opt_str(rows, i, 4) ?? "{}"
+
+        if state == "fenced" {
+            skipped_fenced += 1
+            continue
+        }
+
+        let payload = try { std.json.decode<ReplyEffectPayload>(payload_json)? } catch { e => {
+            let _ = store.exec_params(
+                "UPDATE effects SET state = 'needs_reconciliation', error = ? WHERE effect_id = ?",
+                [bsqlite.OwnedVal.text("corrupt effect payload: $e"), bsqlite.OwnedVal.text(effect_id)],
+            )?
+            flagged_reconciliation += 1
+            continue
+        } }
+
+        // In-process dux run wake: local `dux` engine reads `inbox_items` + `answers` directly.
+        if kind == "inbox_run_wake" {
+            let _ = store.exec_params(
+                "UPDATE effects SET state = 'done', external_id = 'local_run_wake', error = NULL WHERE effect_id = ?",
+                [bsqlite.OwnedVal.text(effect_id)],
+            )?
+            record_signal_status(mut store, caller, payload.item_id, .Some(now_iso.clone()), .None, "sig:$effect_id")?
+            delivered += 1
+            continue
+        }
+
+        // Thread reply delivery: must run on `reply_host` (if set).
+        if payload.reply_host is .Some(rhost) {
+            if rhost != ident.node_id {
+                continue
+            }
+        }
+        let .Some(thread_id) = payload.reply_thread_id else {
+            let _ = store.exec_params(
+                "UPDATE effects SET state = 'done', external_id = 'no_thread', error = NULL WHERE effect_id = ?",
+                [bsqlite.OwnedVal.text(effect_id)],
+            )?
+            delivered += 1
+            continue
+        }
+
+        // If previously `claimed` (crash after claim or after external success before recording):
+        // inspect the thread for `[cohors inbox <id>]` — NEVER blindly resend!
+        if state == "claimed" {
+            let found_res = try ReplyDelivery.inspect_thread_has_item(thread_id, payload.item_id)
+            match found_res {
+                .Ok(found) => {
+                    if found {
+                        let _ = store.exec_params(
+                            "UPDATE effects SET state = 'done', external_id = 'reconciled', error = NULL WHERE effect_id = ?",
+                            [bsqlite.OwnedVal.text(effect_id)],
+                        )?
+                        record_signal_status(mut store, caller, payload.item_id, .Some(now_iso.clone()), .None, "sig:$effect_id:rec")?
+                        reconciled += 1
+                    } else {
+                        let msg = "ambiguous crash after claim; item not found in thread $thread_id — flagged for reconciliation"
+                        let _ = store.exec_params(
+                            "UPDATE effects SET state = 'needs_reconciliation', error = ? WHERE effect_id = ?",
+                            [bsqlite.OwnedVal.text(msg), bsqlite.OwnedVal.text(effect_id)],
+                        )?
+                        record_signal_status(mut store, caller, payload.item_id, .None, .Some(msg), "sig:$effect_id:recfail")?
+                        flagged_reconciliation += 1
+                    }
+                }
+                .Err(e) => {
+                    let msg = "failed to inspect thread $thread_id during reconciliation: ${e.text()}"
+                    let _ = store.exec_params(
+                        "UPDATE effects SET state = 'needs_reconciliation', error = ? WHERE effect_id = ?",
+                        [bsqlite.OwnedVal.text(msg), bsqlite.OwnedVal.text(effect_id)],
+                    )?
+                    flagged_reconciliation += 1
+                }
+            }
+            continue
+        }
+
+        // Claim the durable effect BEFORE calling the external `ReplyDelivery`.
+        let claimed_rows = store.exec_params(
+            "UPDATE effects SET state = 'claimed' WHERE effect_id = ? AND state IN ('pending', 'retry')",
+            [bsqlite.OwnedVal.text(effect_id)],
+        )?
+        if claimed_rows != 1 {
+            continue
+        }
+
+        let body = format_reply_body(payload.item_id, payload.choice, payload.note)
+        let outcome = ReplyDelivery.send_thread(thread_id, body)?
+        match outcome {
+            .Delivered { external_id } => {
+                let _ = store.exec_params(
+                    "UPDATE effects SET state = 'done', external_id = ?, error = NULL WHERE effect_id = ?",
+                    [bsqlite.OwnedVal.text(external_id), bsqlite.OwnedVal.text(effect_id)],
+                )?
+                record_signal_status(mut store, caller, payload.item_id, .Some(now_iso.clone()), .None, "sig:$effect_id:ok")?
+                delivered += 1
+            }
+            .DefiniteFailure { message } => {
+                let _ = store.exec_params(
+                    "UPDATE effects SET state = 'retry', error = ? WHERE effect_id = ?",
+                    [bsqlite.OwnedVal.text(message), bsqlite.OwnedVal.text(effect_id)],
+                )?
+                record_signal_status(mut store, caller, payload.item_id, .None, .Some(message), "sig:$effect_id:retry")?
+                retried_failed += 1
+            }
+            .AmbiguousFailure { message } => {
+                // Inspect the thread immediately; if present -> reconciled done, else flag for reconciliation.
+                let found_res = try ReplyDelivery.inspect_thread_has_item(thread_id, payload.item_id)
+                match found_res {
+                    .Ok(found) => {
+                        if found {
+                            let _ = store.exec_params(
+                                "UPDATE effects SET state = 'done', external_id = 'reconciled_after_ambiguous', error = NULL WHERE effect_id = ?",
+                                [bsqlite.OwnedVal.text(effect_id)],
+                            )?
+                            record_signal_status(mut store, caller, payload.item_id, .Some(now_iso.clone()), .None, "sig:$effect_id:ambok")?
+                            reconciled += 1
+                        } else {
+                            let msg = "ambiguous delivery failure ($message); not found in thread — needs reconciliation"
+                            let _ = store.exec_params(
+                                "UPDATE effects SET state = 'needs_reconciliation', error = ? WHERE effect_id = ?",
+                                [bsqlite.OwnedVal.text(msg), bsqlite.OwnedVal.text(effect_id)],
+                            )?
+                            record_signal_status(mut store, caller, payload.item_id, .None, .Some(msg), "sig:$effect_id:ambfail")?
+                            flagged_reconciliation += 1
+                        }
+                    }
+                    .Err(_) => {
+                        let msg = "ambiguous delivery failure ($message) and thread inspection failed — needs reconciliation"
+                        let _ = store.exec_params(
+                            "UPDATE effects SET state = 'needs_reconciliation', error = ? WHERE effect_id = ?",
+                            [bsqlite.OwnedVal.text(msg), bsqlite.OwnedVal.text(effect_id)],
+                        )?
+                        flagged_reconciliation += 1
+                    }
+                }
+            }
+        }
+    }
+
+    DeliveryReport {
+        delivered,
+        reconciled,
+        retried_failed,
+        flagged_reconciliation,
+        skipped_fenced,
+    }
+}
+
+priv fn release_opt_lock(move lk: Option<std.sys.Fs.Lock>) needs { std.sys.Fs } {
+    match move lk {
+        .Some(l) => std.sys.Fs.Lock.release(move l)
+        .None => ()
+    }
+}
+
+priv fn record_signal_status(
+    mut store: cohors_store.Store,
+    caller: InboxCaller,
+    item_id: str,
+    delivered_at: Option<str>,
+    signal_error: Option<str>,
+    req_id: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { cohors_core.CohorsError } {
+    let payload = cohors_replica.InboxItemSignalPayload {
+        signal_delivered_at: delivered_at.clone(),
+        signal_error: signal_error.clone(),
+    }
+    let _ = cohors_replica.record(
+        mut store,
+        cohors_replica.Mutation {
+            kind: "inbox_item_signal",
+            entity_id: item_id.clone(),
+            payload_json: std.json.encode(payload),
+        },
+        cohors_replica.Observed.empty(),
+        caller.to_actor(),
+        req_id,
+    )?
+}

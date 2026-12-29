@@ -1,0 +1,852 @@
+namespace cohors_server
+
+// Single-writer `cohors` daemon:
+// - Exclusive per-directory store lock & replica initialization
+// - Loopback `127.0.0.1:<port>` HTTP/SSE listener (never wildcard) + 08a TailIdentity seam
+// - `0600` Unix control socket (`$runtime_dir/ctl.sock`) + `0600` `service.json`
+// - `DesktopNotifier` D-Bus action loop (`ActionInvoked` -> ticketed inbox open / FYI dismiss)
+// - Periodic ticks: 50ms IPC/D-Bus/clock, 2s peer sync, 5s dux+inbox, 30s sidebar group,
+//   5m watchdog, 10m feedback pull, 1h WAL checkpoint, 24h backup
+// - Clean `SIGINT`/`SIGTERM` drain & shutdown.
+
+pub const TICK_INTERVAL_MS: u64 = 50u64
+pub const PEER_SYNC_INTERVAL_MS: u64 = 2_000u64
+pub const DUX_TICK_INTERVAL_MS: u64 = 5_000u64
+pub const SIDEBAR_GROUP_INTERVAL_MS: u64 = 30_000u64
+pub const WATCHDOG_INTERVAL_MS: u64 = 300_000u64
+pub const FEEDBACK_PULL_INTERVAL_MS: u64 = 600_000u64
+pub const CHECKPOINT_INTERVAL_MS: u64 = 3_600_000u64
+pub const BACKUP_INTERVAL_MS: u64 = 86_400_000u64
+
+/// Configuration for the single-writer `cohors` daemon (exact neighbour interface).
+@derive(Eq, Show)
+pub struct DaemonConfig {
+    pub port: u16 = 4680u16
+    pub data_dir: str
+    pub runtime_dir: str
+    pub web_assets_dir: str
+    pub tailscale: bool = true
+    pub peer_port: u16 = 4682u16
+    pub enable_dbus: bool = true
+}
+
+// --- 08a Tailnet & PeerSync seams (replaced by `cohors_peers` in Package 08a) ---
+
+/// Current Tailscale node identity & status from LocalAPI (or Fake in tests).
+@derive(Eq, Show)
+pub struct TailStatus {
+    pub online: bool = false
+    pub ipv4: Option<str> = .None
+    pub node_id: str = "local"
+    pub user_id: str = "rex"
+    pub tailnet: str = ""
+}
+
+/// Tailscale identity provider seam for Package 08a (`cohors_peers.TailIdentity`).
+pub service TailIdentity default TailIdentity.LocalOnly {
+    fn status() -> TailStatus
+}
+
+pub layer TailIdentity.LocalOnly: TailIdentity {
+    fn status() -> TailStatus {
+        TailStatus {
+            online: false,
+            ipv4: .None,
+            node_id: "local",
+            user_id: "rex",
+            tailnet: "",
+        }
+    }
+}
+
+pub layer TailIdentity.Static(st: TailStatus): TailIdentity {
+    fn status() -> TailStatus {
+        st.clone()
+    }
+}
+
+/// Outcome of one periodic or commit-triggered peer sync cycle.
+@derive(Eq, Show)
+pub struct PeerSyncReport {
+    pub ingested_changes: u64 = 0u64
+    pub revoked_nodes: Vec<str> = []
+    pub error: Option<str> = .None
+}
+
+/// Peer synchronization hook seam for Package 08a (`cohors_peers.PeerManager`).
+pub service PeerSync default PeerSync.None {
+    fn tick(now_ms: u64, commit_epoch: u64) -> PeerSyncReport
+}
+
+pub layer PeerSync.None: PeerSync {
+    fn tick(_now_ms: u64, _commit_epoch: u64) -> PeerSyncReport {
+        PeerSyncReport {}
+    }
+}
+
+// --- Store & ServerState bootstrap ---
+
+/// Opens the exclusive `cohors.sqlite3` store in `cfg.data_dir`, ensures local replica
+/// identity is initialized, and constructs the single-writer `ServerState`.
+pub fn init_server_state(
+    cfg: DaemonConfig,
+    bound_port: u16,
+    tail: TailStatus,
+) -> ServerState
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { cohors_core.CohorsError } {
+    if (try std.sys.Fs.make_dir_all(cfg.data_dir)) is .Err(e) {
+        fail cohors_core.CohorsError.storage("cannot create data_dir ${cfg.data_dir}: ${e.kind}")
+    }
+    if (try std.sys.Fs.make_dir_all(cfg.runtime_dir)) is .Err(e) {
+        fail cohors_core.CohorsError.storage("cannot create runtime_dir ${cfg.runtime_dir}: ${e.kind}")
+    }
+    let db_path = "${cfg.data_dir}/cohors.sqlite3"
+    let store = cohors_store.Store.open(db_path)?
+    let node_id = if tail.node_id.is_empty() { "local" } else { tail.node_id.clone() }
+    let user_id = if tail.user_id.is_empty() { "rex" } else { tail.user_id.clone() }
+
+    let init_res: Result<cohors_replica.LocalIdentity, cohors_core.CohorsError> = try {
+        match try cohors_replica.local_identity(mut store) {
+            .Ok(existing) => existing
+            .Err(_) => {
+                let cluster_id = cohors_board_web.mint_random_token()?
+                let (created_id, _seed, _sm) = cohors_replica.init_authority_replica(
+                    mut store,
+                    cluster_id,
+                    node_id,
+                    user_id,
+                )?
+                created_id
+            }
+        }
+    }
+    let ident = match init_res {
+        .Ok(id) => id
+        .Err(e) => {
+            store.close()
+            fail e
+        }
+    }
+
+    let sip_key = store.sip_key()
+    let hub = cohors_board_web.BoardUiHub.new(sip_key)
+    let sessions = SessionStore.new(sip_key)
+    let clock = ClockGuard.start()
+    hub.set_clock_trusted(clock.trusted)
+
+    let allowed = AllowedHosts.for_loopback(bound_port)
+    if cfg.tailscale && tail.online {
+        if tail.ipv4 is .Some(ip) {
+            allowed.with_extra("$ip:$bound_port")
+        }
+    }
+
+    ServerState {
+        store: move store,
+        hub,
+        sessions,
+        clock,
+        allowed_hosts: allowed,
+        web_assets_dir: cfg.web_assets_dir.clone(),
+        data_dir: cfg.data_dir.clone(),
+        runtime_dir: cfg.runtime_dir.clone(),
+        local_node_id: ident.node_id.clone(),
+        local_user_id: user_id,
+        host_id: ident.node_id,
+        port: bound_port,
+        sse_by_sid: Map.new(),
+        sid_by_conn: Map.new(),
+        require_ticket_cookie: false,
+        collection_gap_warning: .None,
+        shutdown_requested: false,
+        commit_epoch: 0u64,
+        opened_urls: [],
+    }
+}
+
+// --- Periodic tick scheduler ---
+
+priv linear struct TickSchedule {
+    ipc: IpcServer
+    last_peer_ms: u64
+    last_sync_epoch: u64
+    last_dux_ms: u64
+    last_group_ms: u64
+    last_watchdog_ms: u64
+    last_feedback_ms: u64
+    last_checkpoint_ms: u64
+    last_backup_ms: u64
+    last_tail_ip: Option<str>
+    spawn_open_cmd: bool
+}
+
+priv fn default_feedback_env_path() -> Option<str> needs { std.sys.Env } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+    if home.is_empty() { return .None }
+    .Some("$home/.config/cohors/inbox.env")
+}
+
+priv fn handle_desktop_event(
+    shared: view std.sync.Shared<std.sync.Mutex<ServerState>>,
+    ev: cohors_notify.DesktopEvent,
+    now_ms: u64,
+    spawn_open_cmd: bool,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub } {
+    match ev {
+        .Closed { .. } => ()
+        .ActionInvoked { item_id, action_key } => {
+            if action_key == "ack" {
+                // Owner-routed FYI dismissal.
+                let now_iso = cohors_domain.now_rfc3339()
+                let frames: Vec<(str, str, str)> = std.sync.Shared.with_mutex(shared, { mut st =>
+                    let res: Result<Vec<(str, str, str)>, cohors_core.CohorsError> = try {
+                        let principal = cohors_board_web.Principal.local(st.local_node_id, st.local_user_id)
+                        let existing = cohors_rex_inbox.get_item(mut st.store, item_id)?
+                        let req_id = cohors_board_web.mint_random_token()?
+                        let _ = cohors_rex_inbox.resolve_item(
+                            mut st.store,
+                            principal.to_inbox_caller(),
+                            cohors_rex_inbox.ResolveInput {
+                                request_id: req_id,
+                                item_id: item_id.clone(),
+                                generation: existing.generation,
+                                choice: "dismiss",
+                                now_iso,
+                                clock_trusted: st.clock.trusted,
+                            },
+                        )?
+                        st.commit_epoch += 1u64
+                        st.hub.broadcast_refresh(mut st.store)?
+                    }
+                    match res {
+                        .Ok(f) => f
+                        .Err(_) => []
+                    }
+                })
+                if !frames.is_empty() {
+                    publish_sse_frames(frames)
+                }
+            } else {
+                // Ticketed inbox navigation (`cohors open <url>`).
+                let open_info: Option<(str, str)> = std.sync.Shared.with_mutex(shared, { mut st =>
+                    let principal = cohors_board_web.Principal.local(st.local_node_id, st.local_user_id)
+                    let target = "/inbox/$item_id"
+                    match try st.sessions.mint_ticket(principal, target, now_ms) {
+                        .Ok(tok) => {
+                            let base = "http://127.0.0.1:${st.port}"
+                            let url = "$base/auth/ticket?t=$tok"
+                            st.opened_urls.push(url.clone())
+                            .Some((base, item_id.clone()))
+                        }
+                        .Err(_) => .None
+                    }
+                })
+                if spawn_open_cmd {
+                    if open_info is .Some((base, iid)) {
+                        match try cohors_notify.open_inbox_url(base, iid) {
+                            .Ok(_) => ()
+                            .Err(_) => ()
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn run_daemon_tick(
+    shared: view std.sync.Shared<std.sync.Mutex<ServerState>>,
+    mut sched: TickSchedule,
+    cfg: DaemonConfig,
+    now_ms: u64,
+) -> http.TickAction
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.Env,
+        std.sys.Unix,
+        std.sys.Net,
+        std.sys.Process,
+        http.SseHub,
+        TailIdentity,
+        PeerSync,
+        cohors_notify.DesktopNotifier,
+        cohors_feedback.WorkerClient,
+        cohors_feedback.TriageRunner,
+        cohors_dux.T3Client,
+        cohors_dux.VerifyAndGit,
+        cohors_rex_inbox.ReplyDelivery,
+    } {
+    // 1. Poll Unix control socket & wake inbox.wait waiters.
+    sched.ipc.poll_once(shared, cfg.enable_dbus, now_ms)
+
+    // 2. Poll D-Bus desktop notification actions.
+    if cfg.enable_dbus {
+        for _ in 0..8 {
+            match try cohors_notify.DesktopNotifier.poll_event(0i32) {
+                .Ok(.Some(ev)) => handle_desktop_event(shared, ev, now_ms, sched.spawn_open_cmd)
+                .Ok(.None) => break
+                .Err(_) => break
+            }
+        }
+    }
+
+    // 3. Clock-skew check & shutdown check.
+    let (should_stop, commit_epoch, clock_trusted) = std.sync.Shared.with_mutex(shared, { mut st =>
+        let trusted = st.clock.check()
+        st.hub.set_clock_trusted(trusted)
+        (st.shutdown_requested, st.commit_epoch, trusted)
+    })
+    if should_stop {
+        return .Stop
+    }
+
+    // 4. Every 2s or on commit: TailIdentity discovery + PeerSync tick.
+    if now_ms >= sched.last_peer_ms + PEER_SYNC_INTERVAL_MS || commit_epoch != sched.last_sync_epoch {
+        sched.last_peer_ms = now_ms
+        sched.last_sync_epoch = commit_epoch
+        if cfg.tailscale {
+            let tstat = TailIdentity.status()
+            if tstat.online {
+                if tstat.ipv4 is .Some(ip) {
+                    let changed = match sched.last_tail_ip {
+                        .Some(prev) => prev != ip
+                        .None => true
+                    }
+                    if changed {
+                        sched.last_tail_ip = .Some(ip.clone())
+                        std.sync.Shared.with_mutex(shared, { mut st =>
+                            st.allowed_hosts.with_extra("$ip:${st.port}")
+                        })
+                    }
+                }
+            } else if sched.last_tail_ip is .Some {
+                sched.last_tail_ip = .None
+                std.sync.Shared.with_mutex(shared, { mut st =>
+                    st.allowed_hosts = AllowedHosts.for_loopback(st.port)
+                })
+            }
+        }
+        let report = PeerSync.tick(now_ms, commit_epoch)
+        if !report.revoked_nodes.is_empty() {
+            let all_conns: Vec<http.ConnId> = std.sync.Shared.with_mutex(shared, { mut st =>
+                let acc: Vec<http.ConnId> = []
+                for i in 0..report.revoked_nodes.len() {
+                    let .Some(nid) = report.revoked_nodes.get_cloned(i) else { continue }
+                    let cs = revoke_node_sessions(mut st, nid)
+                    for j in 0..cs.len() {
+                        let .Some(c) = cs.get_cloned(j) else { continue }
+                        acc.push(c)
+                    }
+                }
+                acc
+            })
+            if !all_conns.is_empty() {
+                evict_sse_conns(all_conns)
+            }
+        }
+        if report.ingested_changes > 0u64 {
+            let frames: Vec<(str, str, str)> = std.sync.Shared.with_mutex(shared, { mut st =>
+                match try st.hub.broadcast_refresh(mut st.store) {
+                    .Ok(f) => f
+                    .Err(_) => []
+                }
+            })
+            if !frames.is_empty() {
+                publish_sse_frames(frames)
+            }
+        }
+    }
+
+    // 5. Every 5s: `dux.tick_runs` + pending inbox answers & reply deliveries (when clock is trusted).
+    if clock_trusted && now_ms >= sched.last_dux_ms + DUX_TICK_INTERVAL_MS {
+        sched.last_dux_ms = now_ms
+        let now_iso = cohors_domain.now_rfc3339()
+        let frames: Vec<(str, str, str)> = std.sync.Shared.with_mutex(shared, { mut st =>
+            let principal = cohors_board_web.Principal.local(st.local_node_id, st.local_user_id)
+            let caller = principal.to_inbox_caller()
+            let mutated = false
+            match try cohors_rex_inbox.process_pending_answers(
+                mut st.store,
+                caller.clone(),
+                now_iso.clone(),
+                st.clock.trusted,
+                { _item_id => .None },
+            ) {
+                .Ok(outcomes) => {
+                    if !outcomes.is_empty() { mutated = true }
+                }
+                .Err(_) => ()
+            }
+            match try cohors_rex_inbox.retry_pending_deliveries(mut st.store, caller, now_iso.clone()) {
+                .Ok(rep) => {
+                    if rep.delivered > 0u64 || rep.reconciled > 0u64 { mutated = true }
+                }
+                .Err(_) => ()
+            }
+            match try cohors_dux.tick_runs(mut st.store, caller, now_iso) {
+                .Ok(evs) => {
+                    if !evs.is_empty() { mutated = true }
+                }
+                .Err(_) => ()
+            }
+            if mutated {
+                st.commit_epoch += 1u64
+                match try st.hub.broadcast_refresh(mut st.store) {
+                    .Ok(f) => f
+                    .Err(_) => []
+                }
+            } else {
+                []
+            }
+        })
+        if !frames.is_empty() {
+            publish_sse_frames(frames)
+        }
+    }
+
+    // 6. Every 30s: sidebar workflow thread grouping (non-fatal).
+    if now_ms >= sched.last_group_ms + SIDEBAR_GROUP_INTERVAL_MS {
+        sched.last_group_ms = now_ms
+        let _ = cohors_domain.group_workflow_threads()
+    }
+
+    // 7. Every 5m: watchdog tick -> emit alerts -> notify & SSE refresh.
+    if clock_trusted && now_ms >= sched.last_watchdog_ms + WATCHDOG_INTERVAL_MS {
+        sched.last_watchdog_ms = now_ms
+        let now_iso = cohors_domain.now_rfc3339()
+        let (frames, notifs): (Vec<(str, str, str)>, Vec<cohors_notify.NotifyRequest>) =
+            std.sync.Shared.with_mutex(shared, { mut st =>
+                let alerts = match try cohors_domain.run_watchdog_tick(mut st.store) {
+                    .Ok(a) => a
+                    .Err(_) => []
+                }
+                if alerts.is_empty() {
+                    return ([], [])
+                }
+                let principal = cohors_board_web.Principal.local(st.local_node_id, st.local_user_id)
+                let items = match try cohors_dux.emit_watchdog_alerts(
+                    mut st.store,
+                    principal.to_inbox_caller(),
+                    alerts,
+                    now_iso,
+                ) {
+                    .Ok(its) => its
+                    .Err(_) => []
+                }
+                let nreqs: Vec<cohors_notify.NotifyRequest> = []
+                for i in 0..items.len() {
+                    let .Some(it) = items.get_view(i) else { continue }
+                    if (try cohors_notify.format_item_notification(it)) is .Ok(nr) {
+                        nreqs.push(nr)
+                    }
+                }
+                st.commit_epoch += 1u64
+                let fs = match try st.hub.broadcast_refresh(mut st.store) {
+                    .Ok(f) => f
+                    .Err(_) => []
+                }
+                (fs, nreqs)
+            })
+        if cfg.enable_dbus {
+            for i in 0..notifs.len() {
+                let .Some(nr) = notifs.get_cloned(i) else { continue }
+                match try cohors_notify.DesktopNotifier.send(nr) {
+                    .Ok(_) => ()
+                    .Err(_) => ()
+                }
+            }
+        }
+        if !frames.is_empty() {
+            publish_sse_frames(frames)
+        }
+    }
+
+    // 8. Every 10m: feedback pull (when configured and clock trusted).
+    if clock_trusted && now_ms >= sched.last_feedback_ms + FEEDBACK_PULL_INTERVAL_MS {
+        sched.last_feedback_ms = now_ms
+        if default_feedback_env_path() is .Some(env_path) {
+            if (try cohors_feedback.load_feedback_config(env_path)) is .Ok(fb_cfg) {
+                let now_iso = cohors_domain.now_rfc3339()
+                let now_epoch_s: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
+                let frames: Vec<(str, str, str)> = std.sync.Shared.with_mutex(shared, { mut st =>
+                    let principal = cohors_board_web.Principal.local(st.local_node_id, st.local_user_id)
+                    let caller = principal.to_caller_context(st.host_id)
+                    let pulled = match try cohors_feedback.pull_feedback(
+                        mut st.store,
+                        caller,
+                        fb_cfg,
+                        st.data_dir.clone(),
+                        true,
+                        now_iso.clone(),
+                        now_epoch_s,
+                    ) {
+                        .Ok(r) => r.fetched > 0u64 || !r.created.is_empty()
+                        .Err(_) => false
+                    }
+                    if (try cohors_feedback.feedback_status(mut st.store, now_iso)) is .Ok(fstat) {
+                        if fstat.retention_warning {
+                            let msg = "Feedback collector has not pulled within retention window"
+                            st.collection_gap_warning = .Some(msg.clone())
+                            st.hub.set_collection_gap_warning(.Some(msg))
+                        } else {
+                            st.collection_gap_warning = .None
+                            st.hub.set_collection_gap_warning(.None)
+                        }
+                    }
+                    if pulled {
+                        st.commit_epoch += 1u64
+                        match try st.hub.broadcast_refresh(mut st.store) {
+                            .Ok(f) => f
+                            .Err(_) => []
+                        }
+                    } else {
+                        []
+                    }
+                })
+                if !frames.is_empty() {
+                    publish_sse_frames(frames)
+                }
+            }
+        }
+    }
+
+    // 9. Every 1h: WAL checkpoint.
+    if now_ms >= sched.last_checkpoint_ms + CHECKPOINT_INTERVAL_MS {
+        sched.last_checkpoint_ms = now_ms
+        std.sync.Shared.with_mutex(shared, { mut st =>
+            match try st.store.checkpoint() {
+                .Ok(_) => ()
+                .Err(_) => ()
+            }
+        })
+    }
+
+    // 10. Every 24h: daily verified backup.
+    if now_ms >= sched.last_backup_ms + BACKUP_INTERVAL_MS {
+        sched.last_backup_ms = now_ms
+        let now_iso = cohors_domain.now_rfc3339()
+        let date_part: view str = if now_iso.len() >= 10u64 { now_iso[0u64..10u64] } else { "daily" }
+        let backup_dir = "${cfg.data_dir}/backups"
+        match try std.sys.Fs.make_dir_all(backup_dir) {
+            .Ok(_) => {
+                let dest = "$backup_dir/cohors-${date_part.to_owned()}.sqlite3"
+                std.sync.Shared.with_mutex(shared, { mut st =>
+                    match try st.store.backup_to(dest) {
+                        .Ok(_) => ()
+                        .Err(_) => ()
+                    }
+                })
+            }
+            .Err(_) => ()
+        }
+    }
+
+    .Continue
+}
+
+priv layer DaemonTicker(
+    shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    sched_box: std.sync.Shared<std.sync.Mutex<TickSchedule>>,
+    cfg: DaemonConfig,
+): http.Ticker
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.Env,
+        std.sys.Unix,
+        std.sys.Net,
+        std.sys.Process,
+        http.SseHub,
+        TailIdentity,
+        PeerSync,
+        cohors_notify.DesktopNotifier,
+        cohors_feedback.WorkerClient,
+        cohors_feedback.TriageRunner,
+        cohors_dux.T3Client,
+        cohors_dux.VerifyAndGit,
+        cohors_rex_inbox.ReplyDelivery,
+    }
+{
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        std.sync.Shared.with_mutex(sched_box, { mut sched =>
+            run_daemon_tick(shared, mut sched, cfg, now_ms)
+        })
+    }
+}
+
+priv fn update_bound_port(
+    shared: view std.sync.Shared<std.sync.Mutex<ServerState>>,
+    bound_port: u16,
+    tailscale: bool,
+    tail: TailStatus,
+) -> str {
+    std.sync.Shared.with_mutex(shared, { mut st =>
+        st.port = bound_port
+        let allowed = AllowedHosts.for_loopback(bound_port)
+        if tailscale && tail.online {
+            if tail.ipv4 is .Some(ip) {
+                allowed.with_extra("$ip:$bound_port")
+            }
+        }
+        st.allowed_hosts = allowed
+        st.local_node_id.clone()
+    })
+}
+
+priv fn run_daemon_inner(cfg: DaemonConfig) -> u8
+    needs {
+        std.sys.Host,
+        TailIdentity,
+        PeerSync,
+        cohors_notify.DesktopNotifier,
+        cohors_feedback.WorkerClient,
+        cohors_feedback.TriageRunner,
+        cohors_dux.T3Client,
+        cohors_dux.VerifyAndGit,
+        cohors_rex_inbox.ReplyDelivery,
+    }
+    fails { cohors_core.CohorsError } {
+    let tail = if cfg.tailscale { TailIdentity.status() } else { TailStatus {} }
+    let state = init_server_state(cfg, cfg.port, tail)?
+    let shared = std.sync.Shared.new_mutex(move state)
+    defer std.sync.Shared.release_mutex_with(move shared, { move st => st.close() })
+
+    let ctl_sock = "${cfg.runtime_dir}/ctl.sock"
+    let ipc = IpcServer.bind(ctl_sock)?
+    let now_ms = std.sys.Clock.now() / 1_000_000u64
+    let sched = TickSchedule {
+        ipc: move ipc,
+        last_peer_ms: now_ms,
+        last_sync_epoch: 0u64,
+        last_dux_ms: now_ms,
+        last_group_ms: now_ms,
+        last_watchdog_ms: now_ms,
+        last_feedback_ms: now_ms,
+        last_checkpoint_ms: now_ms,
+        last_backup_ms: now_ms,
+        last_tail_ip: if tail.online { tail.ipv4.clone() } else { .None },
+        spawn_open_cmd: true,
+    }
+    let sched_box = std.sync.Shared.new_mutex(move sched)
+    defer std.sync.Shared.release_mutex_with(move sched_box, { move sc =>
+        let TickSchedule { ipc, .. } = move sc
+        ipc.close()
+    })
+
+    let signals = try {
+        std.sys.Signals.open([.Int, .Term])?
+    } catch {
+        e => fail cohors_core.CohorsError.storage("failed to open signal watcher: ${e.kind}")
+    }
+    defer {
+        match try signals.close() {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+    }
+
+    let server_cfg = http.ServerConfig {
+        addr: http.LOOPBACK,
+        port: cfg.port,
+        tick_ms: .Some(TICK_INTERVAL_MS),
+        drain_ms: 5_000u64,
+    }
+
+    let inner_res: Result<(), cohors_core.CohorsError> = try {
+        provide {
+            http.WorkerLane.None,
+            http.PipeLane.None,
+            http.SseHub.Memory(http.SseHubConfig {}),
+            DaemonTicker(shared, sched_box, cfg),
+            BoardHttpExchange(shared, .None),
+        } {
+            let (srv, handle) = http.BoundServer.bind(server_cfg)?
+            defer http.ServerHandle.release(move handle)
+            let bound_port = handle.port()
+            let local_node_id = update_bound_port(shared, bound_port, cfg.tailscale, tail)
+            match try write_service_json(cfg.runtime_dir, ServiceInfo {
+                pid: std.sys.Process.pid().to_u64(),
+                port: bound_port,
+                ctl_sock: ctl_sock.clone(),
+                data_dir: cfg.data_dir.clone(),
+                node_id: local_node_id,
+                started_at: cohors_domain.now_rfc3339(),
+            }) {
+                .Err(e) => {
+                    http.BoundServer.close(move srv)
+                    .Err(e)
+                }
+                .Ok(_) => {
+                    defer remove_service_json(cfg.runtime_dir)
+                    srv.run_on_signals(signals)?
+                    .Ok(())
+                }
+            }
+        }
+    } catch {
+        std.sys.IoError { path, kind } => .Err(cohors_core.CohorsError.storage("HTTP server I/O error ($path): $kind"))
+        _ => .Err(cohors_core.CohorsError.storage("HTTP server route conflict"))
+    }
+    match inner_res {
+        .Ok(_) => 0u8
+        .Err(e) => fail e
+    }
+}
+
+/// Runs the single-writer `cohors` daemon on loopback (`127.0.0.1:<cfg.port>`) with
+/// `SIGINT`/`SIGTERM` graceful drain, `0600` `ctl.sock` + `service.json`, `DesktopNotifier`,
+/// periodic ticks, and clean store/socket teardown.
+pub fn run_daemon(cfg: DaemonConfig) -> u8
+    needs {
+        std.sys.Host,
+        TailIdentity,
+        PeerSync,
+        cohors_notify.DesktopNotifier,
+        cohors_feedback.WorkerClient,
+        cohors_feedback.TriageRunner,
+        cohors_dux.T3Client,
+        cohors_dux.VerifyAndGit,
+        cohors_rex_inbox.ReplyDelivery,
+    } {
+    match try run_daemon_inner(cfg) {
+        .Ok(code) => code
+        .Err(e) => {
+            std.sys.Stdio.eprintln("cohors daemon error: ${e.text()}")
+            1u8
+        }
+    }
+}
+
+priv fn run_daemon_with_ready_inner(
+    cfg: DaemonConfig,
+    spawn_open_cmd: bool,
+    on_ready: (u16, str, move http.ServerHandle) -> () from { on_ready },
+)
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.Env,
+        std.sys.Unix,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Process,
+        TailIdentity,
+        PeerSync,
+        cohors_notify.DesktopNotifier,
+        cohors_feedback.WorkerClient,
+        cohors_feedback.TriageRunner,
+        cohors_dux.T3Client,
+        cohors_dux.VerifyAndGit,
+        cohors_rex_inbox.ReplyDelivery,
+    }
+    fails { cohors_core.CohorsError } {
+    let tail = if cfg.tailscale { TailIdentity.status() } else { TailStatus {} }
+    let state = init_server_state(cfg, cfg.port, tail)?
+    let shared = std.sync.Shared.new_mutex(move state)
+    defer std.sync.Shared.release_mutex_with(move shared, { move st => st.close() })
+
+    let ctl_sock = "${cfg.runtime_dir}/ctl.sock"
+    let ipc = IpcServer.bind(ctl_sock)?
+    let now_ms = std.sys.Clock.now() / 1_000_000u64
+    let sched = TickSchedule {
+        ipc: move ipc,
+        last_peer_ms: now_ms,
+        last_sync_epoch: 0u64,
+        last_dux_ms: now_ms,
+        last_group_ms: now_ms,
+        last_watchdog_ms: now_ms,
+        last_feedback_ms: now_ms,
+        last_checkpoint_ms: now_ms,
+        last_backup_ms: now_ms,
+        last_tail_ip: if tail.online { tail.ipv4.clone() } else { .None },
+        spawn_open_cmd,
+    }
+    let sched_box = std.sync.Shared.new_mutex(move sched)
+    defer std.sync.Shared.release_mutex_with(move sched_box, { move sc =>
+        let TickSchedule { ipc, .. } = move sc
+        ipc.close()
+    })
+
+    let server_cfg = http.ServerConfig {
+        addr: http.LOOPBACK,
+        port: cfg.port,
+        tick_ms: .Some(TICK_INTERVAL_MS),
+        drain_ms: 1_000u64,
+    }
+
+    let inner_res: Result<(), cohors_core.CohorsError> = try {
+        provide {
+            http.WorkerLane.None,
+            http.PipeLane.None,
+            http.SseHub.Memory(http.SseHubConfig {}),
+            DaemonTicker(shared, sched_box, cfg),
+            BoardHttpExchange(shared, .None),
+        } {
+            let (srv, handle) = http.BoundServer.bind(server_cfg)?
+            defer http.ServerHandle.release(move handle)
+            let bound_port = handle.port()
+            let local_node_id = update_bound_port(shared, bound_port, cfg.tailscale, tail)
+            match try write_service_json(cfg.runtime_dir, ServiceInfo {
+                pid: std.sys.Process.pid().to_u64(),
+                port: bound_port,
+                ctl_sock: ctl_sock.clone(),
+                data_dir: cfg.data_dir.clone(),
+                node_id: local_node_id,
+                started_at: cohors_domain.now_rfc3339(),
+            }) {
+                .Err(e) => {
+                    http.BoundServer.close(move srv)
+                    .Err(e)
+                }
+                .Ok(_) => {
+                    defer remove_service_json(cfg.runtime_dir)
+                    let shared_h = handle.share()
+                    on_ready(bound_port, ctl_sock.clone(), move shared_h)
+                    srv.run()?
+                    .Ok(())
+                }
+            }
+        }
+    } catch {
+        std.sys.IoError { path, kind } => .Err(cohors_core.CohorsError.storage("HTTP server I/O error ($path): $kind"))
+        _ => .Err(cohors_core.CohorsError.storage("HTTP server route conflict"))
+    }
+    match inner_res {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+/// Test/embedding helper: binds on ephemeral port (`cfg.port`, typically `0`), invokes
+/// `on_ready(bound_port, ctl_sock, handle.share())`, and runs the full daemon loop until
+/// `handle.shutdown()` or `ipc_call(ctl_sock, "shutdown", "{}")` stops it.
+pub fn run_daemon_with_ready(
+    cfg: DaemonConfig,
+    spawn_open_cmd: bool,
+    on_ready: (u16, str, move http.ServerHandle) -> () from { on_ready },
+) -> Result<(), cohors_core.CohorsError>
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.Env,
+        std.sys.Unix,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Process,
+        TailIdentity,
+        PeerSync,
+        cohors_notify.DesktopNotifier,
+        cohors_feedback.WorkerClient,
+        cohors_feedback.TriageRunner,
+        cohors_dux.T3Client,
+        cohors_dux.VerifyAndGit,
+        cohors_rex_inbox.ReplyDelivery,
+    } {
+    try run_daemon_with_ready_inner(cfg, spawn_open_cmd, on_ready)
+}

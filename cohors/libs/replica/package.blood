@@ -4,6 +4,7 @@
 Package {
     name: "cohors_replica"
     caps: [.Clock, .Fs, .Random, .Stdio]
+    test_caps: [.Env]
     deps: [
         Dep { name: "cohors_core", caps: [] }
         Dep { name: "cohors_store", caps: [.Clock, .Fs, .Random, .Stdio] }

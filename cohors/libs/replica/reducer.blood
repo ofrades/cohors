@@ -1907,7 +1907,7 @@ pub fn list_conflicts(mut store: cohors_store.Store) -> Vec<FieldConflict>
 pub fn canonical_snapshot(mut store: cohors_store.Store) -> CanonicalSnapshot
     needs { std.sys.Fs }
     fails { cohors_core.CohorsError } {
-    let f_rows = store.query("SELECT origin, applied FROM frontier ORDER BY origin ASC")?
+    let f_rows = store.query("SELECT origin, applied FROM frontier WHERE applied > 0 ORDER BY origin ASC")?
     let frontier_list: Vec<cohors_core.Frontier> = []
     for i in 0..f_rows.len() {
         frontier_list.push(cohors_core.Frontier {

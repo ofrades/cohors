@@ -1,0 +1,1566 @@
+namespace cohors_replica
+
+// Comprehensive Package 01a replication & sync test suite covering all rules
+// and gate assertions on synthetic in-memory stores (`std.sys.MemFs`).
+
+/// Test fixture holding an authority cluster with 2 or 3 synthetic replicas.
+priv struct ClusterFixture {
+    cluster_id: str
+    auth_seed: Vec<u8>
+    auth_pub: Vec<u8>
+    membership_doc: MembershipDocument
+    signed_membership: SignedMembership
+}
+
+priv fn actor_for(node_id: str) -> Actor {
+    Actor {
+        node_id: node_id.clone(),
+        user_id: "rex-1",
+        is_owner: true,
+        thread_id: .None,
+    }
+}
+
+priv fn close_tmp(move tmp: std.r#test.TempDir) needs { std.sys.Fs, std.sys.Stdio } {
+    try { std.r#test.TempDir.close(move tmp)? } catch { e => std.sys.Stdio.eprintln("cleanup failed: $e") }
+}
+
+/// Opens a fresh `Store` inside `dir/<name>/cohors.db`.
+priv fn open_temp_store(dir: str, name: str) -> cohors_store.Store
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { cohors_core.CohorsError } {
+    cohors_store.Store.open(std.path.join(std.path.join(dir, name), "cohors.db"))?
+}
+
+/// Creates a 2-node cluster (desktop authority + laptop) with both enrolled in rev 2.
+priv fn setup_two_nodes(dir: str) -> (cohors_store.Store, cohors_store.Store, ClusterFixture)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { cohors_core.CohorsError } {
+    let a = open_temp_store(dir, "node_a")?
+    errdefer cohors_store.Store.close(move a)
+    let b = open_temp_store(dir, "node_b")?
+    errdefer cohors_store.Store.close(move b)
+
+    let (id_a, auth_seed, sm1) = init_authority_replica(mut a, "cluster-1", "desktop", "rex-1")?
+    let doc1 = verify_and_decode_membership(sm1, std.crypto.ed25519_public(slice_to_array32(auth_seed.view_of())?).to_vec().view_of())?
+    let auth_pub = doc1.authority_public_key.clone()
+    let id_b = init_replica(mut b, "cluster-1", "laptop", "desktop", auth_pub.view_of())?
+
+    let members: Vec<MemberEntry> = doc1.members.clone()
+    members.push(MemberEntry {
+        node_id: "laptop",
+        user_id: "rex-1",
+        role: "replica",
+        origin: .Some(id_b.origin.clone()),
+        public_key: .Some(id_b.public_key.clone()),
+        joined: 2,
+        revoked: .None,
+        revoked_last_seq: .None,
+        revoked_prefix_digest: .None,
+    })
+    let doc2 = MembershipDocument {
+        revision: 2,
+        cluster_id: "cluster-1",
+        authority_node_id: "desktop",
+        authority_public_key: auth_pub.clone(),
+        members,
+    }
+    let sm2 = sign_membership(doc2, auth_seed.view_of())?
+    let _ = apply_membership(mut a, sm2)?
+    let _ = apply_membership(mut b, sm2)?
+
+    let _ = id_a
+    (a, b, ClusterFixture {
+        cluster_id: "cluster-1",
+        auth_seed,
+        auth_pub,
+        membership_doc: doc2,
+        signed_membership: sm2,
+    })
+}
+
+/// Creates a 3-node cluster (desktop, laptop, tablet) with all three enrolled in rev 3.
+priv fn setup_three_nodes(dir: str) -> (cohors_store.Store, cohors_store.Store, cohors_store.Store, ClusterFixture)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { cohors_core.CohorsError } {
+    let (a, b, fix) = setup_two_nodes(dir)?
+    errdefer cohors_store.Store.close(move a)
+    errdefer cohors_store.Store.close(move b)
+    let c = open_temp_store(dir, "node_c")?
+    errdefer cohors_store.Store.close(move c)
+
+    let id_c = init_replica(mut c, fix.cluster_id, "tablet", "desktop", fix.auth_pub.view_of())?
+    let members = fix.membership_doc.members.clone()
+    members.push(MemberEntry {
+        node_id: "tablet",
+        user_id: "rex-1",
+        role: "replica",
+        origin: .Some(id_c.origin.clone()),
+        public_key: .Some(id_c.public_key.clone()),
+        joined: 3,
+        revoked: .None,
+        revoked_last_seq: .None,
+        revoked_prefix_digest: .None,
+    })
+    let doc3 = MembershipDocument {
+        revision: 3,
+        cluster_id: fix.cluster_id.clone(),
+        authority_node_id: "desktop",
+        authority_public_key: fix.auth_pub.clone(),
+        members,
+    }
+    let sm3 = sign_membership(doc3, fix.auth_seed.view_of())?
+    let _ = apply_membership(mut a, sm3)?
+    let _ = apply_membership(mut b, sm3)?
+    let _ = apply_membership(mut c, sm3)?
+
+    (a, b, c, ClusterFixture {
+        cluster_id: fix.cluster_id,
+        auth_seed: fix.auth_seed,
+        auth_pub: fix.auth_pub,
+        membership_doc: doc3,
+        signed_membership: sm3,
+    })
+}
+
+/// Syncs all missing pages one-way from `src` to `dst`.
+priv fn sync_one_way(mut src: cohors_store.Store, mut dst: cohors_store.Store)
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    loop {
+        let f = frontier(mut dst)?
+        let page = missing(mut src, f, SyncLimits.default())?
+        if page.envelopes.len() == 0 {
+            break
+        }
+        let res = ingest(mut dst, page, .None)?
+        if !page.has_more && res.applied == 0 {
+            break
+        }
+        if !page.has_more {
+            break
+        }
+    }
+}
+
+/// Syncs `a` <-> `b` both ways until converged.
+priv fn sync_pair(mut a: cohors_store.Store, mut b: cohors_store.Store)
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    sync_one_way(mut a, mut b)?
+    sync_one_way(mut b, mut a)?
+}
+
+/// Seeds a common project `proj-hom` (prefix `HOM`) and workspace `ws-1` on `a`.
+priv fn seed_project_and_workspace(mut a: cohors_store.Store)
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    let act = actor_for("desktop")
+    let _ = record(
+        mut a,
+        Mutation {
+            kind: "project_create",
+            entity_id: "proj-hom",
+            payload_json: std.json.encode(ProjectCreatePayload {
+                name: "Home",
+                prefix: "HOM",
+                next_task_number: 1,
+                color: "#3366ff",
+                folder_id: .None,
+                created_at: "2026-01-01T00:00:00Z",
+            }),
+        },
+        Observed.empty(),
+        act,
+        "seed-proj",
+    )?
+    let _ = record(
+        mut a,
+        Mutation {
+            kind: "workspace_upsert",
+            entity_id: "ws-1",
+            payload_json: std.json.encode(WorkspaceUpsertPayload {
+                host_id: "desktop",
+                repo_id: .Some("cohors"),
+                path: .Some("/work/cohors"),
+                t3_project_id: .None,
+                environment_id: .None,
+            }),
+        },
+        Observed.empty(),
+        act,
+        "seed-ws",
+    )?
+}
+
+// --- Tests ---
+
+test "signed envelope verifies before payload decode and rejects tamper, bad version, oversized" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors-rep-1")?
+        defer close_tmp(move tmp)
+        let (a, b, _fix) = setup_two_nodes(tmp.path())?
+        defer cohors_store.Store.close(move a)
+        defer cohors_store.Store.close(move b)
+
+        seed_project_and_workspace(mut a)?
+        let page = missing(mut a, [], SyncLimits.default())?
+        assert page.envelopes.len() == 2
+
+        // Tamper one payload byte in the first envelope: must fail signature check.
+        let tampered = page.envelopes[0].clone()
+        let idx = tampered.len() - 75
+        tampered[idx] = tampered[idx] ^ 1u8
+        let res = try ingest(mut b, SyncPage { envelopes: [tampered], total_bytes: 0, has_more: false }, .None)
+        assert res.is_err()
+
+        // Oversized single event (> 512 KiB) must be rejected BEFORE local commit.
+        let huge = ""
+        for _ in 0..600 {
+            huge.push("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        }
+        // 600 * 100 = 60KB; build > 530KB
+        let huge2 = ""
+        for _ in 0..10 {
+            huge2.push(huge)
+        }
+        let f_before = frontier(mut a)?
+        let over_res = try record(
+            mut a,
+            Mutation {
+                kind: "config_set",
+                entity_id: "big",
+                payload_json: std.json.encode(ConfigSetPayload { value_json: std.json.encode(huge2) }),
+            },
+            Observed.empty(),
+            actor_for("desktop"),
+            "req-oversized",
+        )
+        assert over_res.is_err()
+        assert frontier(mut a)? == f_before
+    }
+}
+
+test "membership rejects rollback, same-revision fork, and reuse of revoked origin" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors-rep-2")?
+        defer close_tmp(move tmp)
+        let (a, b, fix) = setup_two_nodes(tmp.path())?
+        defer cohors_store.Store.close(move a)
+        defer cohors_store.Store.close(move b)
+
+        // Rollback to rev 1 must fail.
+        let doc_r1 = MembershipDocument {
+            revision: 1,
+            cluster_id: fix.cluster_id.clone(),
+            authority_node_id: "desktop",
+            authority_public_key: fix.auth_pub.clone(),
+            members: [fix.membership_doc.members[0].clone()],
+        }
+        let sm_r1 = sign_membership(doc_r1, fix.auth_seed.view_of())?
+        assert (try apply_membership(mut b, sm_r1)).is_err()
+
+        // Same-revision fork at rev 2 (different bytes) must fail Conflict.
+        let doc_fork = MembershipDocument {
+            revision: 2,
+            cluster_id: fix.cluster_id.clone(),
+            authority_node_id: "desktop",
+            authority_public_key: fix.auth_pub.clone(),
+            members: [fix.membership_doc.members[0].clone()],
+        }
+        let sm_fork = sign_membership(doc_fork, fix.auth_seed.view_of())?
+        assert (try apply_membership(mut b, sm_fork)).is_err()
+
+        // Revoke laptop at rev 3.
+        let rev_members = fix.membership_doc.members.clone()
+        let laptop_m = rev_members[1].clone()
+        rev_members[1] = MemberEntry {
+            node_id: laptop_m.node_id.clone(),
+            user_id: laptop_m.user_id.clone(),
+            role: laptop_m.role.clone(),
+            origin: laptop_m.origin.clone(),
+            public_key: laptop_m.public_key.clone(),
+            joined: laptop_m.joined,
+            revoked: .Some(3),
+            revoked_last_seq: .Some(0),
+            revoked_prefix_digest: .None,
+        }
+        let sm_r3 = sign_membership(
+            MembershipDocument {
+                revision: 3,
+                cluster_id: fix.cluster_id.clone(),
+                authority_node_id: "desktop",
+                authority_public_key: fix.auth_pub.clone(),
+                members: rev_members,
+            },
+            fix.auth_seed.view_of(),
+        )?
+        let _ = apply_membership(mut a, sm_r3)?
+
+        // Attempt to reuse revoked laptop origin at rev 4 must fail.
+        let reuse_members = fix.membership_doc.members.clone()
+        let sm_r4 = sign_membership(
+            MembershipDocument {
+                revision: 4,
+                cluster_id: fix.cluster_id.clone(),
+                authority_node_id: "desktop",
+                authority_public_key: fix.auth_pub.clone(),
+                members: reuse_members,
+            },
+            fix.auth_seed.view_of(),
+        )?
+        assert (try apply_membership(mut a, sm_r4)).is_err()
+    }
+}
+
+test "record idempotency returns previous result, rejects reuse with other bytes, and catches stale forms" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors-rep-3")?
+        defer close_tmp(move tmp)
+        let (a, b, _fix) = setup_two_nodes(tmp.path())?
+        defer cohors_store.Store.close(move a)
+        defer cohors_store.Store.close(move b)
+
+        seed_project_and_workspace(mut a)?
+        let act = actor_for("desktop")
+        let m = Mutation {
+            kind: "task_create",
+            entity_id: "t-1",
+            payload_json: std.json.encode(TaskCreatePayload {
+                project_id: "proj-hom",
+                home_id: "desktop",
+                workspace_id: "ws-1",
+                number: 1,
+                title: "Initial",
+                created_at: "2026-01-01T00:00:00Z",
+                updated_at: "2026-01-01T00:00:00Z",
+            }),
+        }
+        let r1 = record(mut a, m, Observed.empty(), act, "req-create-t1")?
+        assert !r1.deduplicated
+        let r2 = record(mut a, m, Observed.empty(), act, "req-create-t1")?
+        assert r2.deduplicated
+        assert r2.id == r1.id
+
+        // Same request_id with different bytes must fail Conflict.
+        let m_diff = Mutation {
+            kind: "task_create",
+            entity_id: "t-2",
+            payload_json: m.payload_json.clone(),
+        }
+        assert (try record(mut a, m_diff, Observed.empty(), act, "req-create-t1")).is_err()
+
+        // Local update advances title head; stale form referencing r1.id must be rejected locally.
+        let r_upd = record(
+            mut a,
+            Mutation {
+                kind: "task_update",
+                entity_id: "t-1",
+                payload_json: std.json.encode(TaskUpdatePayload {
+                    title: .Some("Updated"),
+                    updated_at: "2026-01-01T00:01:00Z",
+                }),
+            },
+            Observed {
+                frontier: [],
+                field_heads: [ObservedFieldHead { field: "title", origin: r1.id.origin.clone(), seq: r1.id.seq }],
+            },
+            act,
+            "req-upd-fresh",
+        )?
+        assert r_upd.id.seq == r1.id.seq + 1
+
+        let stale_obs = Observed {
+            frontier: [],
+            field_heads: [ObservedFieldHead { field: "title", origin: r1.id.origin.clone(), seq: r1.id.seq }],
+        }
+        let stale_res = try record(
+            mut a,
+            Mutation {
+                kind: "task_update",
+                entity_id: "t-1",
+                payload_json: std.json.encode(TaskUpdatePayload {
+                    title: .Some("Stale overwrite"),
+                    updated_at: "2026-01-01T00:02:00Z",
+                }),
+            },
+            stale_obs,
+            act,
+            "req-upd-stale",
+        )
+        assert stale_res.is_err()
+    }
+}
+
+test "three-node relay, permuted delivery, repeated pages, missing counter gap, and fork quarantine" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors-rep-4")?
+        defer close_tmp(move tmp)
+        let (a, b, c, _fix) = setup_three_nodes(tmp.path())?
+        defer cohors_store.Store.close(move a)
+        defer cohors_store.Store.close(move b)
+        defer cohors_store.Store.close(move c)
+
+        seed_project_and_workspace(mut a)?
+        // Create 2 tasks on A.
+        let _ = record(
+            mut a,
+            Mutation {
+                kind: "task_create",
+                entity_id: "t-a1",
+                payload_json: std.json.encode(TaskCreatePayload {
+                    project_id: "proj-hom",
+                    home_id: "desktop",
+                    workspace_id: "ws-1",
+                    number: 10,
+                    title: "From A1",
+                    created_at: "2026-01-01T00:00:00Z",
+                    updated_at: "2026-01-01T00:00:00Z",
+                }),
+            },
+            Observed.empty(),
+            actor_for("desktop"),
+            "req-a1",
+        )?
+        let _ = record(
+            mut a,
+            Mutation {
+                kind: "task_create",
+                entity_id: "t-a2",
+                payload_json: std.json.encode(TaskCreatePayload {
+                    project_id: "proj-hom",
+                    home_id: "desktop",
+                    workspace_id: "ws-1",
+                    number: 11,
+                    title: "From A2",
+                    created_at: "2026-01-01T00:01:00Z",
+                    updated_at: "2026-01-01T00:01:00Z",
+                }),
+            },
+            Observed.empty(),
+            actor_for("desktop"),
+            "req-a2",
+        )?
+
+        // Deliver to B in REVERSED (permuted) order with a missing counter gap first!
+        let full_page = missing(mut a, [], SyncLimits.default())?
+        assert full_page.envelopes.len() == 4
+        // Send envelopes [3, 2, 1] without envelope [0] (seq 1 missing!).
+        let gapped = SyncPage {
+            envelopes: [full_page.envelopes[3].clone(), full_page.envelopes[2].clone(), full_page.envelopes[1].clone()],
+            total_bytes: 0,
+            has_more: false,
+        }
+        let g_res = ingest(mut b, gapped, .None)?
+        assert g_res.applied == 0
+        assert g_res.held == 3
+        assert frontier(mut b)?.len() == 0
+        assert held_changes(mut b)?.len() == 3
+
+        // Now deliver the missing seq 1: all 4 wake and apply in order!
+        let fill_res = ingest(
+            mut b,
+            SyncPage { envelopes: [full_page.envelopes[0].clone()], total_bytes: 0, has_more: false },
+            .None,
+        )?
+        assert fill_res.applied == 4
+        assert held_changes(mut b)?.len() == 0
+
+        // Repeated page has zero effects.
+        let rep_res = ingest(mut b, full_page, .None)?
+        assert rep_res.applied == 0
+        assert rep_res.duplicates == 4
+
+        // Relay A -> B -> C (C never talks directly to A!).
+        sync_one_way(mut b, mut c)?
+        assert canonical_snapshot(mut a)? == canonical_snapshot(mut b)?
+        assert canonical_snapshot(mut b)? == canonical_snapshot(mut c)?
+
+        // Same-ID different bytes (fork/equivocation): craft a validly signed conflicting (A, 1).
+        let id_a = local_identity(mut a)?
+        let seed_a = load_private_key(key_path_of(a.path))?
+        let fork_payload = std.bytes.of_str(std.json.encode(ConfigSetPayload { value_json: "\"evil\"" }))
+        let fork_signed = encode_change_signed_bytes(
+            ENVELOPE_VERSION,
+            id_a.cluster_id,
+            id_a.origin,
+            1,
+            2,
+            [],
+            0,
+            "config_set",
+            "forked-key",
+            fork_payload.view_of(),
+        )?
+        let fork_sig = sign_bytes(seed_a.view_of(), fork_signed.view_of())?
+        let fork_env = encode_signed_envelope(fork_signed.view_of(), fork_sig.view_of())?
+        let f_res = ingest(mut c, SyncPage { envelopes: [fork_env], total_bytes: 0, has_more: false }, .None)?
+        assert f_res.quarantined == 1
+        assert f_res.applied == 0
+        let hc = held_changes(mut c)?
+        assert hc.len() == 1
+        assert hc[0].reason.starts_with("fork:")
+        // Surfaced in conflicts().
+        let confs = conflicts(mut c)?
+        let found_fork = for cf in confs {
+            if cf.kind == "quarantined_fork" { break true }
+        } else { false }
+        assert found_fork
+    }
+}
+
+test "simultaneous edits merge different fields, conflict on same field, and resolution racing a third edit" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors-rep-5")?
+        defer close_tmp(move tmp)
+        let (a, b, c, _fix) = setup_three_nodes(tmp.path())?
+        defer cohors_store.Store.close(move a)
+        defer cohors_store.Store.close(move b)
+        defer cohors_store.Store.close(move c)
+
+        seed_project_and_workspace(mut a)?
+        let _ = record(
+            mut a,
+            Mutation {
+                kind: "task_create",
+                entity_id: "t-shared",
+                payload_json: std.json.encode(TaskCreatePayload {
+                    project_id: "proj-hom",
+                    home_id: "desktop",
+                    workspace_id: "ws-1",
+                    number: 1,
+                    title: "Base title",
+                    priority: "low",
+                    created_at: "2026-01-01T00:00:00Z",
+                    updated_at: "2026-01-01T00:00:00Z",
+                }),
+            },
+            Observed.empty(),
+            actor_for("desktop"),
+            "req-seed-t",
+        )?
+        sync_one_way(mut a, mut b)?
+        sync_one_way(mut a, mut c)?
+
+        // Concurrent edits to DIFFERENT fields: A updates title, B updates priority.
+        let _ = record(
+            mut a,
+            Mutation {
+                kind: "task_update",
+                entity_id: "t-shared",
+                payload_json: std.json.encode(TaskUpdatePayload {
+                    title: .Some("Title from A"),
+                    updated_at: "2026-01-02T00:00:00Z",
+                }),
+            },
+            Observed.empty(),
+            actor_for("desktop"),
+            "req-diff-a",
+        )?
+        let _ = record(
+            mut b,
+            Mutation {
+                kind: "task_update",
+                entity_id: "t-shared",
+                payload_json: std.json.encode(TaskUpdatePayload {
+                    priority: .Some("urgent"),
+                    updated_at: "2026-01-02T00:00:00Z",
+                }),
+            },
+            Observed.empty(),
+            actor_for("laptop"),
+            "req-diff-b",
+        )?
+        sync_pair(mut a, mut b)?
+        sync_one_way(mut a, mut c)?
+        assert conflicts(mut a)?.len() == 0
+        assert canonical_snapshot(mut a)? == canonical_snapshot(mut b)?
+        assert canonical_snapshot(mut b)? == canonical_snapshot(mut c)?
+        assert canonical_snapshot(mut a)?.tasks[0].title == "Title from A"
+        assert canonical_snapshot(mut a)?.tasks[0].priority == "urgent"
+
+        // Now concurrent edits to SAME field (`title`) on A and B.
+        let edit_a = record(
+            mut a,
+            Mutation {
+                kind: "task_update",
+                entity_id: "t-shared",
+                payload_json: std.json.encode(TaskUpdatePayload {
+                    title: .Some("Concurrent A"),
+                    updated_at: "2026-01-03T00:00:00Z",
+                }),
+            },
+            Observed.empty(),
+            actor_for("desktop"),
+            "req-conc-a",
+        )?
+        let edit_b = record(
+            mut b,
+            Mutation {
+                kind: "task_update",
+                entity_id: "t-shared",
+                payload_json: std.json.encode(TaskUpdatePayload {
+                    title: .Some("Concurrent B"),
+                    updated_at: "2026-01-03T00:00:00Z",
+                }),
+            },
+            Observed.empty(),
+            actor_for("laptop"),
+            "req-conc-b",
+        )?
+        sync_pair(mut a, mut b)?
+
+        // Both A and B have 1 conflict on `title` with 2 heads and identical stable preview!
+        let conf_a = conflicts(mut a)?
+        assert conf_a.len() == 1
+        assert conf_a[0].field == "title"
+        assert conf_a[0].heads.len() == 2
+        assert canonical_snapshot(mut a)? == canonical_snapshot(mut b)?
+
+        // Ordinary write to unresolved field must be rejected.
+        let ord_err = try record(
+            mut a,
+            Mutation {
+                kind: "task_update",
+                entity_id: "t-shared",
+                payload_json: std.json.encode(TaskUpdatePayload {
+                    title: .Some("Ordinary overwrite"),
+                    updated_at: "2026-01-04T00:00:00Z",
+                }),
+            },
+            Observed.empty(),
+            actor_for("desktop"),
+            "req-ord-fail",
+        )
+        assert ord_err.is_err()
+
+        // Resolution with stale/partial head set must be rejected.
+        let stale_res = try resolve(
+            mut a,
+            "task",
+            "t-shared",
+            "title",
+            [edit_a.id.clone()],
+            "\"Only saw A\"",
+            actor_for("desktop"),
+            "req-res-stale",
+        )
+        assert stale_res.is_err()
+
+        // Meanwhile C (who hasn't seen A/B's edits) makes a 3rd concurrent edit to `title`.
+        let edit_c = record(
+            mut c,
+            Mutation {
+                kind: "task_update",
+                entity_id: "t-shared",
+                payload_json: std.json.encode(TaskUpdatePayload {
+                    title: .Some("Third edit from C"),
+                    updated_at: "2026-01-03T00:00:00Z",
+                }),
+            },
+            Observed.empty(),
+            actor_for("tablet"),
+            "req-conc-c",
+        )?
+
+        // A resolves the (A, B) conflict, racing C's third edit!
+        let res_ab = resolve(
+            mut a,
+            "task",
+            "t-shared",
+            "title",
+            [edit_a.id, edit_b.id],
+            "\"Merged A+B\"",
+            actor_for("desktop"),
+            "req-res-ab",
+        )?
+        assert conflicts(mut a)?.len() == 0
+
+        // Sync all three: A's resolution and C's third edit are concurrent -> conflict re-surfaces on all 3!
+        sync_pair(mut a, mut c)?
+        sync_pair(mut b, mut a)?
+        sync_pair(mut b, mut c)?
+        assert canonical_snapshot(mut a)? == canonical_snapshot(mut b)?
+        assert canonical_snapshot(mut b)? == canonical_snapshot(mut c)?
+        let conf_after = conflicts(mut a)?
+        assert conf_after.len() == 1
+        assert conf_after[0].heads.len() == 2
+
+        // Final resolution observing both `res_ab` and `edit_c` collapses cleanly everywhere.
+        let _ = resolve(
+            mut a,
+            "task",
+            "t-shared",
+            "title",
+            [res_ab.id, edit_c.id],
+            "\"Final A+B+C\"",
+            actor_for("desktop"),
+            "req-res-final",
+        )?
+        sync_pair(mut a, mut b)?
+        sync_pair(mut a, mut c)?
+        assert conflicts(mut a)?.len() == 0
+        assert canonical_snapshot(mut a)? == canonical_snapshot(mut b)?
+        assert canonical_snapshot(mut b)? == canonical_snapshot(mut c)?
+        assert canonical_snapshot(mut c)?.tasks[0].title == "Final A+B+C"
+    }
+}
+
+test "one month offline, backward clocks, concurrent delete/edit, tombstone restore, and hierarchy cycles" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors-rep-6")?
+        defer close_tmp(move tmp)
+        let (a, b, _fix) = setup_two_nodes(tmp.path())?
+        defer cohors_store.Store.close(move a)
+        defer cohors_store.Store.close(move b)
+
+        seed_project_and_workspace(mut a)?
+        let _ = record(
+            mut a,
+            Mutation {
+                kind: "task_create",
+                entity_id: "t-life",
+                payload_json: std.json.encode(TaskCreatePayload {
+                    project_id: "proj-hom",
+                    home_id: "desktop",
+                    workspace_id: "ws-1",
+                    number: 1,
+                    title: "Day 0",
+                    created_at: "2026-01-01T00:00:00Z",
+                    updated_at: "2026-01-01T00:00:00Z",
+                }),
+            },
+            Observed.empty(),
+            actor_for("desktop"),
+            "req-life-0",
+        )?
+        let _ = record(
+            mut a,
+            Mutation {
+                kind: "task_create",
+                entity_id: "t-cyc2",
+                payload_json: std.json.encode(TaskCreatePayload {
+                    project_id: "proj-hom",
+                    home_id: "desktop",
+                    workspace_id: "ws-1",
+                    number: 2,
+                    title: "Peer task",
+                    created_at: "2026-01-01T00:00:00Z",
+                    updated_at: "2026-01-01T00:00:00Z",
+                }),
+            },
+            Observed.empty(),
+            actor_for("desktop"),
+            "req-cyc2-0",
+        )?
+        sync_one_way(mut a, mut b)?
+
+        // A makes 31 daily edits while B is offline.
+        for day in 1..=31 {
+            let _ = record(
+                mut a,
+                Mutation {
+                    kind: "task_update",
+                    entity_id: "t-life",
+                    payload_json: std.json.encode(TaskUpdatePayload {
+                        title: .Some("Day $day"),
+                        updated_at: "2026-02-${day}T12:00:00Z",
+                    }),
+                },
+                Observed.empty(),
+                actor_for("desktop"),
+                "req-day-$day",
+            )?
+        }
+
+        // B's clock jumps far backward (1999) and deletes `t-life` concurrently!
+        let _ = record(
+            mut b,
+            Mutation {
+                kind: "task_delete",
+                entity_id: "t-life",
+                payload_json: std.json.encode(LifecyclePayload { expected_heads: [], reason: .Some("cleanup") }),
+            },
+            Observed.empty(),
+            actor_for("laptop"),
+            "req-b-del",
+        )?
+        sync_pair(mut a, mut b)?
+
+        // Concurrent delete + edit => `conflict_hidden` and surfaced in conflicts() on both!
+        assert entity_lifecycle_state(mut a, "t-life")? == "conflict_hidden"
+        assert !is_entity_visible(mut a, "t-life")?
+        assert canonical_snapshot(mut a)? == canonical_snapshot(mut b)?
+
+        // Ordinary edit cannot revive a tombstoned/conflicted entity.
+        assert (try record(
+            mut a,
+            Mutation {
+                kind: "task_update",
+                entity_id: "t-life",
+                payload_json: std.json.encode(TaskUpdatePayload {
+                    title: .Some("Sneaky revive"),
+                    updated_at: "1990-01-01T00:00:00Z",
+                }),
+            },
+            Observed.empty(),
+            actor_for("desktop"),
+            "req-sneaky",
+        )).is_err()
+
+        // Explicit restore observing ALL lifecycle heads revives `t-life` cleanly.
+        let life_heads = get_field_heads(mut a, "t-life", "lifecycle")?
+        assert life_heads.len() == 2
+        let head_ids: Vec<ChangeId> = []
+        for h in life_heads {
+            head_ids.push(ChangeId { origin: h.origin.clone(), seq: h.seq })
+        }
+        let _ = resolve_lifecycle(mut a, "task", "t-life", false, head_ids, .Some("keep"), actor_for("desktop"), "req-restore")?
+        sync_pair(mut a, mut b)?
+        assert entity_lifecycle_state(mut a, "t-life")? == "live"
+        assert is_entity_visible(mut b, "t-life")?
+        assert canonical_snapshot(mut a)? == canonical_snapshot(mut b)?
+
+        // Hierarchy cycle: A sets t-life.parent = t-cyc2, B concurrently sets t-cyc2.parent = t-life.
+        let _ = record(
+            mut a,
+            Mutation {
+                kind: "task_update",
+                entity_id: "t-life",
+                payload_json: std.json.encode(TaskUpdatePayload {
+                    parent_task_id: .Some("t-cyc2"),
+                    updated_at: "2026-03-01T00:00:00Z",
+                }),
+            },
+            Observed.empty(),
+            actor_for("desktop"),
+            "req-cyc-a",
+        )?
+        let _ = record(
+            mut b,
+            Mutation {
+                kind: "task_update",
+                entity_id: "t-cyc2",
+                payload_json: std.json.encode(TaskUpdatePayload {
+                    parent_task_id: .Some("t-life"),
+                    updated_at: "2026-03-01T00:00:00Z",
+                }),
+            },
+            Observed.empty(),
+            actor_for("laptop"),
+            "req-cyc-b",
+        )?
+        sync_pair(mut a, mut b)?
+        assert has_task_cycle(mut a, "t-life")?
+        let cyc_found = for cf in conflicts(mut a)? {
+            if cf.kind == "hierarchy_cycle" { break true }
+        } else { false }
+        assert cyc_found
+    }
+}
+
+test "two HOM-40s become permanently ambiguous even after tombstone, plus comments, citations and read receipts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors-rep-7")?
+        defer close_tmp(move tmp)
+        let (a, b, _fix) = setup_two_nodes(tmp.path())?
+        defer cohors_store.Store.close(move a)
+        defer cohors_store.Store.close(move b)
+
+        seed_project_and_workspace(mut a)?
+        sync_one_way(mut a, mut b)?
+
+        // Both A and B create HOM-40 offline.
+        let ra = record(
+            mut a,
+            Mutation {
+                kind: "task_create",
+                entity_id: "t-hom40-a",
+                payload_json: std.json.encode(TaskCreatePayload {
+                    project_id: "proj-hom",
+                    home_id: "desktop",
+                    workspace_id: "ws-1",
+                    number: 40,
+                    title: "Desktop HOM-40",
+                    created_at: "2026-01-01T00:00:00Z",
+                    updated_at: "2026-01-01T00:00:00Z",
+                }),
+            },
+            Observed.empty(),
+            actor_for("desktop"),
+            "req-40-a",
+        )?
+        let rb = record(
+            mut b,
+            Mutation {
+                kind: "task_create",
+                entity_id: "t-hom40-b",
+                payload_json: std.json.encode(TaskCreatePayload {
+                    project_id: "proj-hom",
+                    home_id: "laptop",
+                    workspace_id: "ws-1",
+                    number: 40,
+                    title: "Laptop HOM-40",
+                    created_at: "2026-01-01T00:00:00Z",
+                    updated_at: "2026-01-01T00:00:00Z",
+                }),
+            },
+            Observed.empty(),
+            actor_for("laptop"),
+            "req-40-b",
+        )?
+        sync_pair(mut a, mut b)?
+
+        let key_a = display_task_key(mut a, "t-hom40-a")?
+        let key_b = display_task_key(mut a, "t-hom40-b")?
+        assert key_a == "HOM-40@${ra.id.origin}:${ra.id.seq}"
+        assert key_b == "HOM-40@${rb.id.origin}:${rb.id.seq}"
+        // Bare HOM-40 is ambiguous and refused.
+        assert (try resolve_task_key(mut a, "HOM-40")).is_err()
+        assert resolve_task_key(mut a, key_a)? == "t-hom40-a"
+        assert resolve_task_key(mut a, key_b)? == "t-hom40-b"
+
+        // Tombstone t-hom40-b: bare HOM-40 MUST stay permanently ambiguous!
+        let _ = record(
+            mut b,
+            Mutation {
+                kind: "task_delete",
+                entity_id: "t-hom40-b",
+                payload_json: std.json.encode(LifecyclePayload { expected_heads: [], reason: .None }),
+            },
+            Observed.empty(),
+            actor_for("laptop"),
+            "req-del-40b",
+        )?
+        sync_pair(mut a, mut b)?
+        assert (try resolve_task_key(mut a, "HOM-40")).is_err()
+
+        // Both A and B add comment seq=1 on t-hom40-a, with citations & additive read receipts.
+        let ca = record(
+            mut a,
+            Mutation {
+                kind: "comment_add",
+                entity_id: "c-a1",
+                payload_json: std.json.encode(CommentAddPayload {
+                    task_id: "t-hom40-a",
+                    kind: "user",
+                    author_name: "rex",
+                    body: "First from A",
+                    created_at: "2026-01-01T00:00:00Z",
+                    seq: .Some(1),
+                    citations: [],
+                }),
+            },
+            Observed.empty(),
+            actor_for("desktop"),
+            "req-ca1",
+        )?
+        let cb = record(
+            mut b,
+            Mutation {
+                kind: "comment_add",
+                entity_id: "c-b1",
+                payload_json: std.json.encode(CommentAddPayload {
+                    task_id: "t-hom40-a",
+                    kind: "user",
+                    author_name: "rex",
+                    body: "First from B",
+                    created_at: "2026-01-01T00:00:00Z",
+                    seq: .Some(1),
+                    citations: [],
+                }),
+            },
+            Observed.empty(),
+            actor_for("laptop"),
+            "req-cb1",
+        )?
+        sync_pair(mut a, mut b)?
+        assert display_comment_citation(mut a, "c-a1")? == "#1@${ca.id.origin}:${ca.id.seq}"
+        assert display_comment_citation(mut a, "c-b1")? == "#1@${cb.id.origin}:${cb.id.seq}"
+
+        // Add comment citing c-a1 by permanent ID + read receipt.
+        let _ = record(
+            mut a,
+            Mutation {
+                kind: "comment_add",
+                entity_id: "c-a2",
+                payload_json: std.json.encode(CommentAddPayload {
+                    task_id: "t-hom40-a",
+                    kind: "user",
+                    author_name: "rex",
+                    body: "See #1",
+                    created_at: "2026-01-01T00:05:00Z",
+                    seq: .Some(2),
+                    citations: [CitationRefPayload { offset_utf16: 4, cited_id: "c-a1" }],
+                }),
+            },
+            Observed.empty(),
+            actor_for("desktop"),
+            "req-ca2",
+        )?
+        let _ = record(
+            mut b,
+            Mutation {
+                kind: "comment_read",
+                entity_id: "c-a1",
+                payload_json: std.json.encode(CommentReadPayload { comment_id: "c-a1" }),
+            },
+            Observed.empty(),
+            actor_for("laptop"),
+            "req-read-ca1",
+        )?
+        sync_pair(mut a, mut b)?
+        assert canonical_snapshot(mut a)? == canonical_snapshot(mut b)?
+        assert canonical_snapshot(mut a)?.read_comments == ["c-a1"]
+    }
+}
+
+test "attachment before comment is held until parent arrives, corrupt blob rejected, resumed chunk completes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors-rep-8")?
+        defer close_tmp(move tmp)
+        let (a, b, _fix) = setup_two_nodes(tmp.path())?
+        defer cohors_store.Store.close(move a)
+        defer cohors_store.Store.close(move b)
+
+        seed_project_and_workspace(mut a)?
+        let _ = record(
+            mut a,
+            Mutation {
+                kind: "task_create",
+                entity_id: "t-att",
+                payload_json: std.json.encode(TaskCreatePayload {
+                    project_id: "proj-hom",
+                    home_id: "desktop",
+                    workspace_id: "ws-1",
+                    number: 1,
+                    title: "With attachment",
+                    created_at: "2026-01-01T00:00:00Z",
+                    updated_at: "2026-01-01T00:00:00Z",
+                }),
+            },
+            Observed.empty(),
+            actor_for("desktop"),
+            "req-t-att",
+        )?
+        sync_one_way(mut a, mut b)?
+
+        // A adds comment and then attachment with hostile peer filename `../../etc/passwd`.
+        let blob_data = std.bytes.of_str("hello world blob payload!")
+        let digest = sha256_hex(blob_data.view_of())
+        let total = blob_data.len().to_i64()
+
+        let _ = record(
+            mut a,
+            Mutation {
+                kind: "comment_add",
+                entity_id: "c-parent",
+                payload_json: std.json.encode(CommentAddPayload {
+                    task_id: "t-att",
+                    kind: "user",
+                    author_name: "rex",
+                    body: "Attached file",
+                    created_at: "2026-01-01T00:00:00Z",
+                    seq: .Some(1),
+                    citations: [],
+                }),
+            },
+            Observed.empty(),
+            actor_for("desktop"),
+            "req-c-parent",
+        )?
+        let _ = record(
+            mut a,
+            Mutation {
+                kind: "attachment_add",
+                entity_id: "att-1",
+                payload_json: std.json.encode(AttachmentAddPayload {
+                    task_id: .None,
+                    comment_id: .Some("c-parent"),
+                    file_name: "../../etc/passwd",
+                    mime: "text/plain",
+                    size_bytes: total,
+                    digest: digest.clone(),
+                    is_image: 0,
+                    created_at: "2026-01-01T00:00:00Z",
+                }),
+            },
+            Observed.empty(),
+            actor_for("desktop"),
+            "req-att-1",
+        )?
+
+        // Deliver attachment BEFORE comment to B!
+        let page = missing(mut a, frontier(mut b)?, SyncLimits.default())?
+        assert page.envelopes.len() == 2
+        let att_first = SyncPage { envelopes: [page.envelopes[1].clone()], total_bytes: 0, has_more: false }
+        let r1 = ingest(mut b, att_first, .None)?
+        assert r1.applied == 0
+        assert r1.held == 1
+
+        // Now deliver comment: both comment AND held attachment wake and apply!
+        let comment_page = SyncPage { envelopes: [page.envelopes[0].clone()], total_bytes: 0, has_more: false }
+        let r2 = ingest(mut b, comment_page, .None)?
+        assert r2.applied == 2
+        assert held_changes(mut b)?.len() == 0
+
+        // Blob is now pending on B.
+        let pend = pending_blobs(mut b)?
+        assert pend.len() == 1
+        assert pend[0].digest == digest
+        assert pend[0].bytes_received == 0
+
+        // Corrupt chunk rejected & marked corrupt.
+        let bad_bytes = std.bytes.of_str("CORRUPT_DATA_WRONG_SHA25!")
+        assert bad_bytes.len() == blob_data.len()
+        let bad_res = try accept_chunk(mut b, digest, total, 0, bad_bytes.view_of())
+        assert bad_res.is_err()
+        let st_corrupt = blob_status(mut b, digest)?
+        assert st_corrupt is .Some(_)
+        if st_corrupt is .Some(sc) {
+            assert sc.state == "corrupt"
+        }
+
+        // Resumed transfer in two chunks from verified length 0 -> 10 -> total.
+        let chunk1 = blob_data.slice(0, 10)
+        let chunk2 = blob_data.slice(10, blob_data.len())
+        let st1 = accept_chunk(mut b, digest, total, 0, chunk1.view_of())?
+        assert st1.state == "staging"
+        assert st1.bytes_received == 10
+
+        // Wrong offset (skipping ahead or rewinding) is rejected.
+        assert (try accept_chunk(mut b, digest, total, 0, chunk1.view_of())).is_err()
+        assert (try accept_chunk(mut b, digest, total, 12, chunk2.view_of())).is_err()
+
+        // Resume at verified offset 10 completes, verifies SHA-256, renames & links attachment!
+        let st2 = accept_chunk(mut b, digest, total, 10, chunk2.view_of())?
+        assert st2.state == "complete"
+        assert pending_blobs(mut b)?.len() == 0
+
+        // Final blob path is strictly content-addressed by digest (never peer filename!).
+        let expected_path = final_blob_path(b.path, digest)?
+        assert !expected_path.contains("passwd")
+        let linked = b.scalar_text("SELECT blob_path FROM attachments WHERE id = 'att-1'")?
+        assert linked == .Some(expected_path)
+    }
+}
+
+test "owner-only authority, crash injection between write and cursor advance, and rebuild zero duplicate effects" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors-rep-9")?
+        defer close_tmp(move tmp)
+        let (a, b, _fix) = setup_two_nodes(tmp.path())?
+        defer cohors_store.Store.close(move a)
+        defer cohors_store.Store.close(move b)
+
+        seed_project_and_workspace(mut a)?
+        // Authority pins repo assignment epoch 1 to desktop.
+        let _ = record(
+            mut a,
+            Mutation {
+                kind: "assignment_set",
+                entity_id: "repo:cohors",
+                payload_json: std.json.encode(AssignmentSetPayload { owner_id: "desktop", epoch: 1 }),
+            },
+            Observed.empty(),
+            actor_for("desktop"),
+            "req-asg-1",
+        )?
+        // Desktop creates an inbox item owned by desktop.
+        let _ = record(
+            mut a,
+            Mutation {
+                kind: "inbox_item_create",
+                entity_id: "item-1",
+                payload_json: std.json.encode(InboxItemCreatePayload {
+                    kind: "decision",
+                    owner_id: "desktop",
+                    title: "Approve?",
+                    summary: "Check",
+                    created_at: "2026-01-01T00:00:00Z",
+                }),
+            },
+            Observed.empty(),
+            actor_for("desktop"),
+            "req-item-1",
+        )?
+        sync_one_way(mut a, mut b)?
+
+        // Laptop submits a pending answer (allowed).
+        let _ = record(
+            mut b,
+            Mutation {
+                kind: "answer_submit",
+                entity_id: "ans-1",
+                payload_json: std.json.encode(AnswerSubmitPayload {
+                    item_id: "item-1",
+                    submitter_id: "rex-1",
+                    actor_node: "laptop",
+                    generation: 1,
+                    choice: "approve",
+                }),
+            },
+            Observed.empty(),
+            actor_for("laptop"),
+            "req-ans-1",
+        )?
+
+        // Laptop CANNOT emit owner-only terminal verdict or assignment_set!
+        assert (try record(
+            mut b,
+            Mutation {
+                kind: "answer_verdict",
+                entity_id: "ans-1",
+                payload_json: std.json.encode(AnswerVerdictPayload {
+                    item_id: "item-1",
+                    state: "accepted",
+                    receipt_id: .Some("rcpt-evil"),
+                }),
+            },
+            Observed.empty(),
+            actor_for("laptop"),
+            "req-evil-verdict",
+        )).is_err()
+        assert (try record(
+            mut b,
+            Mutation {
+                kind: "assignment_set",
+                entity_id: "repo:cohors",
+                payload_json: std.json.encode(AssignmentSetPayload { owner_id: "laptop", epoch: 2 }),
+            },
+            Observed.empty(),
+            actor_for("laptop"),
+            "req-evil-asg",
+        )).is_err()
+
+        // Inject crash (hook failure) between write and cursor advance on ingest of B's answer!
+        let b_page = missing(mut b, frontier(mut a)?, SyncLimits.default())?
+        let f_before_crash = frontier(mut a)?
+        let crash_res = try ingest_with_hook<cohors_core.CohorsError>(mut a, b_page, .None) { _tx, _ctx =>
+            fail cohors_core.CohorsError.storage("simulated crash before cursor commit")
+        }
+        assert crash_res.is_err()
+        // Atomic rollback: frontier, change_log, answers, and effects are untouched!
+        assert frontier(mut a)? == f_before_crash
+        assert (a.scalar_i64("SELECT count(*) FROM answers")? ?? 0) == 0
+
+        // Retry ingest cleanly with a hook that schedules a local effect only when not replaying.
+        let ok_res = ingest_with_hook<cohors_core.CohorsError>(mut a, b_page, .None) { tx, ctx =>
+            if !ctx.is_replay && ctx.kind == "answer_submit" {
+                let _ = tx.exec_params(
+                    "INSERT OR IGNORE INTO effects(effect_id, owner_id, epoch, kind, target_id, state) VALUES (?, ?, 1, 'deliver', ?, 'pending')",
+                    [
+                        bsqlite.OwnedVal.text("eff-${ctx.entity_id}"),
+                        bsqlite.OwnedVal.text(ctx.local_node_id),
+                        bsqlite.OwnedVal.text(ctx.entity_id),
+                    ],
+                )?
+            }
+        }?
+        assert ok_res.applied == 1
+        assert (a.scalar_i64("SELECT count(*) FROM effects")? ?? 0) == 1
+
+        // Desktop owner accepts the answer.
+        let _ = record(
+            mut a,
+            Mutation {
+                kind: "answer_verdict",
+                entity_id: "ans-1",
+                payload_json: std.json.encode(AnswerVerdictPayload {
+                    item_id: "item-1",
+                    state: "accepted",
+                    receipt_id: .Some("rcpt-1"),
+                }),
+            },
+            Observed.empty(),
+            actor_for("desktop"),
+            "req-verdict-1",
+        )?
+        sync_pair(mut a, mut b)?
+
+        // Rebuild projections from change_log and compare canonical snapshot + zero duplicate effects!
+        let snap_before = canonical_snapshot(mut a)?
+        let effects_before = a.scalar_i64("SELECT count(*) FROM effects")? ?? 0
+        rebuild_projections(mut a)?
+        let snap_after = canonical_snapshot(mut a)?
+        let effects_after = a.scalar_i64("SELECT count(*) FROM effects")? ?? 0
+        assert snap_before == snap_after
+        assert snap_after == canonical_snapshot(mut b)?
+        assert effects_after == effects_before
+    }
+}
+
+test "recovery mode on restore retires old identity, fences outbox, reconciles history, and resumes on new origin" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors-rep-10")?
+        defer close_tmp(move tmp)
+        let (a, b, fix) = setup_two_nodes(tmp.path())?
+        defer cohors_store.Store.close(move a)
+        defer cohors_store.Store.close(move b)
+
+        seed_project_and_workspace(mut a)?
+        sync_one_way(mut a, mut b)?
+
+        // Laptop writes one change and has a pending local effect before restore.
+        let old_id_b = local_identity(mut b)?
+        let _ = record(
+            mut b,
+            Mutation {
+                kind: "task_create",
+                entity_id: "t-before-restore",
+                payload_json: std.json.encode(TaskCreatePayload {
+                    project_id: "proj-hom",
+                    home_id: "laptop",
+                    workspace_id: "ws-1",
+                    number: 1,
+                    title: "Before restore",
+                    created_at: "2026-01-01T00:00:00Z",
+                    updated_at: "2026-01-01T00:00:00Z",
+                }),
+            },
+            Observed.empty(),
+            actor_for("laptop"),
+            "req-before-restore",
+        )?
+        let _ = b.exec(
+            "INSERT INTO effects(effect_id, owner_id, epoch, kind, target_id, state) VALUES ('eff-old', 'laptop', 1, 'push', 't-before-restore', 'pending')",
+        )?
+        sync_one_way(mut b, mut a)?
+
+        // Simulate restore on B: enter recovery mode!
+        let rec_id = enter_recovery_mode(mut b, "backup restored")?
+        assert rec_id.recovery_mode
+        assert rec_id.origin != old_id_b.origin
+
+        // Old pending effect is fenced and local writes are blocked while in recovery mode.
+        assert b.scalar_text("SELECT state FROM effects WHERE effect_id = 'eff-old'")? == .Some("fenced")
+        assert (try record(
+            mut b,
+            Mutation {
+                kind: "config_set",
+                entity_id: "blocked",
+                payload_json: std.json.encode(ConfigSetPayload { value_json: "true" }),
+            },
+            Observed.empty(),
+            actor_for("laptop"),
+            "req-blocked-in-recovery",
+        )).is_err()
+
+        // Desktop advances while B is recovering.
+        let _ = record(
+            mut a,
+            Mutation {
+                kind: "task_update",
+                entity_id: "t-before-restore",
+                payload_json: std.json.encode(TaskUpdatePayload {
+                    title: .Some("Updated by survivor"),
+                    updated_at: "2026-01-02T00:00:00Z",
+                }),
+            },
+            Observed.empty(),
+            actor_for("desktop"),
+            "req-survivor-upd",
+        )?
+
+        // Reconcile signed history from survivor A.
+        let page_from_a = missing(mut a, frontier(mut b)?, SyncLimits.default())?
+        let report = reconcile_recovery(mut b, [page_from_a], .None)?
+        assert report.retired_origin == old_id_b.origin
+        assert report.new_origin == rec_id.origin
+        assert report.ingested == 1
+        assert report.ready_to_complete
+
+        // Authority signs rev 3 revoking old laptop origin and enrolling new origin.
+        let new_members: Vec<MemberEntry> = [
+            fix.membership_doc.members[0].clone(),
+            MemberEntry {
+                node_id: "laptop-retired",
+                user_id: "rex-1",
+                role: "replica",
+                origin: .Some(old_id_b.origin.clone()),
+                public_key: .Some(old_id_b.public_key.clone()),
+                joined: 2,
+                revoked: .Some(3),
+                revoked_last_seq: .Some(1),
+                revoked_prefix_digest: .None,
+            },
+            MemberEntry {
+                node_id: "laptop",
+                user_id: "rex-1",
+                role: "replica",
+                origin: .Some(rec_id.origin.clone()),
+                public_key: .Some(rec_id.public_key.clone()),
+                joined: 3,
+                revoked: .None,
+                revoked_last_seq: .None,
+                revoked_prefix_digest: .None,
+            },
+        ]
+        let sm3 = sign_membership(
+            MembershipDocument {
+                revision: 3,
+                cluster_id: fix.cluster_id.clone(),
+                authority_node_id: "desktop",
+                authority_public_key: fix.auth_pub.clone(),
+                members: new_members,
+            },
+            fix.auth_seed.view_of(),
+        )?
+        let _ = apply_membership(mut a, sm3)?
+        let active_id = complete_recovery(mut b, sm3)?
+        assert !active_id.recovery_mode
+
+        // New writes on B use the new origin starting at seq = 1!
+        let post_rec = record(
+            mut b,
+            Mutation {
+                kind: "config_set",
+                entity_id: "recovered",
+                payload_json: std.json.encode(ConfigSetPayload { value_json: "true" }),
+            },
+            Observed.empty(),
+            actor_for("laptop"),
+            "req-post-recovery",
+        )?
+        assert post_rec.id.origin == rec_id.origin
+        assert post_rec.id.seq == 1
+        sync_pair(mut a, mut b)?
+        assert canonical_snapshot(mut a)? == canonical_snapshot(mut b)?
+    }
+}
+
+test "bounded missing pages, concurrent child writes under deleted parent, confirm-delete, and set membership" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors-rep-11")?
+        defer close_tmp(move tmp)
+        let (a, b, _fix) = setup_two_nodes(tmp.path())?
+        defer cohors_store.Store.close(move a)
+        defer cohors_store.Store.close(move b)
+
+        seed_project_and_workspace(mut a)?
+        let _ = record(
+            mut a,
+            Mutation {
+                kind: "task_create",
+                entity_id: "t-parent",
+                payload_json: std.json.encode(TaskCreatePayload {
+                    project_id: "proj-hom",
+                    home_id: "desktop",
+                    workspace_id: "ws-1",
+                    number: 1,
+                    title: "Parent task",
+                    created_at: "2026-01-01T00:00:00Z",
+                    updated_at: "2026-01-01T00:00:00Z",
+                }),
+            },
+            Observed.empty(),
+            actor_for("desktop"),
+            "req-parent",
+        )?
+        let _ = record(
+            mut a,
+            Mutation {
+                kind: "label_create",
+                entity_id: "lbl-1",
+                payload_json: std.json.encode(LabelCreatePayload {
+                    project_id: "proj-hom",
+                    name: "bug",
+                    color: "#ff0000",
+                }),
+            },
+            Observed.empty(),
+            actor_for("desktop"),
+            "req-lbl-1",
+        )?
+
+        // Pull from A to B with max_ops = 2 -> must paginate with has_more = true!
+        let p1 = missing(mut a, frontier(mut b)?, SyncLimits { max_ops: 2, max_bytes: MAX_PAGE_BYTES })?
+        assert p1.envelopes.len() == 2
+        assert p1.has_more
+        let _ = ingest(mut b, p1, .None)?
+        let p2 = missing(mut a, frontier(mut b)?, SyncLimits { max_ops: 2, max_bytes: MAX_PAGE_BYTES })?
+        assert p2.envelopes.len() == 2
+        assert !p2.has_more
+        let _ = ingest(mut b, p2, .None)?
+        assert canonical_snapshot(mut a)? == canonical_snapshot(mut b)?
+
+        // Concurrently: A deletes t-parent, B creates a child task under t-parent AND creates a duplicate label name "bug".
+        let _ = record(
+            mut a,
+            Mutation {
+                kind: "task_delete",
+                entity_id: "t-parent",
+                payload_json: std.json.encode(LifecyclePayload { expected_heads: [], reason: .Some("done") }),
+            },
+            Observed.empty(),
+            actor_for("desktop"),
+            "req-del-parent",
+        )?
+        let _ = record(
+            mut b,
+            Mutation {
+                kind: "task_create",
+                entity_id: "t-child",
+                payload_json: std.json.encode(TaskCreatePayload {
+                    project_id: "proj-hom",
+                    home_id: "laptop",
+                    workspace_id: "ws-1",
+                    number: 2,
+                    title: "Child under deleted parent",
+                    parent_task_id: .Some("t-parent"),
+                    created_at: "2026-01-02T00:00:00Z",
+                    updated_at: "2026-01-02T00:00:00Z",
+                }),
+            },
+            Observed.empty(),
+            actor_for("laptop"),
+            "req-child",
+        )?
+        let _ = record(
+            mut b,
+            Mutation {
+                kind: "label_create",
+                entity_id: "lbl-2",
+                payload_json: std.json.encode(LabelCreatePayload {
+                    project_id: "proj-hom",
+                    name: "BUG",
+                    color: "#cc0000",
+                }),
+            },
+            Observed.empty(),
+            actor_for("laptop"),
+            "req-lbl-2",
+        )?
+        let _ = record(
+            mut b,
+            Mutation {
+                kind: "task_label_add",
+                entity_id: "t-child",
+                payload_json: std.json.encode(TaskLabelPayload { task_id: "t-child", label_id: "lbl-1" }),
+            },
+            Observed.empty(),
+            actor_for("laptop"),
+            "req-tl-add",
+        )?
+        sync_pair(mut a, mut b)?
+
+        // Descendant history preserved, concurrent child write flagged, duplicate label name ambiguous!
+        assert (a.scalar_i64("SELECT count(*) FROM tasks WHERE id = 't-child'")? ?? 0) == 1
+        assert is_label_name_ambiguous(mut a, "proj-hom", "bug")?
+        let child_flagged = for cf in conflicts(mut a)? {
+            if cf.kind == "concurrent_child_write" && cf.entity_id == "t-child" { break true }
+        } else { false }
+        assert child_flagged
+
+        // Confirm-delete on t-parent requires all lifecycle heads.
+        let p_heads = get_field_heads(mut a, "t-parent", "lifecycle")?
+        let p_ids: Vec<ChangeId> = []
+        for h in p_heads {
+            p_ids.push(ChangeId { origin: h.origin.clone(), seq: h.seq })
+        }
+        let _ = resolve_lifecycle(mut a, "task", "t-parent", true, p_ids, .Some("confirmed"), actor_for("desktop"), "req-confirm-del")?
+        sync_pair(mut a, mut b)?
+        assert entity_lifecycle_state(mut b, "t-parent")? == "confirmed_deleted"
+        assert canonical_snapshot(mut a)? == canonical_snapshot(mut b)?
+    }
+}

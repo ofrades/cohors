@@ -1,0 +1,1872 @@
+namespace cohors_board_web
+
+// Server-owned blood-web UI state, per-tab LiveSession registry, principal &
+// revocation enforcement, and store-backed event dispatch.
+//
+// Zero-trap discipline: never index Vec/slice with raw `[i]`; always use
+// `get_view` / `get_cloned`. Never overwrite unsent `TabDrafts` on SSE refresh.
+
+/// Maximum number of concurrent browser tab sessions held in memory.
+pub const MAX_SESSIONS: u64 = 32
+
+/// Admitted caller principal bound to a tab session, SSE stream, and forms.
+@derive(std.Json, Eq, Show)
+pub struct Principal {
+    pub node_id: str
+    pub user_id: str
+    /// `"local"` (loopback), `"replica"`, or `"web"` (enrolled phone/browser).
+    pub role: str
+    pub is_owner: bool
+}
+
+pub fn Principal.local(node_id: str, user_id: str) -> Principal {
+    Principal {
+        node_id: node_id.clone(),
+        user_id: user_id.clone(),
+        role: "local",
+        is_owner: true,
+    }
+}
+
+pub fn Principal.remote_web(node_id: str, user_id: str, is_owner: bool) -> Principal {
+    Principal {
+        node_id: node_id.clone(),
+        user_id: user_id.clone(),
+        role: "web",
+        is_owner,
+    }
+}
+
+pub fn Principal.matches(a: Principal, b: Principal) -> bool {
+    a.node_id == b.node_id && a.user_id == b.user_id && a.role == b.role && a.is_owner == b.is_owner
+}
+
+pub fn Principal.to_caller_context(p: Principal, host_id: str) -> cohors_domain.CallerContext {
+    cohors_domain.CallerContext {
+        is_owner: p.is_owner,
+        actor_node: p.node_id.clone(),
+        host_id: host_id.clone(),
+        thread_id: .None,
+    }
+}
+
+pub fn Principal.to_inbox_caller(p: Principal) -> cohors_rex_inbox.InboxCaller {
+    cohors_rex_inbox.InboxCaller {
+        node_id: p.node_id.clone(),
+        user_id: p.user_id.clone(),
+        is_owner: p.is_owner,
+        thread_id: .None,
+    }
+}
+
+/// Top-level navigation sections of the Cohors web UI.
+@derive(Copy, Eq, Show)
+pub enum ActiveTab {
+    Overview
+    Board
+    Inbox
+    Runs
+    Conflicts
+    Settings
+}
+
+pub fn ActiveTab.as_str(t: ActiveTab) -> str {
+    match t {
+        .Overview => "overview"
+        .Board => "board"
+        .Inbox => "inbox"
+        .Runs => "runs"
+        .Conflicts => "conflicts"
+        .Settings => "settings"
+    }
+}
+
+pub fn ActiveTab.label(t: ActiveTab) -> str {
+    match t {
+        .Overview => "Overview"
+        .Board => "Board"
+        .Inbox => "Rex Inbox"
+        .Runs => "Dux Runs"
+        .Conflicts => "Conflicts"
+        .Settings => "Settings"
+    }
+}
+
+pub fn ActiveTab.from_route(route: str) -> ActiveTab {
+    let r = route.trim()
+    if r == "/board" || r.starts_with("/board?") || r.starts_with("/task/") { return .Board }
+    if r == "/inbox" || r.starts_with("/inbox?") || r.starts_with("/inbox/") { return .Inbox }
+    if r == "/runs" || r.starts_with("/runs?") || r.starts_with("/runs/") { return .Runs }
+    if r == "/conflicts" || r.starts_with("/conflicts?") { return .Conflicts }
+    if r == "/settings" || r.starts_with("/settings?") { return .Settings }
+    .Overview
+}
+
+/// Visible per-peer status in the top status strip and Settings view.
+@derive(Eq, Show)
+pub struct PeerDisplay {
+    pub peer_id: str
+    pub role: str
+    /// `"online"`, `"offline"`, or `"revoked"`.
+    pub state: str
+    pub last_seen: Option<str>
+    pub unconfirmed_count: i64
+    pub error: Option<str>
+}
+
+/// Visible answer/receipt record for an inbox item (persisted in `answers`).
+@derive(Eq, Show)
+pub struct PendingAnswerDisplay {
+    pub request_id: str
+    pub item_id: str
+    pub owner_id: str
+    pub choice: str
+    pub note: Option<str>
+    /// `"pending"`, `"accepted"`, or `"refused"`.
+    pub state: str
+    pub reason: Option<str>
+}
+
+/// Attachment row paired with local blob transfer/verification state.
+@derive(Eq, Show)
+pub struct AttachmentDisplay {
+    pub row: cohors_core.AttachmentRow
+    /// `"ready"`, `"pending"`, `"missing"`, or `"error"`.
+    pub blob_state: str
+    pub bytes_received: i64
+    pub error: Option<str>
+}
+
+/// Comment row paired with qualified `#N` / `#N@origin:counter` label and unread flag.
+@derive(Eq, Show)
+pub struct CommentDisplay {
+    pub item: cohors_core.TaskComment
+    pub seq_label: str
+    pub is_unread: bool
+}
+
+/// Full open task detail drawer snapshot, keyed by permanent `task_id`.
+@derive(Eq, Show)
+pub struct TaskDetailSnapshot {
+    pub task_id: str
+    pub display_key: str
+    pub home_id: str
+    pub workspace_id: str
+    pub summary: cohors_core.TaskSummary
+    pub comments: Vec<CommentDisplay>
+    pub visible_comment_ids: Vec<str>
+    pub attachments: Vec<AttachmentDisplay>
+    pub subtasks: Vec<cohors_core.TaskSummary>
+    pub threads: Vec<cohors_core.TaskThreadRow>
+}
+
+/// Unsent form drafts preserved across `broadcast_refresh` SSE updates.
+@derive(Eq, Show)
+pub struct TabDrafts {
+    pub comment_draft: str = ""
+    pub new_task_project: str = ""
+    pub new_task_title: str = ""
+    pub new_task_priority: str = "medium"
+    pub new_task_description: str = ""
+    pub inbox_choice_drafts: Map<str, str> = Map.new()
+    pub inbox_note_drafts: Map<str, str> = Map.new()
+    pub inbox_sha_drafts: Map<str, str> = Map.new()
+    pub private_feedback_draft: str = ""
+    pub private_feedback_delivered: bool = false
+    pub config_base_ref: str = ""
+    pub config_dux_threshold: str = ""
+    pub config_praefectus_threshold: str = ""
+    pub config_refresh_secs: str = ""
+    pub config_dirty: bool = false
+    pub new_project_name: str = ""
+    pub new_project_prefix: str = ""
+}
+
+pub fn TabDrafts.empty() -> TabDrafts {
+    TabDrafts {
+        comment_draft: "",
+        new_task_project: "",
+        new_task_title: "",
+        new_task_priority: "medium",
+        new_task_description: "",
+        inbox_choice_drafts: Map.new(),
+        inbox_note_drafts: Map.new(),
+        inbox_sha_drafts: Map.new(),
+        private_feedback_draft: "",
+        private_feedback_delivered: false,
+        config_base_ref: "",
+        config_dux_threshold: "",
+        config_praefectus_threshold: "",
+        config_refresh_secs: "",
+        config_dirty: false,
+        new_project_name: "",
+        new_project_prefix: "",
+    }
+}
+
+/// Complete server-owned state for one browser tab's `web.LiveSession`.
+pub struct TabState {
+    pub sid: str
+    pub csrf_token: str
+    pub principal: Principal
+    pub serving_node_id: str
+    pub serving_origin: str
+    pub recovery_mode: bool
+    pub active_tab: ActiveTab
+    pub project_filter: str
+    pub search_query: str
+    pub selected_task_id: Option<str>
+    pub selected_comment_id: Option<str>
+    pub banner_notice: Option<str>
+    pub banner_is_error: bool
+    pub overview: cohors_domain.Overview
+    pub projects: Vec<cohors_core.ProjectRow>
+    pub tasks: Vec<cohors_core.TaskSummary>
+    pub task_hosts: Map<str, str>
+    pub unread_counts: Map<str, u64>
+    pub drawer: Option<TaskDetailSnapshot>
+    pub inbox_items: Vec<cohors_core.InboxItemRow>
+    pub inbox_answers: Map<str, Vec<PendingAnswerDisplay>>
+    pub runs: Vec<cohors_core.WorkflowRunRow>
+    pub conflicts: Vec<cohors_replica.FieldConflict>
+    pub peers: Vec<PeerDisplay>
+    pub unconfirmed_local_changes: i64
+    pub pending_blobs: Vec<cohors_replica.BlobStatus>
+    pub held_changes: Vec<cohors_replica.HeldChangeRow>
+    pub collection_gap_warning: Option<str>
+    pub clock_trusted: bool
+    pub config: cohors_domain.CohorsConfig
+    pub drafts: TabDrafts
+    pub rev: u64
+}
+
+/// Every interactive event bound inside `views.blood` (`Copy` so `web.Reconciler.binding_at` works).
+@derive(Copy, Eq, Show)
+pub enum UiMsg {
+    SelectTab { tab: ActiveTab }
+    SetProjectFilter
+    SetSearchQuery
+    OpenTask { task_idx: u64 }
+    OpenOverviewTask { group: cohors_domain.OverviewGroup, item_idx: u64 }
+    OpenSubtask { sub_idx: u64 }
+    CloseDrawer
+    JumpToComment { comment_idx: u64, ref_idx: u64 }
+    DismissBanner
+    MoveTaskStatus { task_idx: u64, status: cohors_core.TaskStatus }
+    MoveDrawerStatus { status: cohors_core.TaskStatus }
+    UpdateNewTaskProject
+    UpdateNewTaskTitle
+    UpdateNewTaskPriority
+    UpdateNewTaskDescription
+    SubmitCreateTask
+    UpdateCommentDraft
+    SubmitComment
+    UpdatePrivateFeedbackDraft
+    UpdateInboxChoice { item_idx: u64 }
+    UpdateInboxNote { item_idx: u64 }
+    UpdateInboxHeadSha { item_idx: u64 }
+    ResolveInboxFyi { item_idx: u64 }
+    ResolveInboxReply { item_idx: u64 }
+    ResolveInboxChoice { item_idx: u64, choice_idx: u64 }
+    ResolveInboxDefault { item_idx: u64, approve: bool }
+    ResolveFieldConflict { conflict_idx: u64, head_idx: u64 }
+    RestoreTombstonedTask { conflict_idx: u64 }
+    ConfirmDeleteTask { conflict_idx: u64 }
+    UpdateConfigBaseRef
+    UpdateConfigDuxThreshold
+    UpdateConfigPraefectusThreshold
+    UpdateConfigRefreshSecs
+    SubmitSaveConfig
+    UpdateNewProjectName
+    UpdateNewProjectPrefix
+    SubmitCreateProject
+}
+
+/// Result returned by `BoardUiHub.handle_event`.
+@derive(Eq, Show)
+pub struct UiActionResult {
+    /// Per-tab `(sid, event_id, b64_bwop)` diff frames for `SseHub` to push.
+    pub frames: Vec<(str, str, str)>
+    pub mutated_store: bool
+    pub resolve_outcome: Option<cohors_rex_inbox.ResolveOutcome>
+    pub notice: Option<str>
+}
+
+/// One active browser tab session.
+pub struct TabSession {
+    pub sid: str
+    pub csrf_token: str
+    pub principal: Principal
+    pub last_active_seq: u64
+    pub live: web.LiveSession<TabState, UiMsg>
+    pub last_resume_frame: str
+}
+
+/// Bounded per-tab registry of server-owned `web.LiveSession`s.
+pub struct BoardUiHub {
+    priv sessions: std.SecureMap<str, TabSession>
+    priv activity_seq: u64
+    priv revoked_nodes: Set<str>
+    priv clock_trusted: bool
+    priv collection_gap_warning: Option<str>
+    priv max_sessions: u64
+}
+
+pub fn BoardUiHub.new(sip_key: std.crypto.SipKey) -> BoardUiHub {
+    BoardUiHub {
+        sessions: std.SecureMap.with_key<str, TabSession>(sip_key),
+        activity_seq: 0u64,
+        revoked_nodes: Set.new(),
+        clock_trusted: true,
+        collection_gap_warning: .None,
+        max_sessions: MAX_SESSIONS,
+    }
+}
+
+pub fn BoardUiHub.new_random() -> BoardUiHub
+    needs { std.sys.Random }
+    fails { cohors_core.CohorsError } {
+    let sessions = std.SecureMap.new<str, TabSession>() catch { e =>
+        fail cohors_core.CohorsError.storage("failed to initialize session map: $e")
+    }
+    BoardUiHub {
+        sessions,
+        activity_seq: 0u64,
+        revoked_nodes: Set.new(),
+        clock_trusted: true,
+        collection_gap_warning: .None,
+        max_sessions: MAX_SESSIONS,
+    }
+}
+
+/// Mints an unguessable 128-bit lowercase hex session ID or CSRF nonce.
+pub fn mint_random_token() -> str
+    needs { std.sys.Random }
+    fails { cohors_core.CohorsError } {
+    let buf = try { std.sys.Random.bytes(16u64)? } catch { e =>
+        fail cohors_core.CohorsError.storage("random bytes failed: $e")
+    }
+    bytes_to_hex(buf.view_of())
+}
+
+/// Mints a new unguessable per-tab `sid` from `std.sys.Random`.
+pub fn BoardUiHub.mint_sid() -> str
+    needs { std.sys.Random }
+    fails { cohors_core.CohorsError } {
+    mint_random_token()?
+}
+
+pub fn BoardUiHub.set_clock_trusted(mut hub: BoardUiHub, trusted: bool) {
+    hub.clock_trusted = trusted
+}
+
+pub fn BoardUiHub.set_collection_gap_warning(mut hub: BoardUiHub, warning: Option<str>) {
+    hub.collection_gap_warning = warning.clone()
+}
+
+pub fn BoardUiHub.session_count(hub: BoardUiHub) -> u64 {
+    hub.sessions.len()
+}
+
+pub fn BoardUiHub.has_session(hub: BoardUiHub, sid: str) -> bool {
+    hub.sessions.contains_str(sid)
+}
+
+pub fn BoardUiHub.session_csrf(hub: BoardUiHub, sid: str) -> Option<str> {
+    if hub.sessions.get_view_str(sid) is .Some(sess) {
+        return .Some(sess.csrf_token.clone())
+    }
+    .None
+}
+
+/// Finds the live DOM event slot bound to `target` in session `sid` (for tests and inspection).
+pub fn BoardUiHub.find_slot(hub: BoardUiHub, sid: str, target: UiMsg) -> Option<u32> {
+    let .Some(sess) = hub.sessions.get_view_str(sid) else { return .None }
+    let max_slot: u32 = 4096u32
+    let slot: u32 = 0u32
+    while slot < max_slot {
+        if sess.live.rec.binding_at(slot) is .Some((msg, _k)) {
+            if msg == target {
+                return .Some(slot)
+            }
+        }
+        slot += 1u32
+    }
+    .None
+}
+
+/// Renders the current view HTML of session `sid` (without mutating state) for inspection.
+pub fn BoardUiHub.render_current_html(hub: BoardUiHub, sid: str) -> Option<str> {
+    let .Some(sess) = hub.sessions.get_view_str(sid) else { return .None }
+    let v = web.View.new<UiMsg>()
+    draw_app(sess.live.state, mut v)
+    .Some(v.render_html(.Resumable))
+}
+
+/// Verifies that `sid` exists, belongs to `principal`, is not revoked, and matches `token`.
+pub fn BoardUiHub.verify_csrf(hub: BoardUiHub, principal: Principal, sid: str, token: str) -> bool {
+    if token.is_empty() || hub.revoked_nodes.contains(principal.node_id) {
+        return false
+    }
+    if hub.sessions.get_view_str(sid) is .Some(sess) {
+        if !Principal.matches(sess.principal, principal) {
+            return false
+        }
+        return constant_time_eq_str(sess.csrf_token, token)
+    }
+    false
+}
+
+/// Immediately revokes all sessions belonging to `node_id` and returns their evicted `sid`s
+/// so the HTTP/SSE layer can close those streams.
+pub fn BoardUiHub.revoke_node(mut hub: BoardUiHub, node_id: str) -> Vec<str> {
+    hub.revoked_nodes.insert(node_id.clone())
+    let to_remove: Vec<str> = []
+    for s in hub.sessions.values_view() {
+        if s.principal.node_id == node_id {
+            to_remove.push(s.sid.clone())
+        }
+    }
+    for i in 0..to_remove.len() {
+        let .Some(sid) = to_remove.get_view(i) else { continue }
+        let _ = hub.sessions.remove(sid.clone())
+    }
+    to_remove
+}
+
+/// Renders the initial resumable SSR HTML page for `sid`, creating/replacing its
+/// bounded `LiveSession` (evicting the oldest idle session if at cap 32).
+pub fn BoardUiHub.render_initial_page(
+    mut hub: BoardUiHub,
+    mut store: cohors_store.Store,
+    principal: Principal,
+    sid: str,
+    route: str,
+) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { cohors_core.CohorsError } {
+    ensure_principal_active(hub, mut store, principal)?
+    let actual_sid = if sid.trim().is_empty() { mint_random_token()? } else { sid.clone() }
+    let csrf_token = mint_random_token()?
+    let tab = ActiveTab.from_route(route)
+    let initial_task_id = parse_route_task_id(route)
+
+    let state = load_tab_state(
+        mut store,
+        actual_sid,
+        csrf_token,
+        principal,
+        tab,
+        "",
+        "",
+        initial_task_id,
+        .None,
+        .None,
+        false,
+        TabDrafts.empty(),
+        hub.clock_trusted,
+        hub.collection_gap_warning,
+        1u64,
+    )?
+
+    let live = web.LiveSession.new<TabState, UiMsg>(move state)
+    let v = web.View.new<UiMsg>()
+    draw_app(live.state, mut v)
+    let inner = live.init_view(move v)
+    let resume_raw = live.resume_frame()
+
+    hub.activity_seq += 1u64
+    let seq = hub.activity_seq
+    evict_if_full(mut hub, actual_sid)
+    let sess = TabSession {
+        sid: actual_sid.clone(),
+        csrf_token: live.state.csrf_token.clone(),
+        principal: principal.clone(),
+        last_active_seq: seq,
+        live: move live,
+        last_resume_frame: resume_raw,
+    }
+    hub.sessions.insert(actual_sid.clone(), move sess)
+
+    render_document_shell(inner, actual_sid)
+}
+
+/// Returns `(event_id, b64_bwop)` for the initial SSE frame of `sid`, or `.None` if unknown.
+pub fn BoardUiHub.initial_resume_frame(
+    mut hub: BoardUiHub,
+    sid: str,
+) -> Option<(str, str)> {
+    let .Some(sess) = hub.sessions.get_view_str(sid) else { return .None }
+    if hub.revoked_nodes.contains(sess.principal.node_id) {
+        return .None
+    }
+    parse_sse_bwop(sess.last_resume_frame)
+}
+
+/// Principal-checked variant of `initial_resume_frame` that enforces cross-principal
+/// binding and live revocation in `members`.
+pub fn BoardUiHub.initial_resume_frame_for(
+    mut hub: BoardUiHub,
+    mut store: cohors_store.Store,
+    principal: Principal,
+    sid: str,
+) -> Option<(str, str)>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    ensure_principal_active(hub, mut store, principal)?
+    let .Some(sess) = hub.sessions.get_view_str(sid) else { return .None }
+    if !Principal.matches(sess.principal, principal) {
+        fail cohors_core.CohorsError.guard_denied("session belongs to a different principal")
+    }
+    parse_sse_bwop(sess.last_resume_frame)
+}
+
+/// Handles one live UI event from `/event?sid=...`.
+/// - Enforces principal binding & live revocation.
+/// - Applies local UI navigation or store mutations via `cohors_domain` / `cohors_rex_inbox`.
+/// - Returns affected per-tab `(sid, event_id, b64_bwop)` diff frames for `SseHub`.
+pub fn BoardUiHub.handle_event(
+    mut hub: BoardUiHub,
+    mut store: cohors_store.Store,
+    principal: Principal,
+    sid: str,
+    slot: u32,
+    kind: u8,
+    value: str,
+) -> Result<UiActionResult, cohors_core.CohorsError>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try {
+        ensure_principal_active(hub, mut store, principal)?
+        let .Some(sess) = hub.sessions.remove(sid.clone()) else {
+            fail cohors_core.CohorsError.not_found("session", sid.clone())
+        }
+        if !Principal.matches(sess.principal, principal) {
+            // Put the session back untouched for its real owner, then refuse.
+            hub.sessions.insert(sid.clone(), move sess)
+            fail cohors_core.CohorsError.guard_denied("cross-principal session reuse refused")
+        }
+        hub.activity_seq += 1u64
+        sess.last_active_seq = hub.activity_seq
+
+        let _ = kind
+        let .Some((msg, _bound_kind)) = sess.live.rec.binding_at(slot) else {
+            hub.sessions.insert(sid.clone(), move sess)
+            fail cohors_core.CohorsError.invalid_input("unknown UI event slot: $slot")
+        }
+
+        let outcome = apply_ui_msg(
+            mut store,
+            mut sess.live.state,
+            principal,
+            move msg,
+            value,
+            hub.clock_trusted,
+            hub.collection_gap_warning,
+        )
+
+        match outcome {
+            .Err(err) => {
+                // Re-insert session and surface the error as a banner if appropriate,
+                // while returning Err to the caller so HTTP / tests see the exact CohorsError.
+                sess.live.state.banner_notice = .Some(err.text())
+                sess.live.state.banner_is_error = true
+                sess.live.state.rev += 1u64
+                let next_v = web.View.new<UiMsg>()
+                draw_app(sess.live.state, mut next_v)
+                let _ = sess.live.commit(move next_v)
+                hub.sessions.insert(sid.clone(), move sess)
+                return .Err(err)
+            }
+            .Ok(applied) => {
+                sess.live.state.rev += 1u64
+                let next_v = web.View.new<UiMsg>()
+                draw_app(sess.live.state, mut next_v)
+                let raw_frame = sess.live.commit(move next_v)
+                let frames: Vec<(str, str, str)> = []
+                if parse_sse_bwop(raw_frame) is .Some((ev_id, b64)) {
+                    frames.push((sid.clone(), ev_id, b64))
+                }
+                hub.sessions.insert(sid.clone(), move sess)
+
+                // If the store mutated, refresh every OTHER active tab too.
+                if applied.mutated_store {
+                    let other_frames = refresh_sessions(mut hub, mut store, .Some(sid.clone()))?
+                    for i in 0..other_frames.len() {
+                        let .Some(f) = other_frames.get_cloned(i) else { continue }
+                        frames.push(f)
+                    }
+                }
+                return .Ok(UiActionResult {
+                    frames,
+                    mutated_store: applied.mutated_store,
+                    resolve_outcome: applied.resolve_outcome,
+                    notice: applied.notice,
+                })
+            }
+        }
+    } catch { e =>
+        .Err(e)
+    }
+}
+
+/// Recomputes every active tab's state from `store` (preserving unsent drafts!),
+/// evicts any sessions whose principal was revoked in `members`, and emits
+/// minimal `(sid, event_id, b64_bwop)` diff frames for all remaining sessions.
+pub fn BoardUiHub.broadcast_refresh(
+    mut hub: BoardUiHub,
+    mut store: cohors_store.Store,
+) -> Vec<(str, str, str)>
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    refresh_sessions(mut hub, mut store, .None)?
+}
+
+// --- Internal helpers ---
+
+priv struct AppliedMsg {
+    mutated_store: bool
+    resolve_outcome: Option<cohors_rex_inbox.ResolveOutcome>
+    notice: Option<str>
+}
+
+priv fn evict_if_full(mut hub: BoardUiHub, incoming_sid: str) {
+    if hub.sessions.contains_str(incoming_sid) {
+        return
+    }
+    while hub.sessions.len() >= hub.max_sessions {
+        let oldest_sid: Option<str> = .None
+        let oldest_seq: u64 = std.u64.MAX
+        for s in hub.sessions.values_view() {
+            if s.last_active_seq < oldest_seq {
+                oldest_seq = s.last_active_seq
+                oldest_sid = .Some(s.sid.clone())
+            }
+        }
+        if oldest_sid is .Some(evict) {
+            let _ = hub.sessions.remove(evict)
+        } else {
+            break
+        }
+    }
+}
+
+priv fn ensure_principal_active(
+    hub: BoardUiHub,
+    mut store: cohors_store.Store,
+    principal: Principal,
+) needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    if hub.revoked_nodes.contains(principal.node_id) {
+        fail cohors_core.CohorsError.guard_denied("principal ${principal.node_id} has been revoked")
+    }
+    let rows = store.query_params(
+        "SELECT user_id, role, revoked FROM members WHERE node_id = ?",
+        [bsqlite.OwnedVal.text(principal.node_id)],
+    )?
+    if rows.len() > 0 {
+        let uid = col_str(rows, 0, 0)
+        let revoked = col_opt_i64(rows, 0, 2)
+        if revoked is .Some(_) {
+            fail cohors_core.CohorsError.guard_denied("principal ${principal.node_id} is revoked")
+        }
+        if uid != principal.user_id {
+            fail cohors_core.CohorsError.guard_denied("principal user_id mismatch for ${principal.node_id}")
+        }
+        return ()
+    }
+    if principal.role != "local" {
+        let any_members = store.scalar_i64("SELECT count(*) FROM members")? ?? 0
+        if any_members > 0 {
+            fail cohors_core.CohorsError.guard_denied("unlisted principal ${principal.node_id} denied")
+        }
+    }
+}
+
+priv fn is_session_revoked_in_store(
+    hub: BoardUiHub,
+    mut store: cohors_store.Store,
+    principal: Principal,
+) -> bool needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    if hub.revoked_nodes.contains(principal.node_id) {
+        return true
+    }
+    let rows = store.query_params(
+        "SELECT revoked FROM members WHERE node_id = ?",
+        [bsqlite.OwnedVal.text(principal.node_id)],
+    )?
+    if rows.len() > 0 && col_opt_i64(rows, 0, 0) is .Some(_) {
+        return true
+    }
+    false
+}
+
+priv fn refresh_sessions(
+    mut hub: BoardUiHub,
+    mut store: cohors_store.Store,
+    skip_sid: Option<str>,
+) -> Vec<(str, str, str)>
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    let sids = hub.sessions.keys()
+    let frames: Vec<(str, str, str)> = []
+    for i in 0..sids.len() {
+        let .Some(sid) = sids.get_cloned(i) else { continue }
+        if skip_sid is .Some(skip) {
+            if sid == skip { continue }
+        }
+        let .Some(sess) = hub.sessions.remove(sid.clone()) else { continue }
+        if is_session_revoked_in_store(hub, mut store, sess.principal)? {
+            // Drop revoked session permanently during refresh.
+            continue
+        }
+        let refreshed = load_tab_state(
+            mut store,
+            sess.live.state.sid,
+            sess.live.state.csrf_token,
+            sess.live.state.principal,
+            sess.live.state.active_tab,
+            sess.live.state.project_filter,
+            sess.live.state.search_query,
+            sess.live.state.selected_task_id,
+            sess.live.state.selected_comment_id,
+            sess.live.state.banner_notice,
+            sess.live.state.banner_is_error,
+            sess.live.state.drafts,
+            hub.clock_trusted,
+            hub.collection_gap_warning,
+            sess.live.state.rev + 1u64,
+        )?
+        sess.live.state = refreshed
+        let next_v = web.View.new<UiMsg>()
+        draw_app(sess.live.state, mut next_v)
+        let raw_frame = sess.live.commit(move next_v)
+        if parse_sse_bwop(raw_frame) is .Some((ev_id, b64)) {
+            frames.push((sid.clone(), ev_id, b64))
+        }
+        hub.sessions.insert(sid, move sess)
+    }
+    frames
+}
+
+priv fn apply_ui_msg(
+    mut store: cohors_store.Store,
+    mut state: TabState,
+    principal: Principal,
+    move msg: UiMsg,
+    value: str,
+    clock_trusted: bool,
+    collection_gap_warning: Option<str>,
+) -> Result<AppliedMsg, cohors_core.CohorsError>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try {
+        let caller = principal.to_caller_context(state.serving_node_id)
+        match msg {
+            .SelectTab { tab } => {
+                state.active_tab = tab
+                reload_into(mut store, mut state, clock_trusted, collection_gap_warning)?
+                return .Ok(AppliedMsg { mutated_store: false, resolve_outcome: .None, notice: .None })
+            }
+            .SetProjectFilter => {
+                state.project_filter = value.trim()
+                reload_into(mut store, mut state, clock_trusted, collection_gap_warning)?
+                return .Ok(AppliedMsg { mutated_store: false, resolve_outcome: .None, notice: .None })
+            }
+            .SetSearchQuery => {
+                state.search_query = value.clone()
+                reload_into(mut store, mut state, clock_trusted, collection_gap_warning)?
+                return .Ok(AppliedMsg { mutated_store: false, resolve_outcome: .None, notice: .None })
+            }
+            .OpenTask { task_idx } => {
+                let .Some(t) = state.tasks.get_cloned(task_idx) else {
+                    fail cohors_core.CohorsError.not_found("task_index", "$task_idx")
+                }
+                return .Ok(open_task_by_id(mut store, mut state, caller, t.id, clock_trusted, collection_gap_warning)?)
+            }
+            .OpenOverviewTask { group, item_idx } => {
+                let items = state.overview.items_for(group)
+                let .Some(it) = items.get_cloned(item_idx) else {
+                    fail cohors_core.CohorsError.not_found("overview_item", "$item_idx")
+                }
+                let .Some(t) = it.task else {
+                    return .Ok(AppliedMsg { mutated_store: false, resolve_outcome: .None, notice: .None })
+                }
+                return .Ok(open_task_by_id(mut store, mut state, caller, t.id, clock_trusted, collection_gap_warning)?)
+            }
+            .OpenSubtask { sub_idx } => {
+                let .Some(d) = state.drawer else {
+                    fail cohors_core.CohorsError.not_found("drawer", "none")
+                }
+                let .Some(sub) = d.subtasks.get_cloned(sub_idx) else {
+                    fail cohors_core.CohorsError.not_found("subtask", "$sub_idx")
+                }
+                return .Ok(open_task_by_id(mut store, mut state, caller, sub.id, clock_trusted, collection_gap_warning)?)
+            }
+            .CloseDrawer => {
+                state.selected_task_id = .None
+                state.selected_comment_id = .None
+                state.drawer = .None
+                return .Ok(AppliedMsg { mutated_store: false, resolve_outcome: .None, notice: .None })
+            }
+            .JumpToComment { comment_idx, ref_idx } => {
+                if state.drawer is .Some(d) {
+                    if d.comments.get_view(comment_idx) is .Some(c) {
+                        if c.item.citations.get_view(ref_idx) is .Some(cit) {
+                            state.selected_comment_id = .Some(cit.cited_id.clone())
+                        }
+                    }
+                }
+                return .Ok(AppliedMsg { mutated_store: false, resolve_outcome: .None, notice: .None })
+            }
+            .DismissBanner => {
+                state.banner_notice = .None
+                state.banner_is_error = false
+                return .Ok(AppliedMsg { mutated_store: false, resolve_outcome: .None, notice: .None })
+            }
+            .MoveTaskStatus { task_idx, status } => {
+                let .Some(t) = state.tasks.get_cloned(task_idx) else {
+                    fail cohors_core.CohorsError.not_found("task_index", "$task_idx")
+                }
+                return .Ok(move_task_status_by_id(mut store, mut state, caller, t.id, status.as_str(), clock_trusted, collection_gap_warning)?)
+            }
+            .MoveDrawerStatus { status } => {
+                let .Some(tid) = state.selected_task_id.clone() else {
+                    fail cohors_core.CohorsError.not_found("drawer", "none")
+                }
+                return .Ok(move_task_status_by_id(mut store, mut state, caller, tid, status.as_str(), clock_trusted, collection_gap_warning)?)
+            }
+            .UpdateNewTaskProject => {
+                state.drafts.new_task_project = value.clone()
+                return .Ok(AppliedMsg { mutated_store: false, resolve_outcome: .None, notice: .None })
+            }
+            .UpdateNewTaskTitle => {
+                state.drafts.new_task_title = value.clone()
+                return .Ok(AppliedMsg { mutated_store: false, resolve_outcome: .None, notice: .None })
+            }
+            .UpdateNewTaskPriority => {
+                state.drafts.new_task_priority = value.clone()
+                return .Ok(AppliedMsg { mutated_store: false, resolve_outcome: .None, notice: .None })
+            }
+            .UpdateNewTaskDescription => {
+                state.drafts.new_task_description = value.clone()
+                return .Ok(AppliedMsg { mutated_store: false, resolve_outcome: .None, notice: .None })
+            }
+            .SubmitCreateTask => {
+                let proj = if !state.drafts.new_task_project.trim().is_empty() {
+                    state.drafts.new_task_project.trim()
+                } else if !state.project_filter.trim().is_empty() {
+                    state.project_filter.trim()
+                } else if state.projects.get_view(0) is .Some(p0) {
+                    p0.prefix.clone()
+                } else {
+                    fail cohors_core.CohorsError.invalid_input("no project selected")
+                }
+                let req_id = "ui-new-task:${mint_random_token()?}"
+                let created = cohors_domain.create_task(
+                    mut store,
+                    caller,
+                    cohors_domain.CreateTaskInput {
+                        project: proj,
+                        title: state.drafts.new_task_title.clone(),
+                        description: state.drafts.new_task_description.clone(),
+                        status: "todo",
+                        priority: state.drafts.new_task_priority.clone(),
+                    },
+                    req_id,
+                )?
+                state.drafts.new_task_title = ""
+                state.drafts.new_task_description = ""
+                let note = "Created ${created.key}"
+                state.banner_notice = .Some(note.clone())
+                state.banner_is_error = false
+                reload_into(mut store, mut state, clock_trusted, collection_gap_warning)?
+                return .Ok(AppliedMsg { mutated_store: true, resolve_outcome: .None, notice: .Some(note) })
+            }
+            .UpdateCommentDraft => {
+                state.drafts.comment_draft = value.clone()
+                return .Ok(AppliedMsg { mutated_store: false, resolve_outcome: .None, notice: .None })
+            }
+            .SubmitComment => {
+                let .Some(task_id) = state.selected_task_id.clone() else {
+                    fail cohors_core.CohorsError.not_found("drawer", "none")
+                }
+                let key = cohors_replica.display_task_key(mut store, task_id)?
+                let req_id = "ui-comment:${mint_random_token()?}"
+                let _ = cohors_domain.add_comment(
+                    mut store,
+                    caller,
+                    key,
+                    cohors_domain.AddCommentInput {
+                        body: state.drafts.comment_draft.clone(),
+                        check_env_identity: false,
+                    },
+                    req_id,
+                )?
+                state.drafts.comment_draft = ""
+                let note = "Added comment to $key"
+                state.banner_notice = .Some(note.clone())
+                state.banner_is_error = false
+                reload_into(mut store, mut state, clock_trusted, collection_gap_warning)?
+                return .Ok(AppliedMsg { mutated_store: true, resolve_outcome: .None, notice: .Some(note) })
+            }
+            .UpdatePrivateFeedbackDraft => {
+                state.drafts.private_feedback_draft = value.clone()
+                state.drafts.private_feedback_delivered = false
+                return .Ok(AppliedMsg { mutated_store: false, resolve_outcome: .None, notice: .None })
+            }
+            .UpdateInboxChoice { item_idx } => {
+                if state.inbox_items.get_cloned(item_idx) is .Some(it) {
+                    state.drafts.inbox_choice_drafts.insert(it.id, value.clone())
+                }
+                return .Ok(AppliedMsg { mutated_store: false, resolve_outcome: .None, notice: .None })
+            }
+            .UpdateInboxNote { item_idx } => {
+                if state.inbox_items.get_cloned(item_idx) is .Some(it) {
+                    state.drafts.inbox_note_drafts.insert(it.id, value.clone())
+                }
+                return .Ok(AppliedMsg { mutated_store: false, resolve_outcome: .None, notice: .None })
+            }
+            .UpdateInboxHeadSha { item_idx } => {
+                if state.inbox_items.get_cloned(item_idx) is .Some(it) {
+                    state.drafts.inbox_sha_drafts.insert(it.id, value.clone())
+                }
+                return .Ok(AppliedMsg { mutated_store: false, resolve_outcome: .None, notice: .None })
+            }
+            .ResolveInboxFyi { item_idx } => {
+                let .Some(it) = state.inbox_items.get_cloned(item_idx) else {
+                    fail cohors_core.CohorsError.not_found("inbox_item", "$item_idx")
+                }
+                return .Ok(resolve_inbox_by_id(mut store, mut state, principal, it.id, .Some("dismiss"), clock_trusted, collection_gap_warning)?)
+            }
+            .ResolveInboxReply { item_idx } => {
+                let .Some(it) = state.inbox_items.get_cloned(item_idx) else {
+                    fail cohors_core.CohorsError.not_found("inbox_item", "$item_idx")
+                }
+                return .Ok(resolve_inbox_by_id(mut store, mut state, principal, it.id, .Some("reply"), clock_trusted, collection_gap_warning)?)
+            }
+            .ResolveInboxChoice { item_idx, choice_idx } => {
+                let .Some(it) = state.inbox_items.get_cloned(item_idx) else {
+                    fail cohors_core.CohorsError.not_found("inbox_item", "$item_idx")
+                }
+                let choices = decode_choices_json(it.choices_json)
+                let chosen = choices.get_cloned(choice_idx)
+                return .Ok(resolve_inbox_by_id(mut store, mut state, principal, it.id, chosen, clock_trusted, collection_gap_warning)?)
+            }
+            .ResolveInboxDefault { item_idx, approve } => {
+                let .Some(it) = state.inbox_items.get_cloned(item_idx) else {
+                    fail cohors_core.CohorsError.not_found("inbox_item", "$item_idx")
+                }
+                let ch = if approve { "approve" } else { "reject" }
+                return .Ok(resolve_inbox_by_id(mut store, mut state, principal, it.id, .Some(ch), clock_trusted, collection_gap_warning)?)
+            }
+            .ResolveFieldConflict { conflict_idx, head_idx } => {
+                let .Some(conflict) = state.conflicts.get_cloned(conflict_idx) else {
+                    fail cohors_core.CohorsError.not_found("conflict", "$conflict_idx")
+                }
+                let .Some(chosen) = conflict.heads.get_cloned(head_idx) else {
+                    fail cohors_core.CohorsError.not_found("conflict_head", "$head_idx")
+                }
+                let observed_heads = collect_change_ids(conflict.heads)
+                let req_id = "ui-conflict:${mint_random_token()?}"
+                let _ = cohors_domain.resolve_conflict(
+                    mut store,
+                    caller,
+                    conflict.kind,
+                    conflict.entity_id,
+                    conflict.field,
+                    observed_heads,
+                    chosen.value_json,
+                    req_id,
+                )?
+                let note = "Resolved conflict on ${conflict.field}"
+                state.banner_notice = .Some(note.clone())
+                state.banner_is_error = false
+                reload_into(mut store, mut state, clock_trusted, collection_gap_warning)?
+                return .Ok(AppliedMsg { mutated_store: true, resolve_outcome: .None, notice: .Some(note) })
+            }
+            .RestoreTombstonedTask { conflict_idx } => {
+                let .Some(conflict) = state.conflicts.get_cloned(conflict_idx) else {
+                    fail cohors_core.CohorsError.not_found("conflict", "$conflict_idx")
+                }
+                let observed_heads = collect_change_ids(conflict.heads)
+                let req_id = "ui-restore:${mint_random_token()?}"
+                let _ = cohors_domain.restore_task(
+                    mut store,
+                    caller,
+                    conflict.entity_id,
+                    observed_heads,
+                    .Some("restored from web board"),
+                    req_id,
+                )?
+                let note = "Restored task ${conflict.entity_id}"
+                state.banner_notice = .Some(note.clone())
+                state.banner_is_error = false
+                reload_into(mut store, mut state, clock_trusted, collection_gap_warning)?
+                return .Ok(AppliedMsg { mutated_store: true, resolve_outcome: .None, notice: .Some(note) })
+            }
+            .ConfirmDeleteTask { conflict_idx } => {
+                let .Some(conflict) = state.conflicts.get_cloned(conflict_idx) else {
+                    fail cohors_core.CohorsError.not_found("conflict", "$conflict_idx")
+                }
+                let observed_heads = collect_change_ids(conflict.heads)
+                let req_id = "ui-confirm-del:${mint_random_token()?}"
+                let _ = cohors_domain.confirm_delete_task(
+                    mut store,
+                    caller,
+                    conflict.entity_id,
+                    observed_heads,
+                    .Some("confirmed delete from web board"),
+                    req_id,
+                )?
+                let note = "Confirmed deletion of ${conflict.entity_id}"
+                state.banner_notice = .Some(note.clone())
+                state.banner_is_error = false
+                reload_into(mut store, mut state, clock_trusted, collection_gap_warning)?
+                return .Ok(AppliedMsg { mutated_store: true, resolve_outcome: .None, notice: .Some(note) })
+            }
+            .UpdateConfigBaseRef => {
+                state.drafts.config_base_ref = value.clone()
+                state.drafts.config_dirty = true
+                return .Ok(AppliedMsg { mutated_store: false, resolve_outcome: .None, notice: .None })
+            }
+            .UpdateConfigDuxThreshold => {
+                state.drafts.config_dux_threshold = value.clone()
+                state.drafts.config_dirty = true
+                return .Ok(AppliedMsg { mutated_store: false, resolve_outcome: .None, notice: .None })
+            }
+            .UpdateConfigPraefectusThreshold => {
+                state.drafts.config_praefectus_threshold = value.clone()
+                state.drafts.config_dirty = true
+                return .Ok(AppliedMsg { mutated_store: false, resolve_outcome: .None, notice: .None })
+            }
+            .UpdateConfigRefreshSecs => {
+                state.drafts.config_refresh_secs = value.clone()
+                state.drafts.config_dirty = true
+                return .Ok(AppliedMsg { mutated_store: false, resolve_outcome: .None, notice: .None })
+            }
+            .SubmitSaveConfig => {
+                let next_cfg = state.config.clone()
+                if !state.drafts.config_base_ref.trim().is_empty() {
+                    next_cfg.default_base_ref = state.drafts.config_base_ref.trim()
+                }
+                if !state.drafts.config_dux_threshold.trim().is_empty() {
+                    next_cfg.dux_rotation_threshold = parse_positive_i64(
+                        state.drafts.config_dux_threshold.trim(),
+                        "dux_rotation_threshold",
+                    )?
+                }
+                if !state.drafts.config_praefectus_threshold.trim().is_empty() {
+                    next_cfg.praefectus_rotation_threshold = parse_positive_i64(
+                        state.drafts.config_praefectus_threshold.trim(),
+                        "praefectus_rotation_threshold",
+                    )?
+                }
+                if !state.drafts.config_refresh_secs.trim().is_empty() {
+                    next_cfg.board_refresh_seconds = parse_positive_i64(
+                        state.drafts.config_refresh_secs.trim(),
+                        "board_refresh_seconds",
+                    )?
+                }
+                let req_id = "ui-cfg:${mint_random_token()?}"
+                let _ = cohors_domain.save_config(mut store, caller, next_cfg, req_id)?
+                state.drafts.config_dirty = false
+                let note = "Saved configuration"
+                state.banner_notice = .Some(note.clone())
+                state.banner_is_error = false
+                reload_into(mut store, mut state, clock_trusted, collection_gap_warning)?
+                return .Ok(AppliedMsg { mutated_store: true, resolve_outcome: .None, notice: .Some(note) })
+            }
+            .UpdateNewProjectName => {
+                state.drafts.new_project_name = value.clone()
+                return .Ok(AppliedMsg { mutated_store: false, resolve_outcome: .None, notice: .None })
+            }
+            .UpdateNewProjectPrefix => {
+                state.drafts.new_project_prefix = value.clone()
+                return .Ok(AppliedMsg { mutated_store: false, resolve_outcome: .None, notice: .None })
+            }
+            .SubmitCreateProject => {
+                let req_id = "ui-proj:${mint_random_token()?}"
+                let proj = cohors_domain.create_project(
+                    mut store,
+                    caller,
+                    cohors_domain.CreateProjectInput {
+                        name: state.drafts.new_project_name.clone(),
+                        prefix: state.drafts.new_project_prefix.clone(),
+                    },
+                    req_id,
+                )?
+                state.drafts.new_project_name = ""
+                state.drafts.new_project_prefix = ""
+                let note = "Created project ${proj.prefix}"
+                state.banner_notice = .Some(note.clone())
+                state.banner_is_error = false
+                reload_into(mut store, mut state, clock_trusted, collection_gap_warning)?
+                return .Ok(AppliedMsg { mutated_store: true, resolve_outcome: .None, notice: .Some(note) })
+            }
+        }
+    } catch { e =>
+        .Err(e)
+    }
+}
+
+priv fn open_task_by_id(
+    mut store: cohors_store.Store,
+    mut state: TabState,
+    caller: cohors_domain.CallerContext,
+    task_id: str,
+    clock_trusted: bool,
+    collection_gap_warning: Option<str>,
+) -> AppliedMsg
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { cohors_core.CohorsError } {
+    state.selected_task_id = .Some(task_id.clone())
+    state.selected_comment_id = .None
+    let detail = load_task_detail(mut store, task_id)?
+    let mutated = false
+    if !detail.visible_comment_ids.is_empty() {
+        let req_prefix = "ui-read:${mint_random_token()?}"
+        let marked = cohors_domain.mark_task_read(
+            mut store,
+            caller,
+            task_id,
+            detail.visible_comment_ids,
+            req_prefix,
+        )?
+        mutated = marked > 0
+    }
+    reload_into(mut store, mut state, clock_trusted, collection_gap_warning)?
+    AppliedMsg { mutated_store: mutated, resolve_outcome: .None, notice: .None }
+}
+
+priv fn move_task_status_by_id(
+    mut store: cohors_store.Store,
+    mut state: TabState,
+    caller: cohors_domain.CallerContext,
+    task_id: str,
+    status: str,
+    clock_trusted: bool,
+    collection_gap_warning: Option<str>,
+) -> AppliedMsg
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { cohors_core.CohorsError } {
+    let key = cohors_replica.display_task_key(mut store, task_id)?
+    let req_id = "ui-move:${mint_random_token()?}"
+    let _ = cohors_domain.update_task(
+        mut store,
+        caller,
+        key,
+        cohors_domain.UpdateTaskInput { status: .Some(status.clone()) },
+        req_id,
+    )?
+    let note = "Moved $key to $status"
+    state.banner_notice = .Some(note.clone())
+    state.banner_is_error = false
+    reload_into(mut store, mut state, clock_trusted, collection_gap_warning)?
+    AppliedMsg { mutated_store: true, resolve_outcome: .None, notice: .Some(note) }
+}
+
+priv fn resolve_inbox_by_id(
+    mut store: cohors_store.Store,
+    mut state: TabState,
+    principal: Principal,
+    item_id: str,
+    choice_override: Option<str>,
+    clock_trusted: bool,
+    collection_gap_warning: Option<str>,
+) -> AppliedMsg
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { cohors_core.CohorsError } {
+    let item = cohors_rex_inbox.get_item(mut store, item_id)?
+    if has_pending_answer_for_item(state.inbox_answers, item_id) {
+        fail cohors_core.CohorsError.conflict("answer already pending for ${item.id} — waiting for ${item.owner_id}")
+    }
+    let choice = match choice_override {
+        .Some(c) => c
+        .None => {
+            let drafted = state.drafts.inbox_choice_drafts.get_cloned(item_id) ?? ""
+            if !drafted.trim().is_empty() {
+                drafted.trim()
+            } else if item.kind == "fyi" {
+                "dismiss"
+            } else if item.kind == "app_message" {
+                "reply"
+            } else {
+                let choices = decode_choices_json(item.choices_json)
+                if choices.get_cloned(0) is .Some(first) { first } else { "approve" }
+            }
+        }
+    }
+    let note_raw = state.drafts.inbox_note_drafts.get_cloned(item_id) ?? ""
+    let note: Option<str> = if note_raw.trim().is_empty() { .None } else { .Some(note_raw.trim()) }
+    let sha_draft = state.drafts.inbox_sha_drafts.get_cloned(item_id) ?? ""
+    let expected_sha: Option<str> = if !sha_draft.trim().is_empty() {
+        .Some(sha_draft.trim())
+    } else {
+        item.expected_head_sha.clone()
+    }
+    let actual_sha: Option<str> = if item.kind == "merge_approval" {
+        item.expected_head_sha.clone()
+    } else {
+        .None
+    }
+    let req_id = "ui-ans:${mint_random_token()?}"
+    let res = cohors_rex_inbox.resolve_item(
+        mut store,
+        principal.to_inbox_caller(),
+        cohors_rex_inbox.ResolveInput {
+            request_id: req_id,
+            item_id: item.id.clone(),
+            generation: item.generation,
+            task_id: item.task_id.clone(),
+            run_id: item.run_id.clone(),
+            expected_head_sha: expected_sha,
+            choice: choice.clone(),
+            note,
+            now_iso: now_rfc3339(),
+            clock_trusted,
+            actual_head_sha: actual_sha,
+        },
+    )?
+    let _ = state.drafts.inbox_note_drafts.remove(item_id)
+    let _ = state.drafts.inbox_sha_drafts.remove(item_id)
+    match res {
+        .Pending { owner_id, .. } => {
+            let msg_txt = "Pending — waiting for $owner_id"
+            state.banner_notice = .Some(msg_txt.clone())
+            state.banner_is_error = false
+            reload_into(mut store, mut state, clock_trusted, collection_gap_warning)?
+            AppliedMsg {
+                mutated_store: true,
+                resolve_outcome: .Some(res),
+                notice: .Some(msg_txt),
+            }
+        }
+        .Accepted { .. } => {
+            let msg_txt = "Accepted: $choice"
+            state.banner_notice = .Some(msg_txt.clone())
+            state.banner_is_error = false
+            reload_into(mut store, mut state, clock_trusted, collection_gap_warning)?
+            AppliedMsg {
+                mutated_store: true,
+                resolve_outcome: .Some(res),
+                notice: .Some(msg_txt),
+            }
+        }
+        .Refused { reason, is_conflict, .. } => {
+            reload_into(mut store, mut state, clock_trusted, collection_gap_warning)?
+            if is_conflict {
+                fail cohors_core.CohorsError.conflict(reason.clone())
+            }
+            fail cohors_core.CohorsError.guard_denied(reason.clone())
+        }
+    }
+}
+
+priv fn reload_into(
+    mut store: cohors_store.Store,
+    mut state: TabState,
+    clock_trusted: bool,
+    collection_gap_warning: Option<str>,
+) needs { std.sys.Fs, std.sys.Clock } fails { cohors_core.CohorsError } {
+    let next = load_tab_state(
+        mut store,
+        state.sid,
+        state.csrf_token,
+        state.principal,
+        state.active_tab,
+        state.project_filter,
+        state.search_query,
+        state.selected_task_id,
+        state.selected_comment_id,
+        state.banner_notice,
+        state.banner_is_error,
+        state.drafts,
+        clock_trusted,
+        collection_gap_warning,
+        state.rev,
+    )?
+    state = next
+}
+
+priv fn load_tab_state(
+    mut store: cohors_store.Store,
+    sid: str,
+    csrf_token: str,
+    principal: Principal,
+    active_tab: ActiveTab,
+    project_filter: str,
+    search_query: str,
+    selected_task_id: Option<str>,
+    selected_comment_id: Option<str>,
+    banner_notice: Option<str>,
+    banner_is_error: bool,
+    drafts: TabDrafts,
+    clock_trusted: bool,
+    collection_gap_warning: Option<str>,
+    rev: u64,
+) -> TabState
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    let ident = cohors_replica.local_identity(mut store)?
+    let projects = cohors_domain.list_projects(mut store)?
+    let proj_opt: Option<str> = if project_filter.trim().is_empty() { .None } else { .Some(project_filter.trim()) }
+    let search_opt: Option<str> = if search_query.trim().is_empty() { .None } else { .Some(search_query.trim()) }
+
+    // Note: never pass `ListFilters.label` to `list_tasks` (bsqlite correlated EXISTS limitation).
+    let tasks = cohors_domain.list_tasks(
+        mut store,
+        cohors_core.ListFilters {
+            project: proj_opt.clone(),
+            statuses: [],
+            priority: .None,
+            label: .None,
+            search: search_opt,
+            limit: .Some(500),
+            all: true,
+        },
+    )?
+    let task_hosts = load_task_hosts(mut store)?
+    let unread_counts = cohors_domain.unread_counts(mut store)?
+    let inbox_items = cohors_rex_inbox.list_items(mut store, cohors_rex_inbox.ListInboxFilter.all())?
+    let inbox_answers = load_inbox_answers(mut store, inbox_items)?
+    let runs = cohors_dux.list_runs(mut store)?
+    let conflicts = cohors_domain.list_conflicts(mut store)?
+    let peers = load_peer_displays(mut store, ident.origin)?
+    let unconfirmed_local_changes = count_unconfirmed_local_changes(mut store, ident.origin)?
+    let pending_blobs = cohors_replica.pending_blobs(mut store)?
+    let held_changes = cohors_replica.held_changes(mut store)?
+    let config = cohors_domain.load_config(mut store)?
+
+    let thread_res = cohors_domain.ThreadSourceResult {
+        available: true,
+        threads: [],
+        errors: [],
+    }
+    let overview = cohors_domain.build_overview_from_parts(
+        tasks,
+        thread_res,
+        proj_opt,
+        [],
+        [],
+        now_unix_secs(),
+    )
+
+    let drawer: Option<TaskDetailSnapshot> = match selected_task_id {
+        .Some(tid) => try { .Some(load_task_detail(mut store, tid)?) } catch {
+            cohors_core.CohorsError.NotFound { .. } => .None
+            cohors_core.CohorsError.Conflict { .. } => .None
+            e => fail e
+        }
+        .None => .None
+    }
+
+    let next_drafts = drafts.clone()
+    if !next_drafts.config_dirty {
+        next_drafts.config_base_ref = config.default_base_ref.clone()
+        next_drafts.config_dux_threshold = "${config.dux_rotation_threshold}"
+        next_drafts.config_praefectus_threshold = "${config.praefectus_rotation_threshold}"
+        next_drafts.config_refresh_secs = "${config.board_refresh_seconds}"
+    }
+
+    TabState {
+        sid: sid.clone(),
+        csrf_token: csrf_token.clone(),
+        principal: principal.clone(),
+        serving_node_id: ident.node_id,
+        serving_origin: ident.origin,
+        recovery_mode: ident.recovery_mode,
+        active_tab,
+        project_filter: project_filter.clone(),
+        search_query: search_query.clone(),
+        selected_task_id: selected_task_id.clone(),
+        selected_comment_id: selected_comment_id.clone(),
+        banner_notice: banner_notice.clone(),
+        banner_is_error,
+        overview,
+        projects,
+        tasks,
+        task_hosts,
+        unread_counts,
+        drawer,
+        inbox_items,
+        inbox_answers,
+        runs,
+        conflicts,
+        peers,
+        unconfirmed_local_changes,
+        pending_blobs,
+        held_changes,
+        collection_gap_warning: collection_gap_warning.clone(),
+        clock_trusted,
+        config,
+        drafts: next_drafts,
+        rev,
+    }
+}
+
+priv fn load_task_detail(
+    mut store: cohors_store.Store,
+    task_id: str,
+) -> TaskDetailSnapshot
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let summary = cohors_domain.task_summary_by_id(mut store, task_id)?
+    let display_key = cohors_replica.display_task_key(mut store, task_id)?
+    let meta_rows = store.query_params(
+        "SELECT home_id, workspace_id FROM tasks WHERE id = ?",
+        [bsqlite.OwnedVal.text(task_id)],
+    )?
+    let home_id = if meta_rows.len() > 0 { col_str(meta_rows, 0, 0) } else { "" }
+    let workspace_id = if meta_rows.len() > 0 { col_str(meta_rows, 0, 1) } else { "" }
+
+    let raw_comments = cohors_domain.load_task_comments(mut store, task_id)?
+    let read_rows = store.query("SELECT comment_id FROM read_comments")?
+    let read_set: Set<str> = Set.new()
+    for i in 0..read_rows.len() {
+        read_set.insert(col_str(read_rows, i, 0))
+    }
+
+    let comments: Vec<CommentDisplay> = []
+    let visible_comment_ids: Vec<str> = []
+    for i in 0..raw_comments.len() {
+        let .Some(tc) = raw_comments.get_cloned(i) else { continue }
+        let cid = tc.comment.id.clone()
+        let seq_label = try { cohors_replica.display_comment_citation(mut store, cid)? } catch {
+            cohors_core.CohorsError.NotFound { .. } => "#${tc.seq}"
+            e => fail e
+        }
+        let is_unread = !read_set.contains(cid)
+        visible_comment_ids.push(cid)
+        comments.push(CommentDisplay { item: tc, seq_label, is_unread })
+    }
+
+    let att_rows = store.query_params(
+        """
+        SELECT id, task_id, comment_id, file_name, mime, size_bytes, digest, blob_path, is_image, created_at
+          FROM attachments
+         WHERE task_id = ?
+         ORDER BY created_at ASC, id ASC
+        """,
+        [bsqlite.OwnedVal.text(task_id)],
+    )?
+    let attachments: Vec<AttachmentDisplay> = []
+    for i in 0..att_rows.len() {
+        let digest = col_str(att_rows, i, 6)
+        let row = cohors_core.AttachmentRow {
+            id: col_str(att_rows, i, 0),
+            task_id: col_opt_str(att_rows, i, 1),
+            comment_id: col_opt_str(att_rows, i, 2),
+            file_name: col_str(att_rows, i, 3),
+            mime: col_str(att_rows, i, 4),
+            size_bytes: col_i64(att_rows, i, 5),
+            digest: digest.clone(),
+            blob_path: col_str(att_rows, i, 7),
+            is_image: col_i64(att_rows, i, 8),
+            created_at: col_str(att_rows, i, 9),
+        }
+        let (blob_state, bytes_received, err): (str, i64, Option<str>) = match cohors_replica.blob_status(mut store, digest)? {
+            .Some(bs) => (bs.state, bs.bytes_received, bs.error)
+            .None => ("ready", row.size_bytes, Option.None)
+        }
+        attachments.push(AttachmentDisplay { row, blob_state, bytes_received, error: err })
+    }
+
+    let sub_rows = store.query_params(
+        "SELECT id FROM tasks WHERE parent_task_id = ? ORDER BY position ASC, number ASC, id ASC",
+        [bsqlite.OwnedVal.text(task_id)],
+    )?
+    let subtasks: Vec<cohors_core.TaskSummary> = []
+    for i in 0..sub_rows.len() {
+        let sid = col_str(sub_rows, i, 0)
+        if cohors_replica.is_entity_visible(mut store, sid)? {
+            subtasks.push(cohors_domain.task_summary_by_id(mut store, sid)?)
+        }
+    }
+
+    let th_rows = store.query_params(
+        """
+        SELECT id, task_id, host_id, workspace_id, thread_id, role_name, title, live_status, attached_at, updated_at
+          FROM task_threads
+         WHERE task_id = ?
+         ORDER BY updated_at DESC, id ASC
+        """,
+        [bsqlite.OwnedVal.text(task_id)],
+    )?
+    let threads: Vec<cohors_core.TaskThreadRow> = []
+    for i in 0..th_rows.len() {
+        threads.push(cohors_core.TaskThreadRow {
+            id: col_str(th_rows, i, 0),
+            task_id: col_str(th_rows, i, 1),
+            host_id: col_str(th_rows, i, 2),
+            workspace_id: col_str(th_rows, i, 3),
+            thread_id: col_str(th_rows, i, 4),
+            role_name: col_str(th_rows, i, 5),
+            title: col_str(th_rows, i, 6),
+            live_status: col_str(th_rows, i, 7),
+            attached_at: col_str(th_rows, i, 8),
+            updated_at: col_str(th_rows, i, 9),
+        })
+    }
+
+    TaskDetailSnapshot {
+        task_id: task_id.clone(),
+        display_key,
+        home_id,
+        workspace_id,
+        summary,
+        comments,
+        visible_comment_ids,
+        attachments,
+        subtasks,
+        threads,
+    }
+}
+
+priv fn load_task_hosts(mut store: cohors_store.Store) -> Map<str, str>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let rows = store.query("SELECT id, home_id FROM tasks")?
+    let out: Map<str, str> = Map.new()
+    for i in 0..rows.len() {
+        out.insert(col_str(rows, i, 0), col_str(rows, i, 1))
+    }
+    out
+}
+
+priv fn load_inbox_answers(
+    mut store: cohors_store.Store,
+    items: Vec<cohors_core.InboxItemRow>,
+) -> Map<str, Vec<PendingAnswerDisplay>>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let owners: Map<str, str> = Map.new()
+    for i in 0..items.len() {
+        let .Some(it) = items.get_view(i) else { continue }
+        owners.insert(it.id.clone(), it.owner_id.clone())
+    }
+    let rows = store.query(
+        """
+        SELECT request_id, item_id, choice, note, state, reason
+          FROM answers
+         ORDER BY request_id ASC
+        """,
+    )?
+    let out: Map<str, Vec<PendingAnswerDisplay>> = Map.new()
+    for i in 0..rows.len() {
+        let item_id = col_str(rows, i, 1)
+        let owner_id = owners.get_cloned(item_id) ?? ""
+        let disp = PendingAnswerDisplay {
+            request_id: col_str(rows, i, 0),
+            item_id: item_id.clone(),
+            owner_id,
+            choice: col_str(rows, i, 2),
+            note: col_opt_str(rows, i, 3),
+            state: col_str(rows, i, 4),
+            reason: col_opt_str(rows, i, 5),
+        }
+        let list = out.get_cloned(item_id) ?? []
+        list.push(disp)
+        out.insert(item_id, list)
+    }
+    out
+}
+
+priv fn load_peer_displays(
+    mut store: cohors_store.Store,
+    local_origin: str,
+) -> Vec<PeerDisplay>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let local_applied = store.query_params(
+        "SELECT applied FROM frontier WHERE origin = ?",
+        [bsqlite.OwnedVal.text(local_origin)],
+    )?
+    let my_seq = if local_applied.len() > 0 { col_i64(local_applied, 0, 0) } else { 0 }
+
+    let member_rows = store.query(
+        "SELECT node_id, role, origin, revoked FROM members ORDER BY node_id ASC",
+    )?
+    let seen_peers: Set<str> = Set.new()
+    let out: Vec<PeerDisplay> = []
+    for i in 0..member_rows.len() {
+        let node_id = col_str(member_rows, i, 0)
+        let role = col_str(member_rows, i, 1)
+        let origin_opt = col_opt_str(member_rows, i, 2)
+        let revoked = col_opt_i64(member_rows, i, 3)
+        if origin_opt is .Some(orig) {
+            if orig == local_origin { continue }
+        }
+        seen_peers.insert(node_id.clone())
+        let pp_rows = store.query_params(
+            "SELECT confirmed, last_seen, error FROM peer_progress WHERE peer_id = ? AND origin = ?",
+            [bsqlite.OwnedVal.text(node_id), bsqlite.OwnedVal.text(local_origin)],
+        )?
+        let confirmed = if pp_rows.len() > 0 { col_i64(pp_rows, 0, 0) } else { 0 }
+        let last_seen: Option<str> = if pp_rows.len() > 0 { col_opt_str(pp_rows, 0, 1) } else { Option.None }
+        let err: Option<str> = if pp_rows.len() > 0 { col_opt_str(pp_rows, 0, 2) } else { Option.None }
+        let unconfirmed = if my_seq > confirmed { my_seq - confirmed } else { 0 }
+        let state = if revoked is .Some(_) {
+            "revoked"
+        } else if err is .Some(_) || last_seen is .None {
+            "offline"
+        } else {
+            "online"
+        }
+        out.push(PeerDisplay {
+            peer_id: node_id,
+            role,
+            state,
+            last_seen,
+            unconfirmed_count: unconfirmed,
+            error: err,
+        })
+    }
+
+    // Also include any peer_progress rows not yet in members.
+    let extra_rows = store.query_params(
+        "SELECT peer_id, confirmed, last_seen, error FROM peer_progress WHERE origin = ? ORDER BY peer_id ASC",
+        [bsqlite.OwnedVal.text(local_origin)],
+    )?
+    for i in 0..extra_rows.len() {
+        let peer_id = col_str(extra_rows, i, 0)
+        if seen_peers.contains(peer_id) { continue }
+        let confirmed = col_i64(extra_rows, i, 1)
+        let last_seen = col_opt_str(extra_rows, i, 2)
+        let err = col_opt_str(extra_rows, i, 3)
+        let unconfirmed = if my_seq > confirmed { my_seq - confirmed } else { 0 }
+        let state = if err is .Some(_) || last_seen is .None { "offline" } else { "online" }
+        out.push(PeerDisplay {
+            peer_id,
+            role: "replica",
+            state,
+            last_seen,
+            unconfirmed_count: unconfirmed,
+            error: err,
+        })
+    }
+    out
+}
+
+priv fn count_unconfirmed_local_changes(
+    mut store: cohors_store.Store,
+    local_origin: str,
+) -> i64
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let f_rows = store.query_params(
+        "SELECT applied FROM frontier WHERE origin = ?",
+        [bsqlite.OwnedVal.text(local_origin)],
+    )?
+    let local_seq = if f_rows.len() > 0 { col_i64(f_rows, 0, 0) } else { 0 }
+    if local_seq <= 0 { return 0 }
+    let p_rows = store.query_params(
+        "SELECT MAX(confirmed) FROM peer_progress WHERE origin = ?",
+        [bsqlite.OwnedVal.text(local_origin)],
+    )?
+    let max_conf = if p_rows.len() > 0 { col_i64(p_rows, 0, 0) } else { 0 }
+    if local_seq > max_conf { local_seq - max_conf } else { 0 }
+}
+
+priv fn has_pending_answer_for_item(
+    answers: Map<str, Vec<PendingAnswerDisplay>>,
+    item_id: str,
+) -> bool {
+    let .Some(list) = answers.get_view(item_id) else { return false }
+    for i in 0..list.len() {
+        let .Some(a) = list.get_view(i) else { continue }
+        if a.state == "pending" {
+            return true
+        }
+    }
+    false
+}
+
+/// Decodes a JSON array of choice strings (e.g. `["approve","reject"]`).
+pub fn decode_choices_json(raw: Option<str>) -> Vec<str> {
+    let .Some(s) = raw else { return [] }
+    try { std.json.decode<Vec<str>>(s)? } catch { std.json.Bad { .. } => [] }
+}
+
+/// Decodes standard base64 text (such as a `BWOP` SSE frame payload) into raw bytes.
+pub fn decode_base64(b64: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let buf: u32 = 0u32
+    let bits: u32 = 0u32
+    for i in 0..b64.len() {
+        let c = b64.byte(i)
+        if c == '=' || c == '\n' || c == '\r' || c == ' ' { continue }
+        let val: u32 = if c >= 'A' && c <= 'Z' { (c - 'A').to_u32() }
+            else if c >= 'a' && c <= 'z' { (c - 'a').to_u32() + 26u32 }
+            else if c >= '0' && c <= '9' { (c - '0').to_u32() + 52u32 }
+            else if c == '+' { 62u32 }
+            else if c == '/' { 63u32 }
+            else { continue }
+        buf = (buf << 6u32) | val
+        bits += 6u32
+        if bits >= 8u32 {
+            bits -= 8u32
+            out.push(((buf >> bits) & 0xffu32).to_u8())
+        }
+    }
+    out
+}
+
+priv fn collect_change_ids(heads: Vec<cohors_replica.ConflictHead>) -> Vec<cohors_replica.ChangeId> {
+    let out: Vec<cohors_replica.ChangeId> = []
+    for i in 0..heads.len() {
+        let .Some(h) = heads.get_view(i) else { continue }
+        out.push(cohors_replica.ChangeId { origin: h.origin.clone(), seq: h.seq })
+    }
+    out
+}
+
+priv fn parse_route_task_id(route: str) -> Option<str> {
+    let r = route.trim()
+    if !r.starts_with("/task/") { return .None }
+    let rest_view: view str = r[6..]
+    let rest = rest_view.to_owned()
+    if rest.is_empty() { return .None }
+    let q_opt: Option<u64> = try { .Some(rest.find("?")?) } catch { std.NotFound { .. } => .None }
+    if q_opt is .Some(q) {
+        let sub: view str = rest[..q]
+        let s = sub.to_owned()
+        return if s.is_empty() { .None } else { .Some(s) }
+    }
+    .Some(rest)
+}
+
+/// Parses `web.LiveSession` SSE output (`id: <seq>\nevent: bw-op\ndata: <b64>\n\n`)
+/// into `(event_id, b64_bwop)`.
+pub fn parse_sse_bwop(raw_sse: str) -> Option<(str, str)> {
+    let id = ""
+    let data = ""
+    for line in raw_sse.lines() {
+        if line.starts_with("id: ") {
+            let v: view str = line[4..]
+            id = v.to_owned()
+        } else if line.starts_with("data: ") {
+            let v: view str = line[6..]
+            data = v.to_owned()
+        }
+    }
+    if id.is_empty() || data.is_empty() {
+        return .None
+    }
+    .Some((id, data))
+}
+
+priv fn render_document_shell(inner_html: str, sid: str) -> str {
+    let safe_sid = escape_attr(sid)
+    "<!doctype html><html lang=\"en\" data-bw-theme-init><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Cohors Board</title><link rel=\"stylesheet\" href=\"/assets/base.css\"></head><body><div id=\"app\">$inner_html</div><script type=\"module\">import{connectLive,initClientOps}from'/assets/blood-dom.min.js';initClientOps();connectLive('/events?sid=$safe_sid','/event?sid=$safe_sid',document.getElementById('app'));</script></body></html>"
+}
+
+priv fn escape_attr(raw: str) -> str {
+    let out = ""
+    for c in raw.chars() {
+        if c == '&' { out = "${out}&amp;" }
+        else if c == '"' { out = "${out}&quot;" }
+        else if c == '\'' { out = "${out}&#39;" }
+        else if c == '<' { out = "${out}&lt;" }
+        else if c == '>' { out = "${out}&gt;" }
+        else { std.text.push_char(mut out, c) }
+    }
+    out
+}
+
+priv fn parse_positive_i64(text: str, field: str) -> i64 fails { cohors_core.CohorsError } {
+    if text.is_empty() {
+        fail cohors_core.CohorsError.invalid_input("$field must be a positive integer")
+    }
+    let acc: i64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            fail cohors_core.CohorsError.invalid_input("$field must be a positive integer: $text")
+        }
+        acc = acc * 10 + (b - '0').to_i64()
+    }
+    if acc < 1 {
+        fail cohors_core.CohorsError.invalid_input("$field must be >= 1")
+    }
+    acc
+}
+
+priv fn bytes_to_hex(data: [u8]) -> str {
+    let hex_digits: [u8; 16] = [
+        '0', '1', '2', '3', '4', '5', '6', '7',
+        '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+    ]
+    let out = std.bytes.Bytes.with_capacity(data.len() * 2)
+    for b in data {
+        let hi = ((b >> 4u8) & 0x0fu8).to_u64()
+        let lo = (b & 0x0fu8).to_u64()
+        out.push_byte(hex_digits[hi])
+        out.push_byte(hex_digits[lo])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn constant_time_eq_str(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let diff: u8 = 0u8
+    for i in 0..a.len() {
+        diff = diff | (a.byte(i) ^ b.byte(i))
+    }
+    diff == 0u8
+}
+
+priv fn now_unix_secs() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000
+}
+
+priv fn now_rfc3339() -> str needs { std.sys.Clock } {
+    let secs = now_unix_secs()
+    let days = secs / 86400
+    let rem = secs % 86400
+    let adj_days = if rem < 0 { days - 1 } else { days }
+    let adj_rem = if rem < 0 { rem + 86400 } else { rem }
+    let hour = adj_rem / 3600
+    let min = (adj_rem % 3600) / 60
+    let sec = adj_rem % 60
+    let (year, month, day) = civil_from_days(adj_days)
+    "${pad4(year)}-${pad2(month)}-${pad2(day)}T${pad2(hour)}:${pad2(min)}:${pad2(sec)}Z"
+}
+
+priv fn civil_from_days(z_in: i64) -> (i64, i64, i64) {
+    let z = z_in + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = mp + (if mp < 10 { 3 } else { -9 })
+    let yr = y + (if m <= 2 { 1 } else { 0 })
+    (yr, m, d)
+}
+
+priv fn pad2(n: i64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+priv fn pad4(n: i64) -> str {
+    if n < 10 { "000$n" }
+    else if n < 100 { "00$n" }
+    else if n < 1000 { "0$n" }
+    else { "$n" }
+}
+
+priv fn col_str(rows: bsqlite.RowSet, r: u64, c: u64) -> str {
+    if rows.cell(r, c) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+priv fn col_opt_str(rows: bsqlite.RowSet, r: u64, c: u64) -> Option<str> {
+    if rows.cell(r, c) is .Some(v) { v.as_str() } else { .None }
+}
+
+priv fn col_i64(rows: bsqlite.RowSet, r: u64, c: u64) -> i64 {
+    if rows.cell(r, c) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+}
+
+priv fn col_opt_i64(rows: bsqlite.RowSet, r: u64, c: u64) -> Option<i64> {
+    if rows.cell(r, c) is .Some(v) { v.as_i64() } else { .None }
+}

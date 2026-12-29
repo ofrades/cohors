@@ -1,0 +1,1009 @@
+namespace cohors_board_web
+
+// Pure-Blood `web.View<UiMsg>` semantic HTML views for the Cohors live board.
+//
+// Zero-trap discipline: NEVER index slices/Vecs with raw `[i]`; always use
+// `get_view`. All text & attribute values are escaped by `web.View`.
+// Plain semantic HTML/CSS only — visual polish is deferred.
+
+/// Draws the entire Cohors web application into `v`.
+pub fn draw_app(s: TabState, mut v: web.View<UiMsg>) {
+    v.div { v =>
+        v.class("cohors-app")
+        v.data("serving-node", s.serving_node_id)
+        v.data("principal-node", s.principal.node_id)
+        draw_topbar(s, mut v)
+        draw_status_strip(s, mut v)
+        draw_banner(s, mut v)
+        v.main_el { v =>
+            match s.active_tab {
+                .Overview => draw_overview_tab(s, mut v)
+                .Board => draw_board_tab(s, mut v)
+                .Inbox => draw_inbox_tab(s, mut v)
+                .Runs => draw_runs_tab(s, mut v)
+                .Conflicts => draw_conflicts_tab(s, mut v)
+                .Settings => draw_settings_tab(s, mut v)
+            }
+            if s.drawer is .Some(d) {
+                draw_task_drawer(s, d, mut v)
+            }
+        }
+    }
+}
+
+priv fn draw_topbar(s: TabState, mut v: web.View<UiMsg>) {
+    let open_inbox = count_open_inbox(s.inbox_items)
+    let active_runs = count_active_runs(s.runs)
+    let conflict_cnt = s.conflicts.len()
+
+    v.header { v =>
+        v.class("cohors-topbar")
+        v.div { v =>
+            v.h1 { v => v.text("Cohors") }
+            v.small { v =>
+                v.text("Serving: ${s.serving_node_id} · Principal: ${s.principal.node_id} (${s.principal.role})")
+            }
+        }
+        v.nav { v =>
+            v.class("cohors-nav")
+            v.aria_label("Primary navigation")
+            draw_nav_button(s.active_tab, .Overview, "Overview", mut v)
+            draw_nav_button(s.active_tab, .Board, "Board (${s.tasks.len()})", mut v)
+            draw_nav_button(s.active_tab, .Inbox, "Rex Inbox ($open_inbox)", mut v)
+            draw_nav_button(s.active_tab, .Runs, "Dux Runs ($active_runs)", mut v)
+            draw_nav_button(s.active_tab, .Conflicts, "Conflicts ($conflict_cnt)", mut v)
+            draw_nav_button(s.active_tab, .Settings, "Settings", mut v)
+        }
+        v.button { v =>
+            v.type_attr("button")
+            v.client_theme_toggle()
+            v.aria_label("Toggle light and dark theme")
+            v.text("Theme")
+        }
+    }
+}
+
+priv fn draw_nav_button(active: ActiveTab, tab: ActiveTab, label: str, mut v: web.View<UiMsg>) {
+    v.button { v =>
+        v.type_attr("button")
+        v.key("nav-${tab.as_str()}")
+        if active == tab {
+            v.aria("current", "page")
+        }
+        v.on_click(.SelectTab { tab })
+        v.text(label)
+    }
+}
+
+priv fn draw_status_strip(s: TabState, mut v: web.View<UiMsg>) {
+    v.section { v =>
+        v.class("cohors-status-strip")
+        v.aria_label("Sync and host status")
+        v.span { v =>
+            v.class("cohors-badge cohors-badge-ok")
+            v.text("Service reachable: ${s.serving_node_id}")
+        }
+        if s.recovery_mode {
+            v.span { v =>
+                v.class("cohors-badge cohors-badge-err")
+                v.text("Recovery mode — approvals disabled")
+            }
+        }
+        if !s.clock_trusted {
+            v.span { v =>
+                v.class("cohors-badge cohors-badge-warn")
+                v.text("Clock uncertain — time-sensitive approvals paused")
+            }
+        }
+        if s.unconfirmed_local_changes > 0 {
+            v.span { v =>
+                v.class("cohors-badge cohors-badge-warn")
+                v.text("Unconfirmed changes: ${s.unconfirmed_local_changes}")
+            }
+        }
+        if !s.pending_blobs.is_empty() {
+            v.span { v =>
+                v.class("cohors-badge cohors-badge-warn")
+                v.text("Pending attachments: ${s.pending_blobs.len()}")
+            }
+        }
+        if !s.held_changes.is_empty() {
+            v.span { v =>
+                v.class("cohors-badge cohors-badge-warn")
+                v.text("Held changes: ${s.held_changes.len()}")
+            }
+        }
+        if s.collection_gap_warning is .Some(gap) {
+            v.span { v =>
+                v.class("cohors-badge cohors-badge-warn")
+                v.text("Collection gap: $gap")
+            }
+        }
+        for i in 0..s.peers.len() {
+            let .Some(peer) = s.peers.get_view(i) else { continue }
+            let cls = if peer.state == "online" {
+                "cohors-badge cohors-badge-ok"
+            } else if peer.state == "revoked" {
+                "cohors-badge cohors-badge-err"
+            } else {
+                "cohors-badge cohors-badge-warn"
+            }
+            let seen_txt = match peer.last_seen {
+                .Some(ts) => "last contact $ts"
+                .None => "no contact yet"
+            }
+            let unconf_txt = if peer.unconfirmed_count > 0 {
+                ", ${peer.unconfirmed_count} unconfirmed"
+            } else {
+                ""
+            }
+            v.span { v =>
+                v.key("peer-${peer.peer_id}")
+                v.class(cls)
+                v.text("Peer ${peer.peer_id} [${peer.state}] ($seen_txt$unconf_txt)")
+            }
+        }
+    }
+}
+
+priv fn draw_banner(s: TabState, mut v: web.View<UiMsg>) {
+    let .Some(msg) = s.banner_notice else { return }
+    let cls = if s.banner_is_error {
+        "cohors-banner cohors-banner-error"
+    } else {
+        "cohors-banner cohors-banner-info"
+    }
+    v.div { v =>
+        v.class(cls)
+        v.role("status")
+        v.span { v => v.text(msg) }
+        v.button { v =>
+            v.type_attr("button")
+            v.on_click(.DismissBanner)
+            v.text("Dismiss")
+        }
+    }
+}
+
+// --- Overview Tab ---
+
+priv fn draw_overview_tab(s: TabState, mut v: web.View<UiMsg>) {
+    v.section { v =>
+        v.aria_label("Overview")
+        v.h2 { v => v.text("Overview") }
+        for g in cohors_domain.OVERVIEW_GROUPS {
+            let items = s.overview.items_for(g)
+            v.section { v =>
+                v.key("ov-${g.as_str()}")
+                v.h3 { v => v.text("${g.label()} (${items.len()})") }
+                if items.is_empty() {
+                    v.p { v => v.small { v => v.text("None.") } }
+                } else {
+                    for ii in 0..items.len() {
+                        let .Some(it) = items.get_view(ii) else { continue }
+                        draw_overview_item(s, it, g, ii, mut v)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_overview_item(
+    s: TabState,
+    it: cohors_domain.OverviewItem,
+    group: cohors_domain.OverviewGroup,
+    idx: u64,
+    mut v: web.View<UiMsg>,
+) {
+    v.article { v =>
+        v.key("ov-item-${group.as_str()}-$idx")
+        v.class("cohors-card")
+        if it.task is .Some(t) {
+            let host = s.task_hosts.get_cloned(t.id) ?? s.serving_node_id
+            let unread = s.unread_counts.get_cloned(t.id) ?? 0u64
+            v.div { v =>
+                v.strong { v => v.text("${t.key} ") }
+                v.span { v => v.text(t.title) }
+            }
+            v.div { v =>
+                v.class("cohors-card-meta")
+                v.span { v => v.class("cohors-badge"); v.text(t.status) }
+                v.span { v => v.class("cohors-badge"); v.text("Host: $host") }
+                v.span { v => v.text(it.reason) }
+                if unread > 0u64 {
+                    v.span { v => v.class("cohors-badge cohors-badge-warn"); v.text("$unread unread") }
+                }
+            }
+            v.button { v =>
+                v.type_attr("button")
+                v.on_click(.OpenOverviewTask { group, item_idx: idx })
+                v.text("Open")
+            }
+        } else {
+            v.p { v => v.text(it.reason) }
+        }
+    }
+}
+
+// --- Kanban Board Tab ---
+
+priv fn draw_board_tab(s: TabState, mut v: web.View<UiMsg>) {
+    v.section { v =>
+        v.aria_label("Kanban Board")
+        v.h2 { v => v.text("Board") }
+
+        // Filter bar
+        v.div { v =>
+            v.class("cohors-filters")
+            v.label { v =>
+                v.text("Project: ")
+                v.select { v =>
+                    v.aria_label("Filter by project")
+                    v.on_change(.SetProjectFilter)
+                    v.option { v =>
+                        v.attr("value", "")
+                        if s.project_filter.is_empty() { v.bool_attr("selected", true) }
+                        v.text("All projects")
+                    }
+                    for pi in 0..s.projects.len() {
+                        let .Some(p) = s.projects.get_view(pi) else { continue }
+                        v.option { v =>
+                            v.key("proj-opt-${p.id}")
+                            v.attr("value", p.prefix)
+                            if s.project_filter == p.prefix { v.bool_attr("selected", true) }
+                            v.text("${p.prefix} — ${p.name}")
+                        }
+                    }
+                }
+            }
+            v.label { v =>
+                v.text("Search: ")
+                v.input { v =>
+                    v.type_attr("text")
+                    v.placeholder("Filter title/description")
+                    v.value_prop(s.search_query)
+                    v.on_input(.SetSearchQuery)
+                }
+            }
+        }
+
+        // Quick create task form
+        v.details { v =>
+            v.summary { v => v.text("New Task") }
+            v.div { v =>
+                v.class("cohors-form-row")
+                v.select { v =>
+                    v.aria_label("New task project")
+                    v.on_change(.UpdateNewTaskProject)
+                    for pi in 0..s.projects.len() {
+                        let .Some(p) = s.projects.get_view(pi) else { continue }
+                        v.option { v =>
+                            v.key("new-proj-${p.id}")
+                            v.attr("value", p.prefix)
+                            if s.drafts.new_task_project == p.prefix { v.bool_attr("selected", true) }
+                            v.text(p.prefix)
+                        }
+                    }
+                }
+                v.input { v =>
+                    v.type_attr("text")
+                    v.aria_label("New task title")
+                    v.placeholder("Task title")
+                    v.value_prop(s.drafts.new_task_title)
+                    v.on_input(.UpdateNewTaskTitle)
+                }
+                v.select { v =>
+                    v.aria_label("New task priority")
+                    v.on_change(.UpdateNewTaskPriority)
+                    for pr in cohors_core.TASK_PRIORITIES {
+                        let ps = pr.as_str()
+                        v.option { v =>
+                            v.attr("value", ps)
+                            if s.drafts.new_task_priority == ps { v.bool_attr("selected", true) }
+                            v.text(ps)
+                        }
+                    }
+                }
+                v.button { v =>
+                    v.type_attr("button")
+                    v.on_click(.SubmitCreateTask)
+                    v.text("Create task")
+                }
+            }
+        }
+
+        // Kanban columns
+        v.div { v =>
+            v.class("cohors-columns")
+            for st in cohors_core.TASK_STATUSES {
+                draw_board_column(s, st.as_str(), mut v)
+            }
+        }
+    }
+}
+
+priv fn draw_board_column(s: TabState, status: str, mut v: web.View<UiMsg>) {
+    let count: u64 = 0u64
+    for i in 0..s.tasks.len() {
+        let .Some(t) = s.tasks.get_view(i) else { continue }
+        if t.status == status { count += 1u64 }
+    }
+    v.section { v =>
+        v.key("col-$status")
+        v.class("cohors-column")
+        v.h3 { v => v.text("$status ($count)") }
+        for i in 0..s.tasks.len() {
+            let .Some(t) = s.tasks.get_view(i) else { continue }
+            if t.status != status { continue }
+            draw_task_card(s, t, i, mut v)
+        }
+    }
+}
+
+priv fn draw_task_card(s: TabState, t: cohors_core.TaskSummary, task_idx: u64, mut v: web.View<UiMsg>) {
+    let host = s.task_hosts.get_cloned(t.id) ?? s.serving_node_id
+    let unread = s.unread_counts.get_cloned(t.id) ?? 0u64
+    let next_st = next_board_status(t.status)
+
+    v.article { v =>
+        v.key("card-${t.id}")
+        v.class("cohors-card")
+        v.data("task-id", t.id)
+        v.div { v =>
+            v.strong { v => v.text("${t.key} ") }
+            v.span { v => v.text(t.title) }
+        }
+        v.div { v =>
+            v.class("cohors-card-meta")
+            v.span { v => v.class("cohors-badge"); v.text("Host: $host") }
+            v.span { v => v.class("cohors-badge"); v.text(t.priority) }
+            if t.comment_count > 0 {
+                v.span { v => v.text("${t.comment_count} comments") }
+            }
+            if t.attachment_count > 0 {
+                v.span { v => v.text("${t.attachment_count} files") }
+            }
+            if unread > 0u64 {
+                v.span { v => v.class("cohors-badge cohors-badge-warn"); v.text("$unread unread") }
+            }
+        }
+        v.div { v =>
+            v.class("cohors-form-row")
+            v.button { v =>
+                v.type_attr("button")
+                v.on_click(.OpenTask { task_idx })
+                v.text("Open")
+            }
+            if next_st is .Some(nst) {
+                v.button { v =>
+                    v.type_attr("button")
+                    v.on_click(.MoveTaskStatus { task_idx, status: nst })
+                    v.text("Move -> ${nst.as_str()}")
+                }
+            }
+        }
+    }
+}
+
+priv fn next_board_status(status: str) -> Option<cohors_core.TaskStatus> {
+    if status == "backlog" { return .Some(.Todo) }
+    if status == "todo" { return .Some(.InProgress) }
+    if status == "in_progress" { return .Some(.InReview) }
+    if status == "in_review" { return .Some(.Done) }
+    .None
+}
+
+// --- Task Detail Drawer ---
+
+priv fn draw_task_drawer(s: TabState, d: TaskDetailSnapshot, mut v: web.View<UiMsg>) {
+    v.aside { v =>
+        v.key("drawer-${d.task_id}")
+        v.class("cohors-drawer")
+        v.aria_label("Task detail ${d.display_key}")
+        v.data("task-id", d.task_id)
+
+        v.div { v =>
+            v.class("cohors-topbar")
+            v.div { v =>
+                v.h2 { v => v.text("${d.display_key}: ${d.summary.title}") }
+                v.div { v =>
+                    v.class("cohors-card-meta")
+                    v.span { v => v.class("cohors-badge"); v.text("ID: ${d.task_id}") }
+                    v.span { v => v.class("cohors-badge"); v.text("Host: ${d.home_id}") }
+                    v.span { v => v.class("cohors-badge"); v.text("Workspace: ${d.workspace_id}") }
+                    v.span { v => v.class("cohors-badge"); v.text("Status: ${d.summary.status}") }
+                    v.span { v => v.class("cohors-badge"); v.text("Priority: ${d.summary.priority}") }
+                }
+            }
+            v.button { v =>
+                v.type_attr("button")
+                v.on_click(.CloseDrawer)
+                v.text("Close drawer")
+            }
+        }
+
+        if !d.summary.description.is_empty() {
+            v.p { v => v.text(d.summary.description) }
+        }
+
+        // Status transition controls (keyboard & touch accessible, no HTML5 drag-and-drop)
+        v.div { v =>
+            v.class("cohors-form-row")
+            v.strong { v => v.text("Move status: ") }
+            for st in cohors_core.TASK_STATUSES {
+                let st_str = st.as_str()
+                v.button { v =>
+                    v.key("mv-${d.task_id}-$st_str")
+                    v.type_attr("button")
+                    v.disabled(d.summary.status == st_str)
+                    v.on_click(.MoveDrawerStatus { status: st })
+                    v.text(st_str)
+                }
+            }
+        }
+
+        // Threads attached to this task
+        if !d.threads.is_empty() {
+            v.section { v =>
+                v.h3 { v => v.text("Threads (${d.threads.len()})") }
+                v.ul { v =>
+                    for ti in 0..d.threads.len() {
+                        let .Some(th) = d.threads.get_view(ti) else { continue }
+                        v.li { v =>
+                            v.key("th-${th.id}")
+                            v.text("[${th.live_status}] ${th.role_name} on Host: ${th.host_id} (${th.thread_id}) — ${th.title}")
+                        }
+                    }
+                }
+            }
+        }
+
+        // Subtasks
+        if !d.subtasks.is_empty() {
+            v.section { v =>
+                v.h3 { v => v.text("Subtasks (${d.subtasks.len()})") }
+                v.ul { v =>
+                    for si in 0..d.subtasks.len() {
+                        let .Some(sub) = d.subtasks.get_view(si) else { continue }
+                        v.li { v =>
+                            v.key("sub-${sub.id}")
+                            v.span { v => v.text("${sub.key} [${sub.status}] ${sub.title} ") }
+                            v.button { v =>
+                                v.type_attr("button")
+                                v.on_click(.OpenSubtask { sub_idx: si })
+                                v.text("Open")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Attachments + standard multipart upload form (stable task_id + CSRF nonce, zero JS)
+        v.section { v =>
+            v.h3 { v => v.text("Attachments (${d.attachments.len()})") }
+            if !d.attachments.is_empty() {
+                v.ul { v =>
+                    for ai in 0..d.attachments.len() {
+                        let .Some(att) = d.attachments.get_view(ai) else { continue }
+                        let readiness = if att.blob_state == "ready" {
+                            "ready"
+                        } else {
+                            "${att.blob_state} (${att.bytes_received}/${att.row.size_bytes} bytes)"
+                        }
+                        v.li { v =>
+                            v.key("att-${att.row.id}")
+                            v.text("${att.row.file_name} (${att.row.mime}, ${att.row.size_bytes} B) — ")
+                            v.span { v =>
+                                v.class(if att.blob_state == "ready" { "cohors-badge cohors-badge-ok" } else { "cohors-badge cohors-badge-warn" })
+                                v.text(readiness)
+                            }
+                        }
+                    }
+                }
+            }
+            v.form { v =>
+                v.attr("method", "post")
+                v.attr("enctype", "multipart/form-data")
+                v.attr("action", "/api/task/${d.task_id}/attach")
+                v.class("cohors-form-row")
+                v.input { v =>
+                    v.type_attr("hidden")
+                    v.name_attr("csrf_token")
+                    v.attr("value", s.csrf_token)
+                }
+                v.input { v =>
+                    v.type_attr("hidden")
+                    v.name_attr("sid")
+                    v.attr("value", s.sid)
+                }
+                v.input { v =>
+                    v.type_attr("file")
+                    v.name_attr("file")
+                    v.aria_label("Choose attachment file")
+                    v.required(true)
+                }
+                v.button { v =>
+                    v.type_attr("submit")
+                    v.text("Upload attachment")
+                }
+            }
+        }
+
+        // Comments + #N citation jumps + add comment form
+        v.section { v =>
+            v.h3 { v => v.text("Comments (${d.comments.len()})") }
+            for ci in 0..d.comments.len() {
+                let .Some(c) = d.comments.get_view(ci) else { continue }
+                let cid = c.item.comment.id
+                let is_focused = if s.selected_comment_id is .Some(sc) { sc == cid } else { false }
+                let cls = if is_focused {
+                    "cohors-comment cohors-comment-focused"
+                } else if c.is_unread {
+                    "cohors-comment cohors-comment-unread"
+                } else {
+                    "cohors-comment"
+                }
+                v.article { v =>
+                    v.key("cmt-$cid")
+                    v.id("comment-$cid")
+                    v.class(cls)
+                    v.div { v =>
+                        v.class("cohors-card-meta")
+                        v.strong { v => v.text(c.seq_label) }
+                        v.span { v => v.text("${c.item.comment.author_name} (${c.item.comment.kind})") }
+                        if c.is_unread {
+                            v.span { v => v.class("cohors-badge cohors-badge-warn"); v.text("Unread") }
+                        }
+                        v.span { v => v.text(c.item.comment.created_at) }
+                    }
+                    v.p { v => v.text(c.item.comment.body) }
+                    if !c.item.citations.is_empty() {
+                        v.div { v =>
+                            v.class("cohors-form-row")
+                            for ref_i in 0..c.item.citations.len() {
+                                let .Some(cit) = c.item.citations.get_view(ref_i) else { continue }
+                                v.button { v =>
+                                    v.key("jump-$cid-$ref_i")
+                                    v.type_attr("button")
+                                    v.on_click(.JumpToComment { comment_idx: ci, ref_idx: ref_i })
+                                    v.text("Jump to #${cit.seq}")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            v.div { v =>
+                v.class("cohors-form-row")
+                v.textarea { v =>
+                    v.aria_label("Add comment")
+                    v.placeholder("Write a comment (supports #N citations)")
+                    v.value_prop(s.drafts.comment_draft)
+                    v.on_input(.UpdateCommentDraft)
+                }
+                v.button { v =>
+                    v.type_attr("button")
+                    v.on_click(.SubmitComment)
+                    v.text("Post comment")
+                }
+            }
+        }
+    }
+}
+
+// --- Rex Decision Inbox Tab ---
+
+priv fn draw_inbox_tab(s: TabState, mut v: web.View<UiMsg>) {
+    v.section { v =>
+        v.aria_label("Rex Decision Inbox")
+        v.h2 { v => v.text("Rex Decision Inbox (${s.inbox_items.len()})") }
+        if s.inbox_items.is_empty() {
+            v.p { v => v.text("No inbox items.") }
+        } else {
+            for i in 0..s.inbox_items.len() {
+                let .Some(it) = s.inbox_items.get_view(i) else { continue }
+                draw_inbox_card(s, it, i, mut v)
+            }
+        }
+
+        // Private feedback draft indicator (visibly unsent until delivered to collector)
+        v.section { v =>
+            v.class("cohors-card")
+            v.h3 { v => v.text("Private Feedback Draft") }
+            v.div { v =>
+                v.class("cohors-form-row")
+                v.textarea { v =>
+                    v.aria_label("Private feedback draft")
+                    v.placeholder("Draft private reply (kept local until delivered to collector)")
+                    v.value_prop(s.drafts.private_feedback_draft)
+                    v.on_input(.UpdatePrivateFeedbackDraft)
+                }
+            }
+            if !s.drafts.private_feedback_draft.trim().is_empty() && !s.drafts.private_feedback_delivered {
+                v.p { v =>
+                    v.class("cohors-badge cohors-badge-warn")
+                    v.text("Unsent — private draft not yet delivered to collector")
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_inbox_card(s: TabState, it: cohors_core.InboxItemRow, item_idx: u64, mut v: web.View<UiMsg>) {
+    let ans_list = s.inbox_answers.get_cloned(it.id) ?? []
+    let has_pending = has_pending_in_list(ans_list)
+    let is_open = it.state == "open"
+    let note_val = s.drafts.inbox_note_drafts.get_cloned(it.id) ?? ""
+    let default_sha = match it.expected_head_sha {
+        .Some(sh) => sh.clone()
+        .None => ""
+    }
+    let sha_val = s.drafts.inbox_sha_drafts.get_cloned(it.id) ?? default_sha
+
+    v.article { v =>
+        v.key("inbox-${it.id}")
+        v.class("cohors-card")
+        v.data("inbox-id", it.id)
+
+        v.div { v =>
+            v.strong { v => v.text("${it.title} ") }
+            v.span { v => v.class("cohors-badge"); v.text(it.kind) }
+            v.span { v => v.class("cohors-badge"); v.text(it.state) }
+        }
+        v.div { v =>
+            v.class("cohors-card-meta")
+            v.span { v => v.text("ID: ${it.id}") }
+            v.span { v => v.text("Host / Owner: ${it.owner_id}") }
+            if it.task_key is .Some(tk) {
+                v.span { v => v.text("Task: $tk") }
+            }
+            if it.run_id is .Some(rid) {
+                v.span { v => v.text("Run: $rid") }
+            }
+        }
+        v.p { v => v.text(it.summary) }
+
+        if it.kind == "merge_approval" {
+            v.div { v =>
+                v.class("cohors-card-meta")
+                if it.expected_head_sha is .Some(sha) {
+                    v.code { v => v.text("Expected Head SHA: $sha") }
+                }
+            }
+        }
+
+        // Display persisted answers & receipts (survives reload!)
+        for ai in 0..ans_list.len() {
+            let .Some(ans) = ans_list.get_view(ai) else { continue }
+            if ans.state == "pending" {
+                v.div { v =>
+                    v.class("cohors-badge cohors-badge-warn")
+                    v.text("Pending — waiting for ${ans.owner_id} (choice: ${ans.choice})")
+                }
+            } else if ans.state == "accepted" {
+                v.div { v =>
+                    v.class("cohors-badge cohors-badge-ok")
+                    v.text("Accepted: ${ans.choice}")
+                }
+            } else {
+                let reason = ans.reason ?? "rejected"
+                v.div { v =>
+                    v.class("cohors-badge cohors-badge-err")
+                    v.text("Refused: $reason")
+                }
+            }
+        }
+
+        if it.state == "resolved" {
+            if it.resolution_choice is .Some(ch) {
+                v.div { v =>
+                    v.class("cohors-badge cohors-badge-ok")
+                    v.text("Resolved choice: $ch")
+                }
+            }
+        }
+
+        if is_open {
+            if it.kind == "fyi" {
+                v.div { v =>
+                    v.class("cohors-form-row")
+                    v.button { v =>
+                        v.type_attr("button")
+                        v.disabled(has_pending)
+                        v.on_click(.ResolveInboxFyi { item_idx })
+                        v.text("Dismiss FYI")
+                    }
+                }
+            } else if it.kind == "app_message" {
+                v.div { v =>
+                    v.class("cohors-form-row")
+                    v.textarea { v =>
+                        v.aria_label("App message reply")
+                        v.placeholder("Write reply to app user")
+                        v.value_prop(note_val)
+                        v.on_input(.UpdateInboxNote { item_idx })
+                    }
+                    v.button { v =>
+                        v.type_attr("button")
+                        v.disabled(has_pending)
+                        v.on_click(.ResolveInboxReply { item_idx })
+                        v.text("Send reply")
+                    }
+                }
+            } else {
+                if it.kind == "merge_approval" {
+                    v.div { v =>
+                        v.class("cohors-form-row")
+                        v.label { v =>
+                            v.text("Confirm Head SHA: ")
+                            v.input { v =>
+                                v.type_attr("text")
+                                v.aria_label("Confirm head SHA for ${it.id}")
+                                v.value_prop(sha_val)
+                                v.on_input(.UpdateInboxHeadSha { item_idx })
+                            }
+                        }
+                    }
+                }
+                v.div { v =>
+                    v.class("cohors-form-row")
+                    v.input { v =>
+                        v.type_attr("text")
+                        v.aria_label("Decision note for ${it.id}")
+                        v.placeholder("Optional note")
+                        v.value_prop(note_val)
+                        v.on_input(.UpdateInboxNote { item_idx })
+                    }
+                    let choices = decode_choices_json(it.choices_json)
+                    if choices.is_empty() {
+                        v.button { v =>
+                            v.type_attr("button")
+                            v.disabled(has_pending)
+                            v.on_click(.ResolveInboxDefault { item_idx, approve: true })
+                            v.text("Approve")
+                        }
+                        v.button { v =>
+                            v.type_attr("button")
+                            v.disabled(has_pending)
+                            v.on_click(.ResolveInboxDefault { item_idx, approve: false })
+                            v.text("Reject")
+                        }
+                    } else {
+                        for ci in 0..choices.len() {
+                            let .Some(ch) = choices.get_cloned(ci) else { continue }
+                            v.button { v =>
+                                v.key("choice-${it.id}-$ci")
+                                v.type_attr("button")
+                                v.disabled(has_pending)
+                                v.on_click(.ResolveInboxChoice { item_idx, choice_idx: ci })
+                                v.text(ch)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn has_pending_in_list(list: Vec<PendingAnswerDisplay>) -> bool {
+    for i in 0..list.len() {
+        let .Some(a) = list.get_view(i) else { continue }
+        if a.state == "pending" { return true }
+    }
+    false
+}
+
+// --- Active Dux Runs Tab ---
+
+priv fn draw_runs_tab(s: TabState, mut v: web.View<UiMsg>) {
+    v.section { v =>
+        v.aria_label("Active dux runs")
+        v.h2 { v => v.text("Dux Runs (${s.runs.len()})") }
+        if s.runs.is_empty() {
+            v.p { v => v.text("No workflow runs.") }
+            return
+        }
+        v.table { v =>
+            v.class("cohors-table")
+            v.thead { v =>
+                v.tr { v =>
+                    v.th { v => v.text("Run") }
+                    v.th { v => v.text("Task") }
+                    v.th { v => v.text("Host") }
+                    v.th { v => v.text("Repo / Branch") }
+                    v.th { v => v.text("Phase") }
+                    v.th { v => v.text("Head SHA") }
+                    v.th { v => v.text("Thread") }
+                }
+            }
+            v.tbody { v =>
+                for i in 0..s.runs.len() {
+                    let .Some(r) = s.runs.get_view(i) else { continue }
+                    v.tr { v =>
+                        v.key("run-${r.run_id}")
+                        v.td { v => v.text(r.run_id) }
+                        v.td { v => v.text(r.task_key ?? r.task_id) }
+                        v.td { v => v.text(r.host_id) }
+                        v.td { v => v.text("${r.repo_id} (${r.branch})") }
+                        v.td { v => v.text("${r.phase} (gen ${r.generation})") }
+                        v.td { v => v.code { v => v.text(r.head_sha ?? "-") } }
+                        v.td { v => v.text(r.active_thread_id ?? "-") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// --- Conflicts Tab ---
+
+priv fn draw_conflicts_tab(s: TabState, mut v: web.View<UiMsg>) {
+    v.section { v =>
+        v.aria_label("Sync conflicts")
+        v.h2 { v => v.text("Conflicts (${s.conflicts.len()})") }
+        if s.conflicts.is_empty() {
+            v.p { v => v.text("No unresolved conflicts.") }
+            return
+        }
+        for ci in 0..s.conflicts.len() {
+            let .Some(c) = s.conflicts.get_view(ci) else { continue }
+            v.article { v =>
+                v.key("conflict-${c.entity_id}-${c.field}-$ci")
+                v.class("cohors-card")
+                v.h3 { v => v.text("${c.kind} ${c.entity_id} — field: ${c.field}") }
+                v.p { v => v.text(c.reason) }
+                v.div { v =>
+                    v.class("cohors-conflict-grid")
+                    for hi in 0..c.heads.len() {
+                        let .Some(h) = c.heads.get_view(hi) else { continue }
+                        v.div { v =>
+                            v.key("head-$ci-$hi")
+                            v.class("cohors-card")
+                            v.div { v =>
+                                v.strong { v => v.text("Machine: ${h.author_node}") }
+                                v.small { v => v.text(" (${h.origin}:${h.seq})") }
+                            }
+                            v.pre { v => v.code { v => v.text(h.value_json) } }
+                            if c.field != "lifecycle" {
+                                v.button { v =>
+                                    v.type_attr("button")
+                                    v.on_click(.ResolveFieldConflict { conflict_idx: ci, head_idx: hi })
+                                    v.text("Choose this value")
+                                }
+                            }
+                        }
+                    }
+                }
+                if c.field == "lifecycle" {
+                    v.div { v =>
+                        v.class("cohors-form-row")
+                        v.button { v =>
+                            v.type_attr("button")
+                            v.on_click(.RestoreTombstonedTask { conflict_idx: ci })
+                            v.text("Restore task")
+                        }
+                        v.button { v =>
+                            v.type_attr("button")
+                            v.on_click(.ConfirmDeleteTask { conflict_idx: ci })
+                            v.text("Confirm delete")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// --- Settings & Projects Tab ---
+
+priv fn draw_settings_tab(s: TabState, mut v: web.View<UiMsg>) {
+    v.section { v =>
+        v.aria_label("Settings and Projects")
+        v.h2 { v => v.text("Settings & Projects") }
+
+        v.section { v =>
+            v.class("cohors-card")
+            v.h3 { v => v.text("Shared Configuration") }
+            v.div { v =>
+                v.class("cohors-form-row")
+                v.label { v =>
+                    v.text("Default base ref: ")
+                    v.input { v =>
+                        v.type_attr("text")
+                        v.value_prop(s.drafts.config_base_ref)
+                        v.on_input(.UpdateConfigBaseRef)
+                    }
+                }
+                v.label { v =>
+                    v.text("Dux rotation: ")
+                    v.input { v =>
+                        v.type_attr("text")
+                        v.value_prop(s.drafts.config_dux_threshold)
+                        v.on_input(.UpdateConfigDuxThreshold)
+                    }
+                }
+                v.label { v =>
+                    v.text("Praefectus rotation: ")
+                    v.input { v =>
+                        v.type_attr("text")
+                        v.value_prop(s.drafts.config_praefectus_threshold)
+                        v.on_input(.UpdateConfigPraefectusThreshold)
+                    }
+                }
+                v.label { v =>
+                    v.text("Refresh (s): ")
+                    v.input { v =>
+                        v.type_attr("text")
+                        v.value_prop(s.drafts.config_refresh_secs)
+                        v.on_input(.UpdateConfigRefreshSecs)
+                    }
+                }
+                v.button { v =>
+                    v.type_attr("button")
+                    v.on_click(.SubmitSaveConfig)
+                    v.text("Save config")
+                }
+            }
+        }
+
+        v.section { v =>
+            v.class("cohors-card")
+            v.h3 { v => v.text("Projects (${s.projects.len()})") }
+            v.ul { v =>
+                for i in 0..s.projects.len() {
+                    let .Some(p) = s.projects.get_view(i) else { continue }
+                    v.li { v =>
+                        v.key("set-proj-${p.id}")
+                        v.text("${p.prefix} — ${p.name} (next #${p.next_task_number})")
+                    }
+                }
+            }
+            v.div { v =>
+                v.class("cohors-form-row")
+                v.input { v =>
+                    v.type_attr("text")
+                    v.placeholder("Project name")
+                    v.value_prop(s.drafts.new_project_name)
+                    v.on_input(.UpdateNewProjectName)
+                }
+                v.input { v =>
+                    v.type_attr("text")
+                    v.placeholder("PREFIX")
+                    v.value_prop(s.drafts.new_project_prefix)
+                    v.on_input(.UpdateNewProjectPrefix)
+                }
+                v.button { v =>
+                    v.type_attr("button")
+                    v.on_click(.SubmitCreateProject)
+                    v.text("Create project")
+                }
+            }
+        }
+    }
+}
+
+// --- Small pure counters ---
+
+priv fn count_open_inbox(items: Vec<cohors_core.InboxItemRow>) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..items.len() {
+        let .Some(it) = items.get_view(i) else { continue }
+        if it.state == "open" { n += 1u64 }
+    }
+    n
+}
+
+priv fn count_active_runs(runs: Vec<cohors_core.WorkflowRunRow>) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..runs.len() {
+        let .Some(r) = runs.get_view(i) else { continue }
+        if r.phase != "done" && r.phase != "failed" && r.phase != "canceled" {
+            n += 1u64
+        }
+    }
+    n
+}

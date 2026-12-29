@@ -1,0 +1,21 @@
+/// Live blood-web board & Rex decision inbox UI (`cohors_board_web`):
+/// - Server-owned `web.LiveSession<TabState, UiMsg>` per tab (`std.SecureMap`, cap 32, idle-evicted)
+/// - Principal-bound sessions, per-tab CSRF nonce, revocation enforcement
+/// - Plain semantic HTML/CSS in light & dark mode (`data-bw-theme` + `prefers-color-scheme`)
+/// - Overview, Kanban Board, Task Detail Drawer (with multipart attach form & `#N` jumps),
+///   Rex Decision Inbox, Active `dux` Runs, Conflicts, and Settings & Projects.
+Package {
+    name: "cohors_board_web"
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
+    deps: [
+        Dep { name: "cohors_core", caps: [] }
+        Dep { name: "cohors_store", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "cohors_replica", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "cohors_domain", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+        Dep { name: "cohors_rex_inbox", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+        Dep { name: "cohors_dux", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "web", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "0cad9e775519704e4b986a0b8c9a15ffa6078bd4", path: "pkg/web" } }
+    ]
+}

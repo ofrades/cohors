@@ -925,3 +925,54 @@ test "cross-principal sid reuse is refused and revocation expires sessions durin
         assert !hub.has_session(sid_desk)
     }
 }
+
+test "issue scopes, project totals, search and drawer edits use visible tasks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors_ui_issues")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let store = cohors_store.Store.open(std.path.join(tmp.path(), "cohors.db"))?
+        defer cohors_store.Store.close(move store)
+        let _ = setup_single_desktop(mut store)?
+        let principal = desktop_principal()
+        let caller = principal.to_caller_context("desktop")
+        let _ = cohors_domain.create_project(mut store, caller,
+            cohors_domain.CreateProjectInput { name: "Work", prefix: "WRK" }, "work")?
+        let task = cohors_domain.create_task(mut store, caller,
+            cohors_domain.CreateTaskInput { project: "HOM", title: "First issue" }, "first")?
+        let _ = cohors_domain.create_task(mut store, caller,
+            cohors_domain.CreateTaskInput { project: "WRK", title: "Later issue", status: "backlog" }, "later")?
+        let hub = BoardUiHub.new(store.sip_key())
+        let sid = BoardUiHub.mint_sid()?
+        let html = hub.render_initial_page(mut store, principal, sid, "/board")?
+        assert html.contains("First issue")
+        assert html.contains("Later issue")
+        assert html.contains("issue-group")
+        assert dispatch_msg(mut hub, mut store, principal, sid, .SetScope { scope: .Backlog }, web.EVENT_CLICK, "") is .Ok(_)
+        let .Some(backlog) = hub.render_current_html(sid) else { assert false; return () }
+        assert !backlog.contains("First issue")
+        assert backlog.contains("Later issue")
+        assert dispatch_msg(mut hub, mut store, principal, sid, .SetScope { scope: .Active }, web.EVENT_CLICK, "") is .Ok(_)
+        let .Some(active) = hub.render_current_html(sid) else { assert false; return () }
+        assert active.contains("First issue")
+        assert !active.contains("Later issue")
+        assert dispatch_msg(mut hub, mut store, principal, sid, .SetScope { scope: .All }, web.EVENT_CLICK, "") is .Ok(_)
+        assert dispatch_msg(mut hub, mut store, principal, sid, .SelectProject { index: 0u64 }, web.EVENT_CLICK, "") is .Ok(_)
+        let .Some(home) = hub.render_current_html(sid) else { assert false; return () }
+        assert !home.contains("Later issue")
+        assert home.contains("Board (2)")
+        assert dispatch_msg(mut hub, mut store, principal, sid, .SetSearchQuery, web.EVENT_INPUT, "missing") is .Ok(_)
+        let .Some(empty) = hub.render_current_html(sid) else { assert false; return () }
+        assert empty.contains("No issues")
+        assert empty.contains("Board (2)")
+        assert empty.contains("Home, issue count 1")
+        assert empty.contains("Work, issue count 1")
+        assert dispatch_msg(mut hub, mut store, principal, sid, .SetSearchQuery, web.EVENT_INPUT, "") is .Ok(_)
+        assert dispatch_msg(mut hub, mut store, principal, sid, .OpenTask { task_idx: 0u64 }, web.EVENT_CLICK, "") is .Ok(_)
+        assert dispatch_msg(mut hub, mut store, principal, sid, .EditTitle, web.EVENT_INPUT, "Updated issue") is .Ok(_)
+        assert dispatch_msg(mut hub, mut store, principal, sid, .EditDescription, web.EVENT_INPUT, "New description") is .Ok(_)
+        assert dispatch_msg(mut hub, mut store, principal, sid, .SaveTask, web.EVENT_CLICK, "") is .Ok(_)
+        let saved = cohors_domain.show_task(mut store, task.key)?
+        assert saved.summary.title == "Updated issue"
+        assert saved.summary.description == "New description"
+    }
+}

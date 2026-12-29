@@ -4,7 +4,6 @@ namespace cohors_board_web
 //
 // Zero-trap discipline: NEVER index slices/Vecs with raw `[i]`; always use
 // `get_view`. All text & attribute values are escaped by `web.View`.
-// Plain semantic HTML/CSS only — visual polish is deferred.
 
 /// Draws the entire Cohors web application into `v`.
 pub fn draw_app(s: TabState, mut v: web.View<UiMsg>) {
@@ -48,11 +47,34 @@ priv fn draw_topbar(s: TabState, mut v: web.View<UiMsg>) {
             v.class("cohors-nav")
             v.aria_label("Primary navigation")
             draw_nav_button(s.active_tab, .Overview, "Overview", mut v)
-            draw_nav_button(s.active_tab, .Board, "Board (${s.tasks.len()})", mut v)
+            draw_nav_button(s.active_tab, .Board, "Board (${s.task_hosts.len()})", mut v)
             draw_nav_button(s.active_tab, .Inbox, "Rex Inbox ($open_inbox)", mut v)
             draw_nav_button(s.active_tab, .Runs, "Dux Runs ($active_runs)", mut v)
             draw_nav_button(s.active_tab, .Conflicts, "Conflicts ($conflict_cnt)", mut v)
             draw_nav_button(s.active_tab, .Settings, "Settings", mut v)
+        }
+        v.nav { v =>
+            v.class("projects")
+            v.aria_label("Projects")
+            v.small { v => v.text("Projects") }
+            v.button { v =>
+                v.on_click(.AllProjects)
+                if s.active_tab == .Board && s.project_filter.is_empty() { v.aria("current", "page") }
+                v.text("All projects")
+                v.span { v => v.text("${s.task_hosts.len()}") }
+            }
+            for i in 0..s.projects.len() {
+                let .Some(p) = s.projects.get_view(i) else { continue }
+                let count = s.project_counts.get_cloned(p.id) ?? 0u64
+                v.button { v =>
+                    v.key("project-${p.id}")
+                    v.aria_label("${p.name}, issue count $count")
+                    v.on_click(.SelectProject { index: i })
+                    if s.active_tab == .Board && s.project_filter == p.prefix { v.aria("current", "page") }
+                    v.text(p.name)
+                    v.span { v => v.text("$count") }
+                }
+            }
         }
         v.button { v =>
             v.type_attr("button")
@@ -230,41 +252,34 @@ priv fn draw_overview_item(
 
 priv fn draw_board_tab(s: TabState, mut v: web.View<UiMsg>) {
     v.section { v =>
-        v.aria_label("Kanban Board")
-        v.h2 { v => v.text("Board") }
-
-        // Filter bar
+        v.class("issues")
+        v.aria_label("Issues")
+        v.h2 { v =>
+            if s.project_filter.is_empty() { v.text("All projects") }
+            for p in s.projects {
+                if p.prefix == s.project_filter { v.text(p.name) }
+            }
+        }
         v.div { v =>
             v.class("cohors-filters")
-            v.label { v =>
-                v.text("Project: ")
-                v.select { v =>
-                    v.aria_label("Filter by project")
-                    v.on_change(.SetProjectFilter)
-                    v.option { v =>
-                        v.attr("value", "")
-                        if s.project_filter.is_empty() { v.bool_attr("selected", true) }
-                        v.text("All projects")
-                    }
-                    for pi in 0..s.projects.len() {
-                        let .Some(p) = s.projects.get_view(pi) else { continue }
-                        v.option { v =>
-                            v.key("proj-opt-${p.id}")
-                            v.attr("value", p.prefix)
-                            if s.project_filter == p.prefix { v.bool_attr("selected", true) }
-                            v.text("${p.prefix} — ${p.name}")
-                        }
-                    }
+            for scope in [IssueScope.Active, .Backlog, .All] {
+                let label = match scope {
+                    .Active => "Active"
+                    .Backlog => "Backlog"
+                    .All => "All issues"
+                }
+                v.button { v =>
+                    v.on_click(.SetScope { scope })
+                    v.aria("pressed", if s.drafts.scope == scope { "true" } else { "false" })
+                    v.text(label)
                 }
             }
-            v.label { v =>
-                v.text("Search: ")
-                v.input { v =>
-                    v.type_attr("text")
-                    v.placeholder("Filter title/description")
-                    v.value_prop(s.search_query)
-                    v.on_input(.SetSearchQuery)
-                }
+            v.input { v =>
+                v.type_attr("search")
+                v.aria_label("Search title or description")
+                v.placeholder("Search issues…")
+                v.value_prop(s.search_query)
+                v.on_input(.SetSearchQuery)
             }
         }
 
@@ -313,74 +328,79 @@ priv fn draw_board_tab(s: TabState, mut v: web.View<UiMsg>) {
             }
         }
 
-        // Kanban columns
-        v.div { v =>
-            v.class("cohors-columns")
-            for st in cohors_core.TASK_STATUSES {
-                draw_board_column(s, st.as_str(), mut v)
+        let visible = 0u64
+        for st in [cohors_core.TaskStatus.InReview, .InProgress, .Todo, .Backlog, .Done, .Canceled] {
+            if s.drafts.scope == .Backlog && st != .Backlog { continue }
+            if s.drafts.scope == .Active && (st == .Backlog || st == .Done || st == .Canceled) { continue }
+            let status = st.as_str()
+            let count = 0u64
+            for t in s.tasks {
+                if t.status == status { count += 1u64 }
+            }
+            if count == 0u64 { continue }
+            visible += count
+            v.details { v =>
+                v.key("group-$status")
+                v.class("issue-group")
+                v.data("status", status)
+                v.bool_attr("open", true)
+                v.summary { v =>
+                    v.span { v => v.class("status-dot") }
+                    v.text(status_label(st))
+                    v.small { v => v.text("$count") }
+                }
+                for i in 0..s.tasks.len() {
+                    let .Some(t) = s.tasks.get_view(i) else { continue }
+                    if t.status == status { draw_issue(s, t, i, mut v) }
+                }
             }
         }
-    }
-}
-
-priv fn draw_board_column(s: TabState, status: str, mut v: web.View<UiMsg>) {
-    let count: u64 = 0u64
-    for i in 0..s.tasks.len() {
-        let .Some(t) = s.tasks.get_view(i) else { continue }
-        if t.status == status { count += 1u64 }
-    }
-    v.section { v =>
-        v.key("col-$status")
-        v.class("cohors-column")
-        v.h3 { v => v.text("$status ($count)") }
-        for i in 0..s.tasks.len() {
-            let .Some(t) = s.tasks.get_view(i) else { continue }
-            if t.status != status { continue }
-            draw_task_card(s, t, i, mut v)
+        if visible == 0u64 {
+            v.p { v => v.text("No issues in this view. Try another filter or create a task.") }
         }
     }
 }
 
-priv fn draw_task_card(s: TabState, t: cohors_core.TaskSummary, task_idx: u64, mut v: web.View<UiMsg>) {
+priv fn status_label(st: cohors_core.TaskStatus) -> str {
+    match st {
+        .InReview => "In review"
+        .InProgress => "In progress"
+        .Todo => "Todo"
+        .Backlog => "Backlog"
+        .Done => "Done"
+        .Canceled => "Canceled"
+    }
+}
+
+priv fn draw_issue(s: TabState, t: cohors_core.TaskSummary, task_idx: u64, mut v: web.View<UiMsg>) {
     let host = s.task_hosts.get_cloned(t.id) ?? s.serving_node_id
     let unread = s.unread_counts.get_cloned(t.id) ?? 0u64
-    let next_st = next_board_status(t.status)
-
     v.article { v =>
         v.key("card-${t.id}")
-        v.class("cohors-card")
+        v.class("issue")
         v.data("task-id", t.id)
-        v.div { v =>
-            v.strong { v => v.text("${t.key} ") }
-            v.span { v => v.text(t.title) }
+        v.button { v =>
+            v.class("issue-open")
+            v.on_click(.OpenTask { task_idx })
+            v.attr("title", "${t.key} · ${t.title} · Host: $host")
+            v.span { v => v.class("issue-key"); v.text(t.key) }
+            v.span { v => v.class("status-dot") }
+            v.span { v => v.class("issue-title"); v.text(t.title) }
+            if unread > 0u64 { v.small { v => v.class("cohors-badge-warn"); v.text("$unread unread") } }
+            for label in t.labels {
+                v.small { v => v.class("issue-label"); v.text(label) }
+            }
+            if t.comment_count > 0 { v.small { v => v.class("issue-meta"); v.text("${t.comment_count} comments") } }
+            if t.due_date is .Some(date) { v.small { v => v.class("issue-meta"); v.text(date) } }
+            v.small { v => v.data("priority", t.priority); v.text(t.priority) }
         }
-        v.div { v =>
-            v.class("cohors-card-meta")
-            v.span { v => v.class("cohors-badge"); v.text("Host: $host") }
-            v.span { v => v.class("cohors-badge"); v.text(t.priority) }
-            if t.comment_count > 0 {
-                v.span { v => v.text("${t.comment_count} comments") }
-            }
-            if t.attachment_count > 0 {
-                v.span { v => v.text("${t.attachment_count} files") }
-            }
-            if unread > 0u64 {
-                v.span { v => v.class("cohors-badge cohors-badge-warn"); v.text("$unread unread") }
-            }
-        }
-        v.div { v =>
-            v.class("cohors-form-row")
+        if next_board_status(t.status) is .Some(nst) {
             v.button { v =>
-                v.type_attr("button")
-                v.on_click(.OpenTask { task_idx })
-                v.text("Open")
-            }
-            if next_st is .Some(nst) {
-                v.button { v =>
-                    v.type_attr("button")
-                    v.on_click(.MoveTaskStatus { task_idx, status: nst })
-                    v.text("Move -> ${nst.as_str()}")
-                }
+                v.class("advance")
+                v.aria_label("Move ${t.key} to ${status_label(nst)}")
+                v.attr("title", "Move to ${status_label(nst)}")
+                v.on_click(.MoveTaskStatus { task_idx, status: nst })
+                v.text("→")
             }
         }
     }
@@ -427,6 +447,29 @@ priv fn draw_task_drawer(s: TabState, d: TaskDetailSnapshot, mut v: web.View<UiM
             v.p { v => v.text(d.summary.description) }
         }
 
+        v.details { v =>
+            v.summary { v => v.text("Edit task") }
+            v.div { v =>
+                v.class("edit-task")
+                v.input { v =>
+                    v.type_attr("text")
+                    v.aria_label("Task title")
+                    v.value_prop(s.drafts.edit_title ?? d.summary.title)
+                    v.on_input(.EditTitle)
+                }
+                v.textarea { v =>
+                    v.aria_label("Task description")
+                    v.value_prop(s.drafts.edit_description ?? d.summary.description)
+                    v.on_input(.EditDescription)
+                }
+                v.button { v =>
+                    v.disabled(s.drafts.edit_title is .None && s.drafts.edit_description is .None)
+                    v.on_click(.SaveTask)
+                    v.text("Save changes")
+                }
+            }
+        }
+
         // Status transition controls (keyboard & touch accessible, no HTML5 drag-and-drop)
         v.div { v =>
             v.class("cohors-form-row")
@@ -438,7 +481,7 @@ priv fn draw_task_drawer(s: TabState, d: TaskDetailSnapshot, mut v: web.View<UiM
                     v.type_attr("button")
                     v.disabled(d.summary.status == st_str)
                     v.on_click(.MoveDrawerStatus { status: st })
-                    v.text(st_str)
+                    v.text(status_label(st))
                 }
             }
         }

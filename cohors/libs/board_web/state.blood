@@ -160,9 +160,18 @@ pub struct TaskDetailSnapshot {
     pub threads: Vec<cohors_core.TaskThreadRow>
 }
 
-/// Unsent form drafts preserved across `broadcast_refresh` SSE updates.
+@derive(Copy, Eq, Show)
+pub enum IssueScope {
+    Active
+    Backlog
+    All
+}
+
 @derive(Eq, Show)
 pub struct TabDrafts {
+    pub scope: IssueScope = .All
+    pub edit_title: Option<str> = .None
+    pub edit_description: Option<str> = .None
     pub comment_draft: str = ""
     pub new_task_project: str = ""
     pub new_task_title: str = ""
@@ -222,6 +231,7 @@ pub struct TabState {
     pub overview: cohors_domain.Overview
     pub projects: Vec<cohors_core.ProjectRow>
     pub tasks: Vec<cohors_core.TaskSummary>
+    pub project_counts: Map<str, u64>
     pub task_hosts: Map<str, str>
     pub unread_counts: Map<str, u64>
     pub drawer: Option<TaskDetailSnapshot>
@@ -244,7 +254,12 @@ pub struct TabState {
 @derive(Copy, Eq, Show)
 pub enum UiMsg {
     SelectTab { tab: ActiveTab }
-    SetProjectFilter
+    SelectProject { index: u64 }
+    AllProjects
+    SetScope { scope: IssueScope }
+    EditTitle
+    EditDescription
+    SaveTask
     SetSearchQuery
     OpenTask { task_idx: u64 }
     OpenOverviewTask { group: cohors_domain.OverviewGroup, item_idx: u64 }
@@ -486,9 +501,9 @@ pub fn BoardUiHub.render_initial_page(
         live: move live,
         last_resume_frame: resume_raw,
     }
+    let shell = render_document_shell(inner, actual_sid, sess.csrf_token)
     hub.sessions.insert(actual_sid.clone(), move sess)
-
-    render_document_shell(inner, actual_sid)
+    shell
 }
 
 /// Returns `(event_id, b64_bwop)` for the initial SSE frame of `sid`, or `.None` if unknown.
@@ -765,10 +780,53 @@ priv fn apply_ui_msg(
                 reload_into(mut store, mut state, clock_trusted, collection_gap_warning)?
                 return .Ok(AppliedMsg { mutated_store: false, resolve_outcome: .None, notice: .None })
             }
-            .SetProjectFilter => {
-                state.project_filter = value.trim()
+            .SelectProject { index } => {
+                let .Some(project) = state.projects.get_cloned(index) else {
+                    fail cohors_core.CohorsError.not_found("project_index", "$index")
+                }
+                state.project_filter = project.prefix
+                state.drafts.new_task_project = state.project_filter.clone()
+                state.active_tab = .Board
                 reload_into(mut store, mut state, clock_trusted, collection_gap_warning)?
                 return .Ok(AppliedMsg { mutated_store: false, resolve_outcome: .None, notice: .None })
+            }
+            .AllProjects => {
+                state.project_filter = ""
+                state.active_tab = .Board
+                reload_into(mut store, mut state, clock_trusted, collection_gap_warning)?
+                return .Ok(AppliedMsg { mutated_store: false, resolve_outcome: .None, notice: .None })
+            }
+            .SetScope { scope } => {
+                state.drafts.scope = scope
+                return .Ok(AppliedMsg { mutated_store: false, resolve_outcome: .None, notice: .None })
+            }
+            .EditTitle => {
+                state.drafts.edit_title = .Some(value.clone())
+                return .Ok(AppliedMsg { mutated_store: false, resolve_outcome: .None, notice: .None })
+            }
+            .EditDescription => {
+                state.drafts.edit_description = .Some(value.clone())
+                return .Ok(AppliedMsg { mutated_store: false, resolve_outcome: .None, notice: .None })
+            }
+            .SaveTask => {
+                let .Some(d) = state.drawer else {
+                    fail cohors_core.CohorsError.not_found("drawer", "none")
+                }
+                let key = cohors_replica.display_task_key(mut store, d.task_id)?
+                let _ = cohors_domain.update_task(
+                    mut store, caller, key,
+                    cohors_domain.UpdateTaskInput {
+                        title: state.drafts.edit_title.clone(),
+                        description: state.drafts.edit_description.clone(),
+                    },
+                    "ui-edit:${mint_random_token()?}",
+                )?
+                state.drafts.edit_title = .None
+                state.drafts.edit_description = .None
+                state.banner_notice = .Some("Saved $key")
+                state.banner_is_error = false
+                reload_into(mut store, mut state, clock_trusted, collection_gap_warning)?
+                return .Ok(AppliedMsg { mutated_store: true, resolve_outcome: .None, notice: .Some("Saved $key") })
             }
             .SetSearchQuery => {
                 state.search_query = value.clone()
@@ -1117,6 +1175,8 @@ priv fn open_task_by_id(
 ) -> AppliedMsg
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { cohors_core.CohorsError } {
+    state.drafts.edit_title = .None
+    state.drafts.edit_description = .None
     state.selected_task_id = .Some(task_id.clone())
     state.selected_comment_id = .None
     let detail = load_task_detail(mut store, task_id)?
@@ -1323,7 +1383,7 @@ priv fn load_tab_state(
             all: true,
         },
     )?
-    let task_hosts = load_task_hosts(mut store)?
+    let (task_hosts, project_counts) = load_task_hosts(mut store)?
     let unread_counts = cohors_domain.unread_counts(mut store)?
     let inbox_items = cohors_rex_inbox.list_items(mut store, cohors_rex_inbox.ListInboxFilter.all())?
     let inbox_answers = load_inbox_answers(mut store, inbox_items)?
@@ -1384,6 +1444,7 @@ priv fn load_tab_state(
         projects,
         tasks,
         task_hosts,
+        project_counts,
         unread_counts,
         drawer,
         inbox_items,
@@ -1520,15 +1581,21 @@ priv fn load_task_detail(
     }
 }
 
-priv fn load_task_hosts(mut store: cohors_store.Store) -> Map<str, str>
+priv fn load_task_hosts(mut store: cohors_store.Store) -> (Map<str, str>, Map<str, u64>)
     needs { std.sys.Fs }
     fails { cohors_core.CohorsError } {
-    let rows = store.query("SELECT id, home_id FROM tasks")?
+    let rows = store.query("SELECT id, home_id, project_id FROM tasks")?
     let out: Map<str, str> = Map.new()
+    let counts: Map<str, u64> = Map.new()
     for i in 0..rows.len() {
-        out.insert(col_str(rows, i, 0), col_str(rows, i, 1))
+        let id = col_str(rows, i, 0)
+        if !cohors_replica.is_entity_visible(mut store, id)? { continue }
+        let project = col_str(rows, i, 2)
+        let count = counts.get_cloned(project) ?? 0u64
+        counts.insert(project, count + 1u64)
+        out.insert(id, col_str(rows, i, 1))
     }
-    out
+    (out, counts)
 }
 
 priv fn load_inbox_answers(
@@ -1753,9 +1820,10 @@ pub fn parse_sse_bwop(raw_sse: str) -> Option<(str, str)> {
     .Some((id, data))
 }
 
-priv fn render_document_shell(inner_html: str, sid: str) -> str {
+priv fn render_document_shell(inner_html: str, sid: str, csrf: str) -> str {
     let safe_sid = escape_attr(sid)
-    "<!doctype html><html lang=\"en\" data-bw-theme-init><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Cohors Board</title><link rel=\"stylesheet\" href=\"/assets/base.css\"></head><body><div id=\"app\">$inner_html</div><script type=\"module\">import{connectLive,initClientOps}from'/assets/blood-dom.min.js';initClientOps();connectLive('/events?sid=$safe_sid','/event?sid=$safe_sid',document.getElementById('app'));</script></body></html>"
+    let safe_csrf = escape_attr(csrf)
+    "<!doctype html><html lang=\"en\" data-bw-theme-init><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Cohors Board</title><link rel=\"stylesheet\" href=\"/assets/base.css\"></head><body><div id=\"app\" data-csrf=\"$safe_csrf\">$inner_html</div><script type=\"module\">import{connectLive,initClientOps}from'/assets/blood-dom.min.js';initClientOps();connectLive('/events?sid=$safe_sid','/event?sid=$safe_sid',document.getElementById('app'));</script></body></html>"
 }
 
 priv fn escape_attr(raw: str) -> str {

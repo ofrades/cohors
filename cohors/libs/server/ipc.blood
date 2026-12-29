@@ -1143,7 +1143,7 @@ pub fn BootstrapServer.open(data_dir: str, sock_path: str) -> BootstrapServer
     let db_path = "$data_dir/cohors.sqlite3"
     let store = cohors_store.Store.open(db_path)?
     let empty_check: Result<bool, cohors_core.CohorsError> = try {
-        let changes_n = store.scalar_i64("SELECT COUNT(*) FROM changes")? ?? 0i64
+        let changes_n = store.scalar_i64("SELECT COUNT(*) FROM change_log")? ?? 0i64
         let tasks_n = store.scalar_i64("SELECT COUNT(*) FROM tasks")? ?? 0i64
         let already_fin = cohors_replica.meta_get(mut store, "bootstrap.finalized")? is .Some
         changes_n == 0i64 && tasks_n == 0i64 && !already_fin
@@ -1276,7 +1276,7 @@ priv fn handle_bootstrap_op(mut srv: BootstrapServer, req: IpcRequest) -> IpcRes
     }
     if op == "bootstrap.verify" {
         let res: Result<BootstrapVerifyResult, cohors_core.CohorsError> = try {
-            let changes_count = srv.store.scalar_i64("SELECT COUNT(*) FROM changes")? ?? 0i64
+            let changes_count = srv.store.scalar_i64("SELECT COUNT(*) FROM change_log")? ?? 0i64
             let tasks_count = srv.store.scalar_i64("SELECT COUNT(*) FROM tasks")? ?? 0i64
             let projects_count = srv.store.scalar_i64("SELECT COUNT(*) FROM projects")? ?? 0i64
             BootstrapVerifyResult {

@@ -206,6 +206,7 @@ priv struct CreateTaskBody {
 @derive(std.Json)
 priv struct UpdateStatusBody {
     status: str
+    force: bool = false
     sid: Option<str> = .None
     csrf_token: Option<str> = .None
 }
@@ -724,6 +725,7 @@ pub layer BoardHttpExchange(
                             key,
                             cohors_domain.UpdateTaskInput {
                                 status: .Some(parsed.status),
+                                force: parsed.force,
                             },
                             req_id,
                         )?

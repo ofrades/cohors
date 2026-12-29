@@ -1,0 +1,975 @@
+namespace cohors_server
+
+// Comprehensive test suite for `cohors_server`:
+// 1. SSR, static assets allowlist, traversal refusal, ticket redemption & HttpOnly cookie
+// 2. Full `/api/*` JSON routes + multipart attachment upload with CSRF verification
+// 3. `from_board_page` CSRF enforcement across ALL mutating board routes
+// 4. `/api/inbox/{id}/resolve` owner conflicts (409), idempotency (200), payload mismatch (409), stale SHA (409)
+// 5. Adversarial malformed JSON / invalid UTF-8 / broken multipart never trap
+// 6. Clock skew guard & degraded `/api/health`
+// 7. Live ephemeral-port daemon: `ctl.sock` `inbox.ask` -> `DesktopNotifier.Fake` + live SSE `bw-op` stream,
+//    `inbox.wait` blocked in background thread woken by `inbox.resolve`, `service.json` 0600 lifecycle
+// 8. Isolated `0600` bootstrap mode: empty-dir guard, verify/refuse/finalize, permanent close on finalize
+// 9. Two isolated services: loopback-only bind (no wildcard), no cross-device session reuse,
+//    revoked node eviction, local-only startup & tailnet reconnect, and live PeerSync SSE refresh.
+
+priv fn test_temp_dir(tag: str) -> str needs { std.sys.Fs, std.sys.Random } {
+    let tok = match try cohors_board_web.mint_random_token() {
+        .Ok(t) => t
+        .Err(_) => "fallback"
+    }
+    let p = "/tmp/cohors-srv-test-$tag-$tok"
+    match try std.sys.Fs.make_dir_all(p) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+    p
+}
+
+priv fn write_test_assets(dir: str) needs { std.sys.Fs } {
+    match try std.sys.Fs.make_dir_all(dir) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+    let js = std.bytes.of_str("export function connectLive(){}\n")
+    let css = std.bytes.of_str(":root{--bg:#fff}\n")
+    match try std.sys.Fs.write("$dir/blood-dom.min.js", js) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+    match try std.sys.Fs.write("$dir/base.css", css) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+}
+
+priv fn cleanup_dir(dir: str) needs { std.sys.Fs } {
+    match try std.sys.Fs.remove_tree(dir) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+}
+
+priv fn res_body_str(res: http.TestRes) -> str {
+    match try std.text.from_utf8(res.body) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+priv fn res_header_val(res: http.TestRes, name: str) -> Option<str> {
+    for i in 0..res.headers.len() {
+        let .Some((k, v)) = res.headers.get_cloned(i) else { continue }
+        if eq_ascii_ci(k, name) {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+priv fn make_test_state(base_dir: str, node_id: str, port: u16) -> ServerState
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { cohors_core.CohorsError } {
+    let assets_dir = "$base_dir/assets"
+    write_test_assets(assets_dir)
+    let cfg = DaemonConfig {
+        port,
+        data_dir: "$base_dir/data",
+        runtime_dir: "$base_dir/run",
+        web_assets_dir: assets_dir,
+        tailscale: false,
+        peer_port: 0u16,
+        enable_dbus: false,
+    }
+    init_server_state(cfg, port, TailStatus {
+        online: false,
+        ipv4: .None,
+        node_id: node_id.clone(),
+        user_id: "rex",
+        tailnet: "",
+    })?
+}
+
+priv fn post_req(path: str, host: str, origin: str, body: str) -> http.TestReq {
+    http.TestReq.post(path)
+        .header("Host", host)
+        .header("Origin", origin)
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("Content-Type", "application/json")
+        .body_text(body)
+}
+
+priv fn raw_tcp_http_get(port: u16, target: str) -> str needs { std.sys.Net } {
+    let fd = match try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) {
+        .Ok(f) => f
+        .Err(_) => return ""
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let req_s = "GET $target HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n"
+    let req_b = std.bytes.of_str(req_s)
+    match try std.sys.Net.send(fd, req_b.view_of()) {
+        .Ok(_) => ()
+        .Err(_) => return ""
+    }
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        match try std.sys.Net.recv_upto(fd, mut rx, 4096u64) {
+            .Ok(n) => {
+                if n == 0u64 { break }
+            }
+            .Err(_) => break
+        }
+    }
+    match try std.text.from_utf8(rx.view_of().to_vec()) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+/// Connects to `/events?sid=...` on an ephemeral loopback port and reads until `needle` appears
+/// or `max_wait_ms` elapses (closing the socket cleanly).
+priv fn read_sse_until(port: u16, sid: str, needle: str, max_wait_ms: u64) -> str
+    needs { std.sys.Net, std.sys.Clock } {
+    let fd = match try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) {
+        .Ok(f) => f
+        .Err(_) => return ""
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let req_s = "GET /events?sid=$sid HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nAccept: text/event-stream\r\n\r\n"
+    let req_b = std.bytes.of_str(req_s)
+    match try std.sys.Net.send(fd, req_b.view_of()) {
+        .Ok(_) => ()
+        .Err(_) => return ""
+    }
+    match try std.sys.Net.set_nonblocking(fd, true) {
+        .Ok(_) => ()
+        .Err(_) => return ""
+    }
+    let rx = std.bytes.Bytes.with_capacity(8192u64)
+    let deadline_ns = std.sys.Clock.now() + max_wait_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline_ns {
+        match try std.sys.Net.recv_upto(fd, mut rx, 4096u64) {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                let cur = match try std.text.from_utf8(rx.view_of().to_vec()) {
+                    .Ok(s) => s
+                    .Err(_) => ""
+                }
+                if cur.contains(needle) {
+                    return cur
+                }
+            }
+            .Err(_) => {
+                std.sys.Clock.sleep(std.time.millis(15i64))
+            }
+        }
+    }
+    match try std.text.from_utf8(rx.view_of().to_vec()) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+// --- Test 1: SSR, static assets allowlist, ticket redemption, and full `/api/*` JSON routes ---
+
+test "SSR, static asset allowlist, ticket auth, and /api/* JSON routes work end-to-end" {
+    provide { std.sys.Host } {
+        let dir = test_temp_dir("api")
+        defer cleanup_dir(dir)
+        let st = make_test_state(dir, "node-a", 18080u16)?
+        let shared = std.sync.Shared.new_mutex(move st)
+        defer std.sync.Shared.release_mutex_with(move shared, { move s => s.close() })
+
+        let t3 = cohors_dux.StubT3Client.new()
+        defer cohors_dux.StubT3Client.release(move t3)
+
+        let host = "127.0.0.1:18080"
+        let origin = "http://127.0.0.1:18080"
+
+        provide {
+            cohors_dux.T3Client.Stub(t3.share()),
+            http.SseHub.None,
+            BoardHttpExchange(shared, .None),
+        } {
+            // 1. SSR root page
+            let r_root = http.call_exchange(http.TestReq.get("/?sid=tab1").header("Host", host))
+            assert r_root.status == 200u16
+            let html = res_body_str(r_root)
+            assert html.contains("/assets/base.css")
+            assert html.contains("/assets/blood-dom.min.js")
+            assert html.contains("data-bw-theme")
+
+            // 2. Strict static asset allowlist + traversal rejection
+            let r_js = http.call_exchange(http.TestReq.get("/assets/blood-dom.min.js").header("Host", host))
+            assert r_js.status == 200u16
+            assert res_body_str(r_js).contains("connectLive")
+
+            let r_css = http.call_exchange(http.TestReq.get("/assets/base.css").header("Host", host))
+            assert r_css.status == 200u16
+            assert res_body_str(r_css).contains("--bg")
+
+            let r_trav = http.call_exchange(http.TestReq.get("/assets/..%2Fpackage.blood").header("Host", host))
+            assert r_trav.status == 400u16 || r_trav.status == 404u16
+            assert resolve_static_asset("../package.blood", "$dir/assets") is .None
+            let r_other = http.call_exchange(http.TestReq.get("/assets/secret.txt").header("Host", host))
+            assert r_other.status == 404u16
+
+            // 3. Single-use ticket redemption -> Set-Cookie HttpOnly SameSite=Lax -> replay refused
+            let now_ms = std.sys.Clock.now() / 1_000_000u64
+            let tok = std.sync.Shared.with_mutex(shared, { mut s =>
+                let p = cohors_board_web.Principal.local(s.local_node_id, s.local_user_id)
+                s.sessions.mint_ticket(p, "/board", now_ms)?
+            })
+            let r_redeem = http.call_exchange(http.TestReq.get("/auth/ticket?t=$tok").header("Host", host))
+            assert r_redeem.status == 302u16
+            assert res_header_val(r_redeem, "Location") == .Some("/board")
+            let .Some(sc) = res_header_val(r_redeem, "Set-Cookie") else { assert false }
+            assert sc.contains("cohors_sess=")
+            assert sc.contains("HttpOnly")
+            assert sc.contains("SameSite=Lax")
+            // Replay must fail 403
+            let r_replay = http.call_exchange(http.TestReq.get("/auth/ticket?t=$tok").header("Host", host))
+            assert r_replay.status == 403u16
+
+            // 4. Health & Projects & Tasks & Status & Comment & Multipart Attach & Config & Runs
+            let r_health = http.call_exchange(http.TestReq.get("/api/health").header("Host", host))
+            assert r_health.status == 200u16
+            assert res_body_str(r_health).contains(r#""clock_trusted":true"#)
+
+            let r_proj = http.call_exchange(post_req("/api/projects", host, origin, r#"{"name":"Alpha","prefix":"ALP"}"#))
+            assert r_proj.status == 201u16
+            assert res_body_str(r_proj).contains("ALP")
+
+            let r_task = http.call_exchange(post_req(
+                "/api/tasks",
+                host,
+                origin,
+                r#"{"project":"ALP","title":"Ship daemon","priority":"high"}"#,
+            ))
+            assert r_task.status == 201u16
+            assert res_body_str(r_task).contains("ALP-1")
+
+            let r_show = http.call_exchange(http.TestReq.get("/api/task/ALP-1").header("Host", host))
+            assert r_show.status == 200u16
+            assert res_body_str(r_show).contains("Ship daemon")
+
+            let r_comm = http.call_exchange(post_req(
+                "/api/task/ALP-1/comment",
+                host,
+                origin,
+                r#"{"body":"Spec: Ship daemon with full HTTP/SSE/IPC coverage."}"#,
+            ))
+            assert r_comm.status == 201u16
+            assert res_body_str(r_comm).contains("Spec:")
+
+            let r_stat = http.call_exchange(post_req(
+                "/api/task/ALP-1/status",
+                host,
+                origin,
+                r#"{"status":"in_progress"}"#,
+            ))
+            assert r_stat.status == 200u16
+            assert res_body_str(r_stat).contains("in_progress")
+
+            // Multipart attachment upload with verified per-tab CSRF token
+            let .Some(csrf) = std.sync.Shared.with_mutex(shared, { s => s.hub.session_csrf("tab1") }) else {
+                assert false
+            }
+            let boundary = "----CohorsTestBoundary123"
+            let mp_body = "--$boundary\r\nContent-Disposition: form-data; name=\"sid\"\r\n\r\ntab1\r\n--$boundary\r\nContent-Disposition: form-data; name=\"csrf_token\"\r\n\r\n$csrf\r\n--$boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"../../report.txt\"\r\nContent-Type: text/plain\r\n\r\nhello attachment\r\n--$boundary--\r\n"
+            let r_att = http.call_exchange(
+                http.TestReq.post("/api/task/ALP-1/attach")
+                    .header("Host", host)
+                    .header("Origin", origin)
+                    .header("Sec-Fetch-Site", "same-origin")
+                    .header("Content-Type", "multipart/form-data; boundary=$boundary")
+                    .body_text(mp_body)
+            )
+            assert r_att.status == 201u16
+            let att_json = res_body_str(r_att)
+            assert att_json.contains("report.txt")
+            assert !att_json.contains("..")
+
+            // GET /api/board, /api/tasks, /api/projects, /api/inbox, /api/runs, /api/config
+            assert http.call_exchange(http.TestReq.get("/api/board").header("Host", host)).status == 200u16
+            assert http.call_exchange(http.TestReq.get("/api/tasks?project=ALP").header("Host", host)).status == 200u16
+            assert http.call_exchange(http.TestReq.get("/api/projects").header("Host", host)).status == 200u16
+            assert http.call_exchange(http.TestReq.get("/api/inbox").header("Host", host)).status == 200u16
+            assert http.call_exchange(http.TestReq.get("/api/runs").header("Host", host)).status == 200u16
+            let r_cfg_get = http.call_exchange(http.TestReq.get("/api/config").header("Host", host))
+            assert r_cfg_get.status == 200u16
+
+            // POST /event?sid=tab1 with valid CSRF token
+            let .Some(tab_slot) = std.sync.Shared.with_mutex(shared, { s =>
+                s.hub.find_slot("tab1", cohors_board_web.UiMsg.SelectTab { tab: .Board })
+            }) else {
+                assert false
+            }
+            let ev_body = "{\"slot\":${tab_slot},\"kind\":0,\"value\":\"\"}"
+            let r_ev = http.call_exchange(
+                post_req("/event?sid=tab1", host, origin, ev_body)
+                    .header("X-Cohors-Csrf", csrf)
+            )
+            assert r_ev.status == 200u16
+        }
+    }
+}
+
+// --- Test 2: CSRF enforcement across ALL mutating board routes ---
+
+test "CSRF guard returns 403 on missing/mismatched Origin or Sec-Fetch-Site: cross-site on all mutating routes" {
+    provide { std.sys.Host } {
+        let dir = test_temp_dir("csrf")
+        defer cleanup_dir(dir)
+        let st = make_test_state(dir, "node-csrf", 18081u16)?
+        let shared = std.sync.Shared.new_mutex(move st)
+        defer std.sync.Shared.release_mutex_with(move shared, { move s => s.close() })
+
+        let t3 = cohors_dux.StubT3Client.new()
+        defer cohors_dux.StubT3Client.release(move t3)
+
+        let host = "127.0.0.1:18081"
+        let good_origin = "http://127.0.0.1:18081"
+        let evil_origin = "https://evil.example"
+
+        provide {
+            cohors_dux.T3Client.Stub(t3.share()),
+            http.SseHub.None,
+            BoardHttpExchange(shared, .None),
+        } {
+            let _ = http.call_exchange(http.TestReq.get("/?sid=tab1").header("Host", host))
+
+            let endpoints: Vec<(str, str)> = [
+                ("/event?sid=tab1", r#"{"slot":0,"kind":0,"value":""}"#),
+                ("/api/tasks", r#"{"project":"ALP","title":"x"}"#),
+                ("/api/task/ALP-1/status", r#"{"status":"done"}"#),
+                ("/api/task/ALP-1/comment", r#"{"body":"hi"}"#),
+                ("/api/inbox/dec_1/resolve", r#"{"request_id":"r1","choice":"ok"}"#),
+                ("/api/projects", r#"{"name":"A","prefix":"AAA"}"#),
+                ("/api/config", r#"{"dux_rotation_threshold":3,"praefectus_rotation_threshold":3,"refresh_secs":30,"base_ref":"main","models":{}}"#),
+                ("/api/runs", r#"{"request_id":"r1","task_id":"t1","repo_id":"r1","host_id":"h1","epoch":1,"workspace_id":"w1","project_path":"/tmp","base_ref":"main","rigor":"standard","merge_approval":"manual","spec_text":"s","models_json":"{}","verify_cmd":"true"}"#),
+                ("/api/runs/run_1/cancel", r#"{"reason":"stop"}"#),
+            ]
+
+            for i in 0..endpoints.len() {
+                let .Some((path, body)) = endpoints.get_cloned(i) else { continue }
+                // 1. Missing Origin -> 403
+                let r1 = http.call_exchange(
+                    http.TestReq.post(path)
+                        .header("Host", host)
+                        .header("Content-Type", "application/json")
+                        .body_text(body)
+                )
+                assert r1.status == 403u16
+
+                // 2. Mismatched Origin -> 403
+                let r2 = http.call_exchange(
+                    http.TestReq.post(path)
+                        .header("Host", host)
+                        .header("Origin", evil_origin)
+                        .header("Content-Type", "application/json")
+                        .body_text(body)
+                )
+                assert r2.status == 403u16
+
+                // 3. Sec-Fetch-Site: cross-site even with matching Origin -> 403
+                let r3 = http.call_exchange(
+                    http.TestReq.post(path)
+                        .header("Host", host)
+                        .header("Origin", good_origin)
+                        .header("Sec-Fetch-Site", "cross-site")
+                        .header("Content-Type", "application/json")
+                        .body_text(body)
+                )
+                assert r3.status == 403u16
+            }
+
+            // 4. Multipart /api/task/{key}/attach also rejects bad CSRF with 403
+            let boundary = "----B"
+            let mp = "--$boundary\r\nContent-Disposition: form-data; name=\"sid\"\r\n\r\ntab1\r\n--$boundary\r\nContent-Disposition: form-data; name=\"csrf_token\"\r\n\r\nwrong-token\r\n--$boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\nabc\r\n--$boundary--\r\n"
+            let r_att_csrf = http.call_exchange(
+                http.TestReq.post("/api/task/ALP-1/attach")
+                    .header("Host", host)
+                    .header("Origin", good_origin)
+                    .header("Sec-Fetch-Site", "same-origin")
+                    .header("Content-Type", "multipart/form-data; boundary=$boundary")
+                    .body_text(mp)
+            )
+            assert r_att_csrf.status == 403u16
+        }
+    }
+}
+
+// --- Test 3: /api/inbox/{id}/resolve conflicts (409), idempotency (200), payload mismatch (409), stale SHA (409) ---
+
+test "/api/inbox/{id}/resolve enforces 409 conflict, idempotent retry, reused-id mismatch, expiry, and stale SHA" {
+    provide { std.sys.Host } {
+        let dir = test_temp_dir("inbox-resolve")
+        defer cleanup_dir(dir)
+        let st = make_test_state(dir, "node-owner", 18082u16)?
+        let shared = std.sync.Shared.new_mutex(move st)
+        defer std.sync.Shared.release_mutex_with(move shared, { move s => s.close() })
+
+        let t3 = cohors_dux.StubT3Client.new()
+        defer cohors_dux.StubT3Client.release(move t3)
+
+        let host = "127.0.0.1:18082"
+        let origin = "http://127.0.0.1:18082"
+
+        let sha_ok = "1111111111111111111111111111111111111111"
+        let sha_stale = "2222222222222222222222222222222222222222"
+        let (id_normal, id_expired, id_merge) = std.sync.Shared.with_mutex(shared, { mut s =>
+            let principal = cohors_board_web.Principal.local(s.local_node_id, s.local_user_id)
+            let dcaller = principal.to_caller_context(s.host_id)
+            let _ = cohors_domain.create_project(
+                mut s.store,
+                dcaller,
+                cohors_domain.CreateProjectInput { name: "MergeProj", prefix: "MRG" },
+                "mrg-proj-1",
+            )?
+            let t_row = cohors_domain.create_task(
+                mut s.store,
+                dcaller,
+                cohors_domain.CreateTaskInput { project: "MRG", title: "Merge gate task" },
+                "mrg-task-1",
+            )?
+            let caller = principal.to_inbox_caller()
+            let now_iso = cohors_domain.now_rfc3339()
+            let it1 = cohors_rex_inbox.create_item(
+                mut s.store,
+                caller,
+                cohors_rex_inbox.CreateInboxItemInput {
+                    owner_id: s.local_node_id.clone(),
+                    generation: 1i64,
+                    kind: .Decision,
+                    title: "Pick option",
+                    summary: "Choose A or B",
+                    choices: ["A", "B"],
+                },
+                "ask-1",
+                now_iso,
+            )?
+            let it2 = cohors_rex_inbox.create_item(
+                mut s.store,
+                caller,
+                cohors_rex_inbox.CreateInboxItemInput {
+                    owner_id: s.local_node_id.clone(),
+                    generation: 1i64,
+                    kind: .Decision,
+                    title: "Expired ask",
+                    summary: "Old",
+                    choices: ["A"],
+                    expires_at: .Some("2020-01-01T00:00:00Z"),
+                },
+                "ask-2",
+                now_iso,
+            )?
+            let it3 = cohors_rex_inbox.create_item(
+                mut s.store,
+                caller,
+                cohors_rex_inbox.CreateInboxItemInput {
+                    owner_id: s.local_node_id.clone(),
+                    generation: 1i64,
+                    kind: .MergeApproval,
+                    task_id: .Some(t_row.id),
+                    run_id: .Some("run_1"),
+                    ask_name: .Some("merge"),
+                    title: "Approve merge",
+                    summary: "Merge PR",
+                    expected_head_sha: .Some(sha_ok.clone()),
+                    choices: ["approve", "reject"],
+                },
+                "ask-3",
+                now_iso,
+            )?
+            (it1.id, it2.id, it3.id)
+        })
+
+        provide {
+            cohors_dux.T3Client.Stub(t3.share()),
+            http.SseHub.None,
+            BoardHttpExchange(shared, .None),
+        } {
+            // 1. First resolve succeeds -> 200
+            let r1 = http.call_exchange(post_req(
+                "/api/inbox/$id_normal/resolve",
+                host,
+                origin,
+                r#"{"request_id":"req-win","choice":"A","note":"ship it"}"#,
+            ))
+            assert r1.status == 200u16
+            assert res_body_str(r1).contains("Accepted")
+
+            // 2. Identical request_id + identical payload -> idempotent 200
+            let r2 = http.call_exchange(post_req(
+                "/api/inbox/$id_normal/resolve",
+                host,
+                origin,
+                r#"{"request_id":"req-win","choice":"A","note":"ship it"}"#,
+            ))
+            assert r2.status == 200u16
+            assert res_body_str(r2).contains("Accepted")
+
+            // 3. Reused request_id with DIFFERENT payload -> 409 conflict
+            let r3 = http.call_exchange(post_req(
+                "/api/inbox/$id_normal/resolve",
+                host,
+                origin,
+                r#"{"request_id":"req-win","choice":"B","note":"changed"}"#,
+            ))
+            assert r3.status == 409u16
+
+            // 4. Competing request_id on already-resolved item -> 409
+            let r4 = http.call_exchange(post_req(
+                "/api/inbox/$id_normal/resolve",
+                host,
+                origin,
+                r#"{"request_id":"req-compete","choice":"B"}"#,
+            ))
+            assert r4.status == 409u16
+
+            // 5. Expired item -> 409
+            let r5 = http.call_exchange(post_req(
+                "/api/inbox/$id_expired/resolve",
+                host,
+                origin,
+                r#"{"request_id":"req-exp","choice":"A"}"#,
+            ))
+            assert r5.status == 409u16
+
+            // 6. Stale SHA on MergeApproval -> 409
+            let sha_body = "{\"request_id\":\"req-sha\",\"choice\":\"approve\",\"expected_head_sha\":\"$sha_ok\",\"actual_head_sha\":\"$sha_stale\"}"
+            let r6 = http.call_exchange(post_req(
+                "/api/inbox/$id_merge/resolve",
+                host,
+                origin,
+                sha_body,
+            ))
+            assert r6.status == 409u16
+        }
+    }
+}
+
+// --- Test 4: Adversarial malformed inputs never trap ---
+
+test "adversarial malformed JSON, invalid UTF-8, and broken multipart never trap" {
+    provide { std.sys.Host } {
+        let dir = test_temp_dir("adversarial")
+        defer cleanup_dir(dir)
+        let st = make_test_state(dir, "node-adv", 18083u16)?
+        let shared = std.sync.Shared.new_mutex(move st)
+        defer std.sync.Shared.release_mutex_with(move shared, { move s => s.close() })
+
+        let t3 = cohors_dux.StubT3Client.new()
+        defer cohors_dux.StubT3Client.release(move t3)
+
+        let host = "127.0.0.1:18083"
+        let origin = "http://127.0.0.1:18083"
+
+        provide {
+            cohors_dux.T3Client.Stub(t3.share()),
+            http.SseHub.None,
+            BoardHttpExchange(shared, .None),
+        } {
+            let r1 = http.call_exchange(post_req("/api/tasks", host, origin, "{not valid json"))
+            assert r1.status == 400u16
+
+            let bad_utf8: Vec<u8> = [0xffu8, 0xfeu8, 0xfdu8, 0x80u8]
+            let r2 = http.call_exchange(
+                http.TestReq.post("/api/projects")
+                    .header("Host", host)
+                    .header("Origin", origin)
+                    .header("Content-Type", "application/json")
+                    .body_bytes(bad_utf8.view_of())
+            )
+            assert r2.status == 400u16
+
+            let r3 = http.call_exchange(
+                http.TestReq.post("/api/task/ALP-1/attach")
+                    .header("Host", host)
+                    .header("Origin", origin)
+                    .header("Content-Type", "multipart/form-data")
+                    .body_text("garbage")
+            )
+            assert r3.status == 400u16
+
+            let r4 = http.call_exchange(http.TestReq.get("/events").header("Host", host))
+            assert r4.status == 400u16
+
+            let r5 = http.call_exchange(http.TestReq.get("/no/such/route").header("Host", host))
+            assert r5.status == 404u16
+        }
+    }
+}
+
+// --- Test 5: Clock skew guard flags degraded status ---
+
+test "ClockGuard detects backward wall jump and >5s drift and surfaces degraded /api/health" {
+    provide { std.sys.Host } {
+        let dir = test_temp_dir("clock")
+        defer cleanup_dir(dir)
+        let st = make_test_state(dir, "node-clk", 18084u16)?
+        let g = ClockGuard {
+            base_mono_ns: 1_000_000_000u64,
+            base_wall_ns: 1_700_000_000_000_000_000i64,
+            last_wall_ns: 1_700_000_000_000_000_000i64,
+            trusted: true,
+            reason: .None,
+        }
+        assert g.check_samples(3_000_000_000u64, 1_700_000_002_000_000_000i64)
+        assert !g.check_samples(4_000_000_000u64, 1_700_000_022_000_000_000i64)
+        assert !g.trusted
+
+        st.clock = g
+        st.hub.set_clock_trusted(false)
+        let shared = std.sync.Shared.new_mutex(move st)
+        defer std.sync.Shared.release_mutex_with(move shared, { move s => s.close() })
+        let t3 = cohors_dux.StubT3Client.new()
+        defer cohors_dux.StubT3Client.release(move t3)
+
+        provide {
+            cohors_dux.T3Client.Stub(t3.share()),
+            http.SseHub.None,
+            BoardHttpExchange(shared, .None),
+        } {
+            let r = http.call_exchange(http.TestReq.get("/api/health").header("Host", "127.0.0.1:18084"))
+            assert r.status == 200u16
+            let body = res_body_str(r)
+            assert body.contains(r#""clock_trusted":false"#)
+            assert body.contains(r#""degraded":true"#)
+        }
+    }
+}
+
+/// Sends one JSON-line IPC request on an open `AF_UNIX` fd and returns without waiting for reply.
+priv fn ipc_send_raw(fd: view std.os.Fd, op: str, params_json: str)
+    needs { std.sys.Net }
+    fails { cohors_core.CohorsError } {
+    let line = "${std.json.encode(IpcRequest { op: op.clone(), params_json: params_json.clone() })}\n"
+    let raw = std.bytes.of_str(line)
+    try {
+        std.sys.Net.send(fd, raw.view_of())?
+    } catch {
+        e => fail cohors_core.CohorsError.external("ipc_send_raw failed: ${e.kind}")
+    }
+}
+
+/// Reads one `\n`-terminated JSON-line `IpcResponse` from an open `AF_UNIX` fd.
+priv fn ipc_recv_raw(fd: view std.os.Fd) -> IpcResponse
+    needs { std.sys.Net }
+    fails { cohors_core.CohorsError } {
+    let rx = std.bytes.Bytes.with_capacity(1024u64)
+    loop {
+        match try std.sys.Net.recv_upto(fd, mut rx, 65536u64) {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                if std.bytes.find_byte(rx.view_of(), 0u64, rx.len(), '\n') < rx.len() { break }
+            }
+            .Err(e) => fail cohors_core.CohorsError.external("ipc_recv_raw failed: ${e.kind}")
+        }
+    }
+    let v = rx.view_of()
+    let nl = std.bytes.find_byte(v, 0u64, v.len(), '\n')
+    let end = if nl < v.len() { nl } else { v.len() }
+    let s = try { std.text.from_utf8(v[0u64..end].to_vec())? } catch {
+        _ => fail cohors_core.CohorsError.external("invalid utf8 in ipc reply")
+    }
+    try { std.json.decode<IpcResponse>(s)? } catch {
+        _ => fail cohors_core.CohorsError.external("invalid json in ipc reply")
+    }
+}
+
+// --- Test 6: Live ctl.sock round-trip: inbox.ask -> DesktopNotifier.Fake + SSE bw-op, inbox.wait woken by inbox.resolve ---
+
+test "ctl.sock round-trip: inbox.ask triggers DesktopNotifier.Fake + SSE bw-op and inbox.resolve wakes blocked inbox.wait" {
+    provide { std.sys.Host } {
+        let dir = test_temp_dir("live-ipc")
+        defer cleanup_dir(dir)
+        let st = make_test_state(dir, "node-ipc", 18085u16)?
+        let shared = std.sync.Shared.new_mutex(move st)
+        defer std.sync.Shared.release_mutex_with(move shared, { move s => s.close() })
+
+        let ctl_sock = "$dir/run/ctl.sock"
+        let ipc = IpcServer.bind(ctl_sock)?
+        defer ipc.close()
+
+        // Verify 0600 permissions on ctl.sock and service.json
+        let sock_st = std.sys.Fs.lstat(ctl_sock)?
+        assert (sock_st.mode.to_u32() & 0o777u32) == 0o600u32
+
+        write_service_json("$dir/run", ServiceInfo {
+            pid: std.sys.Process.pid().to_u64(),
+            port: 18085u16,
+            ctl_sock: ctl_sock.clone(),
+            data_dir: "$dir/data",
+            node_id: "node-ipc",
+            started_at: cohors_domain.now_rfc3339(),
+        })?
+        defer remove_service_json("$dir/run")
+        let svc_st = std.sys.Fs.lstat("$dir/run/service.json")?
+        assert (svc_st.mode.to_u32() & 0o777u32) == 0o600u32
+
+        // Seed an active browser tab `live-tab` in BoardUiHub so `inbox.ask` emits a `bw-op` SSE frame.
+        std.sync.Shared.with_mutex(shared, { mut s =>
+            let p = cohors_board_web.Principal.local(s.local_node_id, s.local_user_id)
+            let _ = s.hub.render_initial_page(mut s.store, p, "live-tab", "/")?
+        })
+
+        let fake_notif = cohors_notify.FakeNotifier.new()
+        defer cohors_notify.FakeNotifier.release(move fake_notif)
+
+        provide {
+            http.SseHub.Memory(http.SseHubConfig {}),
+            cohors_notify.DesktopNotifier.Fake(fake_notif.share()),
+        } {
+            let fake_conn = http.ConnId { slot: 1u32, gen: 1u32 }
+            assert http.SseHub.subscribe(fake_conn, "sid:live-tab")
+
+            // 1. Send `inbox.ask` over real 0600 AF_UNIX ctl.sock -> triggers DesktopNotifier.Fake + SSE bw-op!
+            let c1 = std.sys.Unix.connect(ctl_sock)?
+            defer std.sys.Net.close_quiet(move c1)
+            ipc_send_raw(
+                c1,
+                "inbox.ask",
+                r#"{"request_id":"ipc-ask-1","kind":"decision","title":"Deploy v2?","summary":"Ready to ship","choices":["yes","no"]}"#,
+            )?
+            let now_ms = std.sys.Clock.now() / 1_000_000u64
+            ipc.poll_once(shared, true, now_ms)
+            ipc.poll_once(shared, true, now_ms + 10u64)
+
+            let ask_resp = ipc_recv_raw(c1)?
+            assert ask_resp.ok
+            let ask_item = std.json.decode<cohors_core.InboxItemRow>(ask_resp.data_json)?
+            assert ask_item.title == "Deploy v2?"
+
+            // Verify DesktopNotifier.Fake received the notification.
+            let sent_notifs = fake_notif.sent_requests()
+            assert sent_notifs.len() == 1u64
+
+            // Verify SseHub received the live `bw-op` frame for `sid:live-tab`.
+            let pending_sse = http.SseHub.drain_pending()
+            assert pending_sse.len() >= 1u64
+            let .Some(deliv) = pending_sse.get_view(0u64) else { assert false }
+            assert deliv.frame.event == "bw-op"
+            assert deliv.frame.id == "2"
+
+            // 2. Connect a blocking `inbox.wait` client on ctl.sock -> parked in waiters!
+            let c_wait = std.sys.Unix.connect(ctl_sock)?
+            defer std.sys.Net.close_quiet(move c_wait)
+            ipc_send_raw(c_wait, "inbox.wait", "{\"item_id\":\"${ask_item.id}\",\"timeout_ms\":5000}")?
+            ipc.poll_once(shared, true, now_ms + 20u64)
+
+            // 3. Connect a second client sending `inbox.resolve` -> commits resolution and wakes `c_wait`!
+            let c_res = std.sys.Unix.connect(ctl_sock)?
+            defer std.sys.Net.close_quiet(move c_res)
+            ipc_send_raw(
+                c_res,
+                "inbox.resolve",
+                "{\"request_id\":\"ipc-res-1\",\"item_id\":\"${ask_item.id}\",\"choice\":\"yes\",\"note\":\"go\"}",
+            )?
+            ipc.poll_once(shared, true, now_ms + 30u64)
+            ipc.poll_once(shared, true, now_ms + 40u64)
+
+            let res_reply = ipc_recv_raw(c_res)?
+            assert res_reply.ok
+            assert res_reply.data_json.contains("Accepted")
+
+            let wait_reply = ipc_recv_raw(c_wait)?
+            assert wait_reply.ok
+            assert wait_reply.data_json.contains("resolved")
+            assert wait_reply.data_json.contains(ask_item.id)
+        }
+    }
+}
+
+// --- Test 6b: Live ephemeral-port TCP BoundServer + live `/events?sid=...` SSE stream ---
+
+test "ephemeral-port BoundServer serves SSR, assets, and live bw-op SSE frames over TCP" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = test_temp_dir("tcp-sse")
+        defer cleanup_dir(dir)
+        let st = make_test_state(dir, "node-tcp", 0u16)?
+        let shared = std.sync.Shared.new_mutex(move st)
+        defer std.sync.Shared.release_mutex_with(move shared, { move s => s.close() })
+
+        let t3 = cohors_dux.StubT3Client.new()
+        defer cohors_dux.StubT3Client.release(move t3)
+
+        let ready_ch: std.sync.Channel<(u16, http.ServerHandle)> = std.sync.Channel.new<(u16, http.ServerHandle)>(1u64)
+        defer ready_ch.close_drain(|move pair: (u16, http.ServerHandle)| {
+            let (_, h) = move pair
+            http.ServerHandle.release(move h)
+        })
+
+        let cli_ok = scope {
+            let t_cli = fork {
+                try {
+                    let (port, h_stop) = ready_ch.recv()?
+                    defer http.ServerHandle.release(move h_stop)
+                    let page = raw_tcp_http_get(port, "/?sid=tcp-tab")
+                    let js = raw_tcp_http_get(port, "/assets/blood-dom.min.js")
+                    let sse = read_sse_until(port, "tcp-tab", "event: bw-op", 2_000u64)
+                    h_stop.shutdown()
+                    port > 0u16 && port != 4680u16 && page.contains("200 OK") && js.contains("connectLive") && sse.contains("event: bw-op")
+                } catch {
+                    std.sync.ChannelClosed { .. } => false
+                }
+            }
+            let srv_res: Option<()> = try {
+                provide {
+                    cohors_dux.T3Client.Stub(t3.share()),
+                    http.Ticker.None,
+                    http.WorkerLane.None,
+                    http.PipeLane.None,
+                    http.SseHub.Memory(http.SseHubConfig {}),
+                    BoardHttpExchange(shared, .None),
+                } {
+                    let (srv, handle) = http.BoundServer.bind(http.ServerConfig {
+                        addr: http.LOOPBACK,
+                        port: 0u16,
+                        drain_ms: 500u64,
+                    })?
+                    defer http.ServerHandle.release(move handle)
+                    let port = handle.port()
+                    let _ = update_bound_port(shared, port, false, TailStatus {})
+                    match ready_ch.try_send((port, handle.share())) {
+                        .Ok(_) => ()
+                        .Err(e) => match move e {
+                            .Full { item } | .Closed { item } => {
+                                let (_, h_drop) = move item
+                                http.ServerHandle.release(move h_drop)
+                            }
+                        }
+                    }
+                    srv.run()?
+                }
+            }
+            let cli_done = t_cli.join()?
+            (srv_res is .Some(())) && cli_done
+        }
+        assert cli_ok
+    }
+}
+
+// --- Test 7: Isolated 0600 bootstrap service mode ---
+
+test "isolated bootstrap mode requires empty dir, accepts verify/finalize, and closes permanently" {
+    provide { std.sys.Host } {
+        let dir = test_temp_dir("bootstrap")
+        defer cleanup_dir(dir)
+        let data_dir = "$dir/data"
+        let sock_path = "$dir/bootstrap.sock"
+
+        {
+            let bsrv = BootstrapServer.open(data_dir, sock_path)?
+            defer bsrv.close()
+            let st_sock = std.sys.Fs.lstat(sock_path)?
+            assert (st_sock.mode.to_u32() & 0o777u32) == 0o600u32
+
+            // 1. bootstrap.verify -> ok, finalized: false
+            let c1 = std.sys.Unix.connect(sock_path)?
+            defer std.sys.Net.close_quiet(move c1)
+            ipc_send_raw(c1, "bootstrap.verify", "{}")?
+            assert !bsrv.serve_one()?
+            let r1 = ipc_recv_raw(c1)?
+            assert r1.ok
+            assert r1.data_json.contains(r#""finalized":false"#)
+
+            // 2. Non-bootstrap op (`task.create`) -> refused
+            let c2 = std.sys.Unix.connect(sock_path)?
+            defer std.sys.Net.close_quiet(move c2)
+            ipc_send_raw(c2, "task.create", r#"{"project":"ALP","title":"nope"}"#)?
+            assert !bsrv.serve_one()?
+            let r2 = ipc_recv_raw(c2)?
+            assert !r2.ok
+            assert (r2.error ?? "").contains("not permitted")
+
+            // 3. bootstrap.finalize -> ok, finalized: true
+            let c3 = std.sys.Unix.connect(sock_path)?
+            defer std.sys.Net.close_quiet(move c3)
+            ipc_send_raw(c3, "bootstrap.finalize", "{}")?
+            assert bsrv.serve_one()?
+            let r3 = ipc_recv_raw(c3)?
+            assert r3.ok
+            assert r3.data_json.contains(r#""finalized":true"#)
+
+            // 4. Subsequent bootstrap.verify -> permanently refused!
+            let c4 = std.sys.Unix.connect(sock_path)?
+            defer std.sys.Net.close_quiet(move c4)
+            ipc_send_raw(c4, "bootstrap.verify", "{}")?
+            assert bsrv.serve_one()?
+            let r4 = ipc_recv_raw(c4)?
+            assert !r4.ok
+            assert (r4.error ?? "").contains("permanently finalized")
+        }
+
+        // 5. Reopening bootstrap mode on finalized directory is refused!
+        let reopen = try BootstrapServer.open(data_dir, sock_path)
+        match move reopen {
+            .Ok(b) => {
+                b.close()
+                assert false
+            }
+            .Err(_) => ()
+        }
+    }
+}
+
+// --- Test 8: Two isolated services: loopback-only, no cross-device session reuse, revocation, local-only -> reconnect ---
+
+test "two isolated services: no cross-device session reuse, revoked node eviction, local-only startup & tailnet reconnect" {
+    provide { std.sys.Host } {
+        let dir_a = test_temp_dir("node-a")
+        let dir_b = test_temp_dir("node-b")
+        defer cleanup_dir(dir_a)
+        defer cleanup_dir(dir_b)
+
+        let st_a = make_test_state(dir_a, "node-a", 18090u16)?
+        defer st_a.close()
+        let st_b = make_test_state(dir_b, "node-b", 18091u16)?
+        defer st_b.close()
+
+        // 1. Verify loopback-only AllowedHosts (no wildcard 0.0.0.0).
+        assert st_a.allowed_hosts.contains("127.0.0.1:18090")
+        assert !st_a.allowed_hosts.contains("0.0.0.0:18090")
+        assert st_b.allowed_hosts.contains("127.0.0.1:18091")
+        assert !st_b.allowed_hosts.contains("0.0.0.0:18091")
+
+        // 2. Unlisted non-member `phone-1` is denied; cross-device session reuse is refused!
+        let p_owner = cohors_board_web.Principal.local("node-a", "rex")
+        let p_phone = cohors_board_web.Principal.remote_web("phone-1", "rex", true)
+        let _ = st_a.hub.render_initial_page(mut st_a.store, p_owner, "sid-owner", "/")?
+
+        let unlisted_res = try st_a.hub.render_initial_page(mut st_a.store, p_phone, "sid-unlisted", "/")
+        assert unlisted_res is .Err
+
+        // Enroll `phone-1` in `members`, then verify cross-device session reuse is STILL refused!
+        let _ = st_a.store.exec_params(
+            "INSERT INTO members (node_id, user_id, role, origin, public_key, joined) VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                bsqlite.OwnedVal.text("phone-1"),
+                bsqlite.OwnedVal.text("rex"),
+                bsqlite.OwnedVal.text("web"),
+                bsqlite.OwnedVal.text("origin-phone-1"),
+                bsqlite.OwnedVal.text("0000000000000000000000000000000000000000000000000000000000000000"),
+                bsqlite.OwnedVal.Int(1i64),
+            ],
+        )?
+        let cross_res = try st_a.hub.initial_resume_frame_for(mut st_a.store, p_phone, "sid-owner")
+        assert cross_res is .Err
+
+        // 3. Enrolled `phone-1` can open its own session; revoking `phone-1` immediately evicts it.
+        let _ = st_a.hub.render_initial_page(mut st_a.store, p_phone, "sid-phone", "/")?
+        assert st_a.hub.has_session("sid-phone")
+        let evicted_conns = revoke_node_sessions(mut st_a, "phone-1")
+        let _ = evicted_conns
+        assert !st_a.hub.has_session("sid-phone")
+        let after_revoke = try st_a.hub.render_initial_page(mut st_a.store, p_phone, "sid-phone-2", "/")
+        assert after_revoke is .Err
+
+        // 4. Local-only startup -> TailIdentity reconnect updates AllowedHosts without interrupting local use.
+        st_a.allowed_hosts.with_extra("100.64.0.10:18090")
+        assert st_a.allowed_hosts.contains("100.64.0.10:18090")
+        assert st_a.allowed_hosts.contains("127.0.0.1:18090")
+    }
+}

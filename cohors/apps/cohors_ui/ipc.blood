@@ -1,0 +1,358 @@
+/// Pure-Blood Unix-socket IPC client for `cohors.service` (`$XDG_RUNTIME_DIR/cohors/ctl.sock`).
+/// Zero database, HTTP, CSRF, or browser dependencies.
+namespace cohors_ui
+
+const IPC_MAX_LINE_BYTES: u64 = 16 * 1024 * 1024
+
+@derive(std.Json)
+pub struct IpcRequest {
+    pub op: str
+    pub params_json: str = "{}"
+}
+
+@derive(std.Json)
+pub struct IpcResponse {
+    pub ok: bool
+    pub data_json: str = ""
+    pub error: Option<str> = .None
+    pub code: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct IpcCallerMeta {
+    pub is_owner: bool = true
+    pub thread_id: Option<str> = .None
+    pub source: str = "ui"
+}
+
+@derive(std.Json)
+pub struct Project {
+    pub id: str
+    pub name: str
+    pub prefix: str
+    pub next_task_number: i64 = 1
+    pub color: str = "blue"
+}
+
+@derive(std.Json)
+pub struct Task {
+    pub key: str
+    pub id: str
+    pub project: str
+    pub project_name: str
+    pub number: i64
+    pub title: str
+    pub description: str = ""
+    pub status: str
+    pub priority: str = "none"
+    pub comment_count: i64 = 0
+    pub attachment_count: i64 = 0
+    pub rigor: Option<str> = .None
+    pub updated_at: str = ""
+}
+
+@derive(std.Json)
+pub struct CommentBody {
+    pub id: str
+    pub kind: str = "comment"
+    pub author_name: str = ""
+    pub body: str = ""
+    pub created_at: str = ""
+}
+
+@derive(std.Json)
+pub struct CommentRow {
+    pub comment: CommentBody
+    pub seq: i64 = 0
+}
+
+@derive(std.Json)
+pub struct TaskDetail {
+    pub summary: Task
+    pub comments: Vec<CommentRow> = []
+}
+
+@derive(std.Json)
+pub struct InboxItem {
+    pub id: str
+    pub kind: str = ""
+    pub state: str = ""
+    pub task_key: Option<str> = .None
+    pub title: str = ""
+    pub summary: str = ""
+    pub choices_json: str = "[]"
+    pub created_at: str = ""
+}
+
+@derive(std.Json)
+pub struct DuxHandle {
+    pub host: str = ""
+    pub thread_id: str = ""
+    pub title: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct DuxStatus {
+    pub registered: bool = false
+    pub handle: Option<DuxHandle> = .None
+    pub live: bool = false
+    pub reason: Option<str> = .None
+    pub pending_comments: i64 = 0
+    pub pending_handoffs: i64 = 0
+}
+
+@derive(std.Json)
+pub struct PeerMember {
+    pub node_id: str = ""
+    pub role: str = ""
+    pub revoked: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct PeerMembership {
+    pub revision: i64 = 0
+    pub cluster_id: str = ""
+    pub authority_node_id: str = ""
+    pub members: Vec<PeerMember> = []
+}
+
+@derive(std.Json)
+pub struct PeerStatus {
+    pub error: Option<str> = .None
+    pub membership: Option<PeerMembership> = .None
+    pub pending: Vec<str> = []
+    pub unconfirmed: Vec<str> = []
+    pub stalled_origins: Vec<str> = []
+}
+
+@derive(std.Json)
+struct TaskListParams {
+    project: Option<str> = .None
+    statuses: Vec<str> = []
+    search: Option<str> = .None
+    limit: Option<i64> = .None
+    all: bool = false
+}
+
+@derive(std.Json)
+struct TaskKeyParams {
+    key: str
+}
+
+@derive(std.Json)
+struct TaskCreateParams {
+    project: str
+    title: str
+    description: Option<str> = .None
+    priority: Option<str> = .None
+    status: Option<str> = .None
+    caller: IpcCallerMeta = IpcCallerMeta {}
+}
+
+@derive(std.Json)
+struct TaskMoveParams {
+    key: str
+    status: str
+    force: bool = false
+    caller: IpcCallerMeta = IpcCallerMeta {}
+}
+
+@derive(std.Json)
+struct TaskEditParams {
+    key: str
+    priority: Option<str> = .None
+    caller: IpcCallerMeta = IpcCallerMeta {}
+}
+
+@derive(std.Json)
+struct TaskCommentParams {
+    key: str
+    body: str
+    caller: IpcCallerMeta = IpcCallerMeta {}
+}
+
+@derive(std.Json)
+struct InboxResolveParams {
+    item_id: str
+    choice: str
+    note: str = ""
+    caller: IpcCallerMeta = IpcCallerMeta {}
+}
+
+pub fn default_ctl_sock() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("COHORS_RUNTIME_DIR") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() {
+            return "$t/ctl.sock"
+        }
+    }
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() {
+            return "$t/cohors/ctl.sock"
+        }
+    }
+    "/tmp/cohors-runtime/ctl.sock"
+}
+
+priv fn send_all(fd: view std.os.Fd, data: [u8]) -> Result<(), str> needs { std.sys.Net } {
+    loop {
+        match try std.sys.Net.send(fd, data) {
+            .Ok(_) => return .Ok(())
+            .Err(e) => return .Err("IPC send failed: ${e.kind}")
+        }
+    }
+}
+
+pub fn ipc_call(ctl_sock: str, op: str, params_json: str) -> Result<str, str> needs { std.sys.Unix, std.sys.Net } {
+    let fd = match try std.sys.Unix.connect(ctl_sock) {
+        .Ok(f) => f
+        .Err(e) => return .Err("cannot connect to $ctl_sock (${e.kind})")
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let line = "${std.json.encode(IpcRequest { op: op.clone(), params_json: params_json.clone() })}\n"
+    let tx = std.bytes.of_str(line)
+    if send_all(fd, tx.view_of()) is .Err(e) {
+        return .Err(e)
+    }
+
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        if rx.len() >= IPC_MAX_LINE_BYTES {
+            return .Err("IPC response exceeded 16 MiB cap")
+        }
+        let want = IPC_MAX_LINE_BYTES - rx.len()
+        match try std.sys.Net.recv_upto(fd, mut rx, want) {
+            .Ok(got) => {
+                if got == 0u64 { break }
+                let view = rx.view_of()
+                let has_nl = false
+                for b in view {
+                    if b == 10u8 { has_nl = true; break }
+                }
+                if has_nl { break }
+            }
+            .Err(e) => return .Err("IPC recv failed: ${e.kind}")
+        }
+    }
+
+    let text = std.text.from_utf8_lossy(rx.view_of())
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .Err("empty IPC response")
+    }
+    let resp = match try std.json.decode<IpcResponse>(trimmed) {
+        .Ok(r) => r
+        .Err(_) => return .Err("malformed IPC response")
+    }
+    if resp.ok {
+        .Ok(resp.data_json)
+    } else {
+        .Err(resp.error ?? resp.code ?? "IPC error")
+    }
+}
+
+pub fn fetch_projects(ctl_sock: str) -> Result<Vec<Project>, str> needs { std.sys.Unix, std.sys.Net } {
+    let raw = ipc_call(ctl_sock, "project.list", "{}")?
+    match try std.json.decode<Vec<Project>>(raw) {
+        .Ok(v) => .Ok(move v)
+        .Err(_) => .Err("failed to decode project.list")
+    }
+}
+
+pub fn fetch_tasks(
+    ctl_sock: str,
+    project: Option<str>,
+    statuses: Vec<str>,
+    search: str,
+    limit: i64,
+) -> Result<Vec<Task>, str> needs { std.sys.Unix, std.sys.Net } {
+    let q = search.trim()
+    let params = TaskListParams {
+        project: project.clone()
+        statuses: statuses.clone()
+        search: if q.is_empty() { .None } else { .Some(q.clone()) }
+        limit: .Some(limit)
+        all: false
+    }
+    let raw = ipc_call(ctl_sock, "task.list", std.json.encode(params))?
+    match try std.json.decode<Vec<Task>>(raw) {
+        .Ok(v) => .Ok(move v)
+        .Err(_) => .Err("failed to decode task.list")
+    }
+}
+
+pub fn fetch_task_detail(ctl_sock: str, key: str) -> Result<TaskDetail, str> needs { std.sys.Unix, std.sys.Net } {
+    let raw = ipc_call(ctl_sock, "task.show", std.json.encode(TaskKeyParams { key: key.clone() }))?
+    match try std.json.decode<TaskDetail>(raw) {
+        .Ok(v) => .Ok(move v)
+        .Err(_) => .Err("failed to decode task.show")
+    }
+}
+
+pub fn fetch_inbox(ctl_sock: str) -> Result<Vec<InboxItem>, str> needs { std.sys.Unix, std.sys.Net } {
+    let raw = ipc_call(ctl_sock, "inbox.list", "{}")?
+    match try std.json.decode<Vec<InboxItem>>(raw) {
+        .Ok(v) => .Ok(move v)
+        .Err(_) => .Err("failed to decode inbox.list")
+    }
+}
+
+pub fn fetch_dux_status(ctl_sock: str) -> Result<DuxStatus, str> needs { std.sys.Unix, std.sys.Net } {
+    let raw = ipc_call(ctl_sock, "dux.status", "{}")?
+    match try std.json.decode<DuxStatus>(raw) {
+        .Ok(v) => .Ok(move v)
+        .Err(_) => .Err("failed to decode dux.status")
+    }
+}
+
+pub fn fetch_peer_status(ctl_sock: str) -> Result<PeerStatus, str> needs { std.sys.Unix, std.sys.Net } {
+    let raw = ipc_call(ctl_sock, "peer.status", "{}")?
+    match try std.json.decode<PeerStatus>(raw) {
+        .Ok(v) => .Ok(move v)
+        .Err(_) => .Err("failed to decode peer.status")
+    }
+}
+
+pub fn create_task(
+    ctl_sock: str,
+    project: str,
+    title: str,
+    description: str,
+    priority: str,
+    status: str,
+) -> Result<Task, str> needs { std.sys.Unix, std.sys.Net } {
+    let p = TaskCreateParams {
+        project: project.clone()
+        title: title.trim().clone()
+        description: if description.trim().is_empty() { .None } else { .Some(description.trim().clone()) }
+        priority: .Some(priority.clone())
+        status: .Some(status.clone())
+    }
+    let raw = ipc_call(ctl_sock, "task.create", std.json.encode(p))?
+    match try std.json.decode<Task>(raw) {
+        .Ok(v) => .Ok(move v)
+        .Err(_) => .Err("failed to decode task.create")
+    }
+}
+
+pub fn move_task(ctl_sock: str, key: str, status: str) -> Result<str, str> needs { std.sys.Unix, std.sys.Net } {
+    ipc_call(ctl_sock, "task.move", std.json.encode(TaskMoveParams { key: key.clone(), status: status.clone() }))
+}
+
+pub fn set_task_priority(ctl_sock: str, key: str, priority: str) -> Result<str, str> needs { std.sys.Unix, std.sys.Net } {
+    ipc_call(ctl_sock, "task.edit", std.json.encode(TaskEditParams { key: key.clone(), priority: .Some(priority.clone()) }))
+}
+
+pub fn add_comment(ctl_sock: str, key: str, body: str) -> Result<str, str> needs { std.sys.Unix, std.sys.Net } {
+    ipc_call(ctl_sock, "task.comment", std.json.encode(TaskCommentParams { key: key.clone(), body: body.trim().clone() }))
+}
+
+pub fn resolve_inbox(ctl_sock: str, item_id: str, choice: str, note: str) -> Result<str, str> needs { std.sys.Unix, std.sys.Net } {
+    ipc_call(ctl_sock, "inbox.resolve", std.json.encode(InboxResolveParams {
+        item_id: item_id.clone()
+        choice: choice.clone()
+        note: note.trim().clone()
+    }))
+}

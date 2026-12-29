@@ -1,0 +1,18 @@
+/// Standalone native GPU desktop client for Cohors (`cohors-ui`).
+/// Talks directly to the running `cohors.service` daemon over `$XDG_RUNTIME_DIR/cohors/ctl.sock`.
+/// Kept outside `cohors/workspace.blood` so headless builds/tests need zero GPU dependencies.
+Package {
+    name: "cohors_ui"
+    entry: "cohors_ui.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Stdio]
+    deps: [
+        Dep {
+            name: "ui"
+            source: .Blood
+            allow_ffi: true
+            allow_callbacks: ["blood_ui_live_relayout_cb"]
+            caps: []
+        }
+    ]
+}

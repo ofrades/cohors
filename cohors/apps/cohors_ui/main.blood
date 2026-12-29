@@ -1,0 +1,161 @@
+/// Entrypoint for `cohors-ui`: opens a native GPU window via `ui.Window`,
+/// fetches live state from `cohors.service` over `$XDG_RUNTIME_DIR/cohors/ctl.sock`,
+/// and drains queued `PendingOp` mutations outside the pure `on` reducer.
+namespace cohors_ui
+
+const WIN_W: f32 = 1280.0
+const WIN_H: f32 = 820.0
+const AUTO_REFRESH_NS: u64 = 5_000_000_000u64
+
+priv fn refresh_all(ctl_sock: str, mut s: State) needs { std.sys.Unix, std.sys.Net } {
+    match fetch_projects(ctl_sock) {
+        .Ok(projs) => {
+            s.projects = move projs
+            s.connected = true
+        }
+        .Err(e) => {
+            s.connected = false
+            s.error_msg = e
+            return
+        }
+    }
+    let statuses = statuses_for_section(s.section)
+    let limit: i64 = if s.section is .All { 250 } else { 200 }
+    match fetch_tasks(ctl_sock, s.selected_project.clone(), statuses, "", limit) {
+        .Ok(tasks) => s.tasks = move tasks
+        .Err(e) => s.error_msg = e
+    }
+    if fetch_inbox(ctl_sock) is .Ok(ib) { s.inbox = move ib }
+    if fetch_dux_status(ctl_sock) is .Ok(dx) { s.dux = .Some(move dx) }
+    if fetch_peer_status(ctl_sock) is .Ok(pr) { s.peers = .Some(move pr) }
+    if s.selected_key is .Some(k) {
+        if fetch_task_detail(ctl_sock, k) is .Ok(det) { s.detail = .Some(move det) }
+    }
+}
+
+priv fn drain_pending(ctl_sock: str, mut s: State) -> bool needs { std.sys.Unix, std.sys.Net } {
+    let op = s.pending.clone()
+    s.pending = .None
+    match move op {
+        .None => return false
+        .RefreshAll => refresh_all(ctl_sock, mut s)
+        .LoadTask(key) => {
+            match fetch_task_detail(ctl_sock, key) {
+                .Ok(det) => s.detail = .Some(move det)
+                .Err(e) => s.error_msg = e
+            }
+        }
+        .CreateTask { project, title, description, priority, status } => {
+            match create_task(ctl_sock, project, title, description, priority, status) {
+                .Ok(created) => {
+                    s.show_new_task = false
+                    s.new_title = ""
+                    s.new_desc = ""
+                    s.selected_key = .Some(created.key.clone())
+                    s.status_msg = "Created ${created.key}"
+                    s.error_msg = ""
+                    refresh_all(ctl_sock, mut s)
+                }
+                .Err(e) => s.error_msg = e
+            }
+        }
+        .MoveTask { key, status } => {
+            match move_task(ctl_sock, key, status) {
+                .Ok(_) => {
+                    s.status_msg = "Moved $key to ${status_label(status)}"
+                    s.error_msg = ""
+                    refresh_all(ctl_sock, mut s)
+                }
+                .Err(e) => s.error_msg = e
+            }
+        }
+        .SetPriority { key, priority } => {
+            match set_task_priority(ctl_sock, key, priority) {
+                .Ok(_) => {
+                    s.status_msg = "Updated $key priority to $priority"
+                    s.error_msg = ""
+                    refresh_all(ctl_sock, mut s)
+                }
+                .Err(e) => s.error_msg = e
+            }
+        }
+        .AddComment { key, body } => {
+            match add_comment(ctl_sock, key, body) {
+                .Ok(_) => {
+                    s.comment_draft = ""
+                    s.status_msg = "Comment added to $key"
+                    s.error_msg = ""
+                    refresh_all(ctl_sock, mut s)
+                }
+                .Err(e) => s.error_msg = e
+            }
+        }
+        .ResolveInbox { item_id, choice, note } => {
+            match resolve_inbox(ctl_sock, item_id, choice, note) {
+                .Ok(_) => {
+                    s.inbox_note = ""
+                    s.status_msg = "Resolved inbox item ($choice)"
+                    s.error_msg = ""
+                    refresh_all(ctl_sock, mut s)
+                }
+                .Err(e) => s.error_msg = e
+            }
+        }
+    }
+    true
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    provide { ui.WindowHost } { run_app() }
+}
+
+priv fn run_app() -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let ctl_sock = default_ctl_sock()
+    let s = State {}
+    refresh_all(ctl_sock, mut s)
+    s.pending = .None
+
+    let sh = ui.Window.open(WIN_W, WIN_H, "Cohors", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() {
+        return 2u8
+    }
+    defer sh.close()
+
+    let w = ui.Scene.open<Msg>(256u64, WIN_W, WIN_H)
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(
+        32u64,
+        ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 },
+    )
+    let text = ui.OutlineText { advance: 7.5 }
+    let init_kind = w.step_with(s, mut sh, text, draw)
+    if !(init_kind is ui.engine.FrameKind.Idle) {
+        let _ = sh.present(mut w, init_kind, w.wants_frame())
+    }
+
+    let last_refresh = std.sys.Clock.now()
+    let open = true
+    while open {
+        open = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 32u64)
+            sh.poll_inputs_with(24u64, mut into, mut w, mut s, text, draw, on)
+        }
+        if !open { break }
+        let changed = drain_pending(ctl_sock, mut s)
+        let now = std.sys.Clock.now()
+        if now - last_refresh >= AUTO_REFRESH_NS {
+            last_refresh = now
+            if s.pending is .None {
+                refresh_all(ctl_sock, mut s)
+                changed = true
+            }
+        }
+        if changed {
+            w.input_with(mut s, .Tick { now_ns: now }, draw, on)
+        }
+        let kind = w.step_with(s, mut sh, text, draw)
+        if !(kind is ui.engine.FrameKind.Idle) {
+            let _ = sh.present(mut w, kind, w.wants_frame())
+        }
+    }
+    0u8
+}

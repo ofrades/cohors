@@ -1,0 +1,830 @@
+/// Native Linear-inspired desktop UI for Cohors (`cohors_ui`).
+/// Pure Elm-style `draw` + `on`: IPC actions are queued as `PendingOp` values in `State`
+/// and executed by the outer event loop over `$XDG_RUNTIME_DIR/cohors/ctl.sock`.
+namespace cohors_ui
+
+@derive(Copy, Eq, Show)
+pub enum Section {
+    Active,
+    Backlog,
+    All,
+    Inbox,
+    Status,
+}
+
+@derive(Eq)
+pub enum PendingOp {
+    None,
+    RefreshAll,
+    LoadTask(str),
+    CreateTask { project: str, title: str, description: str, priority: str, status: str },
+    MoveTask { key: str, status: str },
+    SetPriority { key: str, priority: str },
+    AddComment { key: str, body: str },
+    ResolveInbox { item_id: str, choice: str, note: str },
+}
+
+@derive(Eq)
+pub enum Msg {
+    SelectSection(Section),
+    SelectProject(Option<str>),
+    ToggleTheme,
+    Refresh,
+    SearchChanged(str),
+    OpenTask(str),
+    CloseDrawer,
+    ToggleNewTask,
+    NewTitleChanged(str),
+    NewDescChanged(str),
+    NewPriorityChanged(str),
+    NewStatusChanged(str),
+    SubmitNewTask,
+    MoveSelected(str),
+    SetSelectedPriority(str),
+    CommentDraftChanged(str),
+    SubmitComment,
+    InboxNoteChanged(str),
+    ResolveInboxItem { item_id: str, choice: str },
+    ClearToast,
+}
+
+pub struct State {
+    pub theme: ui.tokens.Theme = .Dark
+    pub section: Section = .Active
+    pub selected_project: Option<str> = .None
+    pub search: str = ""
+    pub projects: Vec<Project> = []
+    pub tasks: Vec<Task> = []
+    pub selected_key: Option<str> = .None
+    pub detail: Option<TaskDetail> = .None
+    pub inbox: Vec<InboxItem> = []
+    pub dux: Option<DuxStatus> = .None
+    pub peers: Option<PeerStatus> = .None
+    pub connected: bool = false
+    pub status_msg: str = ""
+    pub error_msg: str = ""
+    pub show_new_task: bool = false
+    pub new_title: str = ""
+    pub new_desc: str = ""
+    pub new_priority: str = "medium"
+    pub new_status: str = "todo"
+    pub comment_draft: str = ""
+    pub inbox_note: str = ""
+    pub pending: PendingOp = .RefreshAll
+}
+
+pub struct Palette {
+    pub bg: ui.Color
+    pub sidebar: ui.Color
+    pub surface: ui.Color
+    pub elevated: ui.Color
+    pub border: ui.Color
+    pub text: ui.Color
+    pub muted: ui.Color
+    pub subtle: ui.Color
+    pub accent: ui.Color
+    pub ok: ui.Color
+    pub warn: ui.Color
+    pub danger: ui.Color
+    pub active_bg: ui.Color
+    pub hover_bg: ui.Color
+}
+
+priv fn palette(theme: ui.tokens.Theme) -> Palette {
+    match theme {
+        .Dark => Palette {
+            bg: ui.Color.from_rgb(0x0d0e11u32, 1.0)
+            sidebar: ui.Color.from_rgb(0x111216u32, 1.0)
+            surface: ui.Color.from_rgb(0x15171cu32, 1.0)
+            elevated: ui.Color.from_rgb(0x1b1e25u32, 1.0)
+            border: ui.Color.from_rgb(0x262932u32, 1.0)
+            text: ui.Color.from_rgb(0xecedf2u32, 1.0)
+            muted: ui.Color.from_rgb(0x969aa8u32, 1.0)
+            subtle: ui.Color.from_rgb(0x636775u32, 1.0)
+            accent: ui.Color.from_rgb(0x6e7cf6u32, 1.0)
+            ok: ui.Color.from_rgb(0x3fb97cu32, 1.0)
+            warn: ui.Color.from_rgb(0xe0a546u32, 1.0)
+            danger: ui.Color.from_rgb(0xe06c75u32, 1.0)
+            active_bg: ui.Color.from_rgb(0x1f2230u32, 1.0)
+            hover_bg: ui.Color.from_rgb(0x1a1c24u32, 1.0)
+        }
+        .Light => Palette {
+            bg: ui.Color.from_rgb(0xf8f9fbu32, 1.0)
+            sidebar: ui.Color.from_rgb(0xf1f2f6u32, 1.0)
+            surface: ui.Color.from_rgb(0xffffffu32, 1.0)
+            elevated: ui.Color.from_rgb(0xf4f5f8u32, 1.0)
+            border: ui.Color.from_rgb(0xe2e4ebu32, 1.0)
+            text: ui.Color.from_rgb(0x171923u32, 1.0)
+            muted: ui.Color.from_rgb(0x555b6eu32, 1.0)
+            subtle: ui.Color.from_rgb(0x8a90a2u32, 1.0)
+            accent: ui.Color.from_rgb(0x4f46e5u32, 1.0)
+            ok: ui.Color.from_rgb(0x1d804cu32, 1.0)
+            warn: ui.Color.from_rgb(0xb4690eu32, 1.0)
+            danger: ui.Color.from_rgb(0xc53030u32, 1.0)
+            active_bg: ui.Color.from_rgb(0xe7e9f9u32, 1.0)
+            hover_bg: ui.Color.from_rgb(0xecedf3u32, 1.0)
+        }
+    }
+}
+
+priv fn status_color(p: Palette, status: str) -> ui.Color {
+    if status == "in_review" { return p.ok }
+    if status == "in_progress" { return p.warn }
+    if status == "todo" { return p.accent }
+    if status == "done" { return p.ok.with_alpha(0.65) }
+    if status == "canceled" { return p.danger.with_alpha(0.7) }
+    p.subtle
+}
+
+priv fn status_label(status: str) -> str {
+    if status == "in_review" { return "In review" }
+    if status == "in_progress" { return "In progress" }
+    if status == "todo" { return "Todo" }
+    if status == "backlog" { return "Backlog" }
+    if status == "done" { return "Done" }
+    if status == "canceled" { return "Canceled" }
+    status.clone()
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+    for b in raw.view_of() {
+        let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        out.push(lb)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn priority_tone(prio: str) -> ui.kit.BadgeTone {
+    if prio == "urgent" { return .Danger }
+    if prio == "high" { return .Warn }
+    if prio == "medium" { return .Link }
+    .Neutral
+}
+
+pub fn statuses_for_section(sec: Section) -> Vec<str> {
+    match sec {
+        .Active => ["in_review", "in_progress", "todo"]
+        .Backlog => ["backlog"]
+        .All => []
+        .Inbox => []
+        .Status => []
+    }
+}
+
+priv fn filter_tasks(s: State, group_status: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let q = ascii_lower(s.search.trim())
+    for i in 0..s.tasks.len() {
+        let t = s.tasks[i]
+        if t.status != group_status { continue }
+        if s.selected_project is .Some(proj) && t.project != proj { continue }
+        if !q.is_empty() {
+            let hay = ascii_lower("${t.key} ${t.title}")
+            if !hay.contains(q) { continue }
+        }
+        out.push(i)
+    }
+    out
+}
+
+priv fn count_visible_in_section(s: State, sec: Section) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.tasks.len() {
+        let t = s.tasks[i]
+        if s.selected_project is .Some(proj) && t.project != proj { continue }
+        let ok = match sec {
+            .Active => t.status == "todo" || t.status == "in_progress" || t.status == "in_review"
+            .Backlog => t.status == "backlog"
+            .All => true
+            .Inbox => false
+            .Status => false
+        }
+        if ok { n += 1 }
+    }
+    n
+}
+
+priv fn section_title(s: State) -> str {
+    if s.section is .Inbox { return "Rex Inbox" }
+    if s.section is .Status { return "Dux & Peers" }
+    if s.selected_project is .Some(proj) {
+        for i in 0..s.projects.len() {
+            if s.projects[i].prefix == proj { return s.projects[i].name.clone() }
+        }
+        return proj.clone()
+    }
+    match s.section {
+        .Active => "Active issues"
+        .Backlog => "Backlog"
+        .All => "All issues"
+        _ => "Issues"
+    }
+}
+
+priv fn nav_item(
+    mut v: ui.View<Msg>,
+    p: Palette,
+    key: str,
+    label: str,
+    count: str,
+    active: bool,
+    move msg: Msg,
+) {
+    let bg = if active { p.active_bg } else { ui.Color.clear() }
+    let fg = if active { p.text } else { p.muted }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    let lbl_st = v.style(ui.Style {
+        color: .Some(fg)
+        font: ui.Font.sized(13.0, if active { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
+    })
+    let cnt_st = v.style(ui.Style {
+        color: .Some(p.subtle)
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+    })
+    v.row(key, ui.Box { h: .Fixed(30.0), align: .Center, style: st }) { mut v =>
+        v.text("lbl", label, lbl_st)
+        v.space()
+        if !count.is_empty() {
+            v.text("cnt", count, cnt_st)
+        }
+        v.button_box("hit", "", .Fill, .Fill, ui.StyleId.none(), move msg)
+    }
+}
+
+priv fn draw_sidebar(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let side_st = v.style(ui.Style {
+        bg: .Some(p.sidebar)
+        pad: ui.Insets.xy(12.0, 14.0)
+    })
+    let brand_st = v.style(ui.Style {
+        color: .Some(p.text)
+        font: ui.Font.sized(15.5, ui.FACE_SEMIBOLD)
+    })
+    let sec_lbl = v.style(ui.Style {
+        color: .Some(p.subtle)
+        font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD)
+    })
+    let dot_col = if s.connected { p.ok } else { p.danger }
+    let dot_st = v.style(ui.Style { bg: .Some(dot_col), radius: 4.0 })
+    let conn_st = v.style(ui.Style {
+        color: .Some(if s.connected { p.muted } else { p.danger })
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+    })
+    let open_inbox: u64 = 0
+    for i in 0..s.inbox.len() {
+        if s.inbox[i].state == "open" { open_inbox += 1 }
+    }
+
+    v.col("sidebar", ui.Box { w: .Fixed(224.0), h: .Fill, gap: 14.0, style: side_st }) { mut v =>
+        v.row("brand_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.rect("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: dot_st })
+            v.text("brand", "Cohors", brand_st)
+            v.space()
+            ui.kit.button(
+                mut v,
+                "theme",
+                if s.theme is .Dark { "Light" } else { "Dark" },
+                ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 5.0 },
+                s.theme,
+                .ToggleTheme,
+            )
+        }
+        v.text("conn", if s.connected { "Daemon connected (ctl.sock)" } else { "Daemon offline" }, conn_st)
+
+        v.col("views", ui.Box { gap: 2.0 }) { mut v =>
+            v.text("vh", "VIEWS", sec_lbl)
+            v.spacer("vs", .Fill, .Fixed(4.0))
+            nav_item(mut v, p, "nav_active", "Active", "${count_visible_in_section(s, .Active)}", s.section is .Active, .SelectSection(.Active))
+            nav_item(mut v, p, "nav_backlog", "Backlog", "${count_visible_in_section(s, .Backlog)}", s.section is .Backlog, .SelectSection(.Backlog))
+            nav_item(mut v, p, "nav_all", "All issues", "${s.tasks.len()}", s.section is .All, .SelectSection(.All))
+            nav_item(mut v, p, "nav_inbox", "Rex Inbox", "$open_inbox", s.section is .Inbox, .SelectSection(.Inbox))
+            nav_item(mut v, p, "nav_status", "Dux & Peers", "", s.section is .Status, .SelectSection(.Status))
+        }
+
+        ui.kit.divider_h(mut v, "sdiv", s.theme)
+
+        v.col("projects", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+            v.text("ph", "PROJECTS", sec_lbl)
+            v.spacer("ps", .Fill, .Fixed(4.0))
+            nav_item(mut v, p, "proj_all", "All projects", "", s.selected_project is .None, .SelectProject(.None))
+            v.scroll("proj_scroll", ui.Box.fill()) { mut v =>
+                for i in 0..s.projects.len() {
+                    let pr = s.projects[i]
+                    let is_sel = match s.selected_project {
+                        .Some(cur) => cur == pr.prefix
+                        .None => false
+                    }
+                    nav_item(mut v, p, "proj_${pr.prefix}", pr.name, pr.prefix, is_sel, .SelectProject(.Some(pr.prefix.clone())))
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_new_task_form(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 8.0
+        pad: ui.Insets.all(14.0)
+    })
+    let field_st = v.style(ui.Style {
+        bg: .Some(p.elevated)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 6.0
+        color: .Some(p.text)
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    let hdr_st = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
+    let proj_lbl = match s.selected_project {
+        .Some(pr) => pr
+        .None => if s.projects.len() > 0 { s.projects[0].prefix } else { "HOM" }
+    }
+    v.col("new_task_form", ui.Box { gap: 10.0, style: card_st }) { mut v =>
+        v.row("nt_head", ui.Box { align: .Center }) { mut v =>
+            v.text("nt_h", "New task in $proj_lbl", hdr_st)
+            v.space()
+            ui.kit.button(mut v, "nt_cancel", "Cancel", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, s.theme, .ToggleNewTask)
+        }
+        v.field("nt_title", "Title", s.new_title, ui.FieldSpec { style: field_st, h: .Fixed(34.0) }, { move next => .NewTitleChanged(next) })
+        v.field("nt_desc", "Description (optional)", s.new_desc, ui.FieldSpec { style: field_st, h: .Fixed(34.0) }, { move next => .NewDescChanged(next) })
+        v.row("nt_meta", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            for prio in ["low", "medium", "high", "urgent"] {
+                let pv = prio.clone()
+                let kind: ui.kit.ButtonKind = if s.new_priority == pv { .Primary } else { .Secondary }
+                ui.kit.button(mut v, "np_$pv", pv.clone(), ui.kit.ButtonStyle { kind, size: .Sm }, s.theme, .NewPriorityChanged(pv))
+            }
+            v.spacer("ng", .Fixed(12.0), .Fill)
+            for st_name in ["backlog", "todo", "in_progress"] {
+                let sv = st_name.clone()
+                let kind: ui.kit.ButtonKind = if s.new_status == sv { .Primary } else { .Secondary }
+                ui.kit.button(mut v, "ns_$sv", status_label(sv.clone()), ui.kit.ButtonStyle { kind, size: .Sm }, s.theme, .NewStatusChanged(sv))
+            }
+            v.space()
+            ui.kit.button(
+                mut v,
+                "nt_create",
+                "Create task",
+                ui.kit.ButtonStyle { kind: .Primary, size: .Md, disabled: s.new_title.trim().is_empty() },
+                s.theme,
+                .SubmitNewTask,
+            )
+        }
+    }
+}
+
+priv fn draw_issue_row(s: State, p: Palette, task_idx: u64, mut v: ui.View<Msg>) {
+    let t = s.tasks[task_idx]
+    let is_sel = match s.selected_key {
+        .Some(k) => k == t.key
+        .None => false
+    }
+    let row_st = v.style(ui.Style {
+        bg: .Some(if is_sel { p.active_bg } else { ui.Color.clear() })
+        pad: ui.Insets.xy(12.0, 0.0)
+        radius: 6.0
+    })
+    let key_st = v.style(ui.Style { color: .Some(p.subtle), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
+    let title_st = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let meta_st = v.style(ui.Style { color: .Some(p.subtle), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+    let dot_st = v.style(ui.Style { bg: .Some(status_color(p, t.status)), radius: 4.5 })
+
+    v.row("row_${t.key}", ui.Box { h: .Fixed(38.0), align: .Center, gap: 10.0, style: row_st }) { mut v =>
+        v.text_box("key", t.key, .Fixed(72.0), .Fixed(20.0), key_st)
+        v.rect("sdot", ui.Box { w: .Fixed(9.0), h: .Fixed(9.0), style: dot_st })
+        v.text_box("title", t.title, .Fill, .Fixed(20.0), title_st)
+        if t.comment_count > 0 {
+            v.text("cmts", "${t.comment_count} cmt", meta_st)
+        }
+        if t.priority != "none" && !t.priority.is_empty() {
+            ui.kit.badge(mut v, "prio", t.priority, priority_tone(t.priority), s.theme)
+        }
+        v.button_box("open", "", .Fill, .Fill, ui.StyleId.none(), .OpenTask(t.key.clone()))
+    }
+}
+
+priv fn draw_issues_view(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let hdr_st = v.style(ui.Style {
+        color: .Some(p.text)
+        font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD)
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(p.muted)
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+    })
+    let search_st = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 6.0
+        color: .Some(p.text)
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+        pad: ui.Insets.xy(10.0, 5.0)
+    })
+    let grp_st = v.style(ui.Style {
+        bg: .Some(p.surface)
+        pad: ui.Insets.xy(12.0, 6.0)
+        radius: 6.0
+    })
+    let grp_lbl_st = v.style(ui.Style {
+        color: .Some(p.text)
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD)
+    })
+    let grp_cnt_st = v.style(ui.Style {
+        color: .Some(p.subtle)
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+    })
+
+    let groups: Vec<str> = match s.section {
+        .Active => ["in_review", "in_progress", "todo"]
+        .Backlog => ["backlog"]
+        .All => ["in_review", "in_progress", "todo", "backlog", "done", "canceled"]
+        _ => []
+    }
+
+    v.col("main_issues", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.all(18.0) }) { mut v =>
+        v.row("topbar", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            v.text("title", section_title(s), hdr_st)
+            v.text("cnt", "${s.tasks.len()} loaded", sub_st)
+            v.space()
+            v.col("search_wrap", ui.Box { w: .Fixed(220.0) }) { mut v =>
+                v.field("search", "Search issues...", s.search, ui.FieldSpec { style: search_st, h: .Fixed(30.0) }, { move q => .SearchChanged(q) })
+            }
+            ui.kit.button(mut v, "refresh", "Refresh", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, s.theme, .Refresh)
+            ui.kit.button(mut v, "new_btn", "+ New", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, s.theme, .ToggleNewTask)
+        }
+
+        if !s.error_msg.is_empty() {
+            let err_st = v.style(ui.Style { bg: .Some(p.danger.with_alpha(0.14)), radius: 6.0, pad: ui.Insets.xy(12.0, 8.0) })
+            let et = v.style(ui.Style { color: .Some(p.danger), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
+            v.row("err_bar", ui.Box { align: .Center, style: err_st }) { mut v =>
+                v.text("err_txt", s.error_msg, et)
+                v.space()
+                ui.kit.button(mut v, "err_x", "Dismiss", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, s.theme, .ClearToast)
+            }
+        } else if !s.status_msg.is_empty() {
+            let ok_st = v.style(ui.Style { bg: .Some(p.ok.with_alpha(0.12)), radius: 6.0, pad: ui.Insets.xy(12.0, 8.0) })
+            let ot = v.style(ui.Style { color: .Some(p.ok), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
+            v.row("ok_bar", ui.Box { align: .Center, style: ok_st }) { mut v =>
+                v.text("ok_txt", s.status_msg, ot)
+                v.space()
+                ui.kit.button(mut v, "ok_x", "Dismiss", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, s.theme, .ClearToast)
+            }
+        }
+
+        if s.show_new_task {
+            draw_new_task_form(s, p, mut v)
+        }
+
+        v.scroll("issues_scroll", ui.Box.fill()) { mut v =>
+            v.col("groups", ui.Box { gap: 10.0 }) { mut v =>
+                let any_rows = false
+                for g in groups {
+                    let idxs = filter_tasks(s, g)
+                    if idxs.len() == 0 { continue }
+                    any_rows = true
+                    let gdot = v.style(ui.Style { bg: .Some(status_color(p, g)), radius: 4.0 })
+                    v.row("gh_$g", ui.Box { h: .Fixed(30.0), align: .Center, gap: 8.0, style: grp_st }) { mut v =>
+                        v.rect("gd", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: gdot })
+                        v.text("gl", status_label(g), grp_lbl_st)
+                        v.text("gc", "${idxs.len()}", grp_cnt_st)
+                    }
+                    let cap = if idxs.len() > 80 { 80u64 } else { idxs.len() }
+                    for j in 0..cap {
+                        draw_issue_row(s, p, idxs[j], mut v)
+                    }
+                    if idxs.len() > cap {
+                        v.text("more_$g", "… and ${idxs.len() - cap} more (use search or project filter)", grp_cnt_st)
+                    }
+                }
+                if !any_rows {
+                    v.text("empty", if s.connected { "No matching issues." } else { "Start cohors.service to load issues." }, sub_st)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_inbox_view(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let hdr_st = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) })
+    let sub_st = v.style(ui.Style { color: .Some(p.muted), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 8.0
+        pad: ui.Insets.all(14.0)
+    })
+    let note_st = v.style(ui.Style {
+        bg: .Some(p.elevated)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 6.0
+        color: .Some(p.text)
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+        pad: ui.Insets.xy(10.0, 5.0)
+    })
+    v.col("inbox_main", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.all(18.0) }) { mut v =>
+        v.row("ib_top", ui.Box { align: .Center }) { mut v =>
+            v.text("ib_h", "Rex Inbox", hdr_st)
+            v.space()
+            ui.kit.button(mut v, "ib_ref", "Refresh", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, s.theme, .Refresh)
+        }
+        v.field("ib_note", "Optional reply / resolution note", s.inbox_note, ui.FieldSpec { style: note_st, h: .Fixed(32.0) }, { move n => .InboxNoteChanged(n) })
+        v.scroll("ib_scroll", ui.Box.fill()) { mut v =>
+            v.col("ib_list", ui.Box { gap: 10.0 }) { mut v =>
+                if s.inbox.len() == 0 {
+                    v.text("ib_empty", "Inbox is clear.", sub_st)
+                }
+                for i in 0..s.inbox.len() {
+                    let item = s.inbox[i]
+                    v.col("ib_${item.id}", ui.Box { gap: 8.0, style: card_st }) { mut v =>
+                        v.row("ih", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                            ui.kit.badge(mut v, "ik", item.kind, .Link, s.theme)
+                            ui.kit.badge(mut v, "is", item.state, if item.state == "open" { .Warn } else { .Ok }, s.theme)
+                            if item.task_key is .Some(tk) {
+                                ui.kit.badge(mut v, "tk", tk, .Neutral, s.theme)
+                            }
+                            v.space()
+                        }
+                        v.text("it", item.title, hdr_st)
+                        if !item.summary.is_empty() {
+                            v.text("ism", item.summary, sub_st)
+                        }
+                        if item.state == "open" {
+                            v.row("iact", ui.Box { gap: 8.0 }) { mut v =>
+                                ui.kit.button(mut v, "ap", "Approve / Reply", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, s.theme, .ResolveInboxItem { item_id: item.id.clone(), choice: "reply" })
+                                ui.kit.button(mut v, "dm", "Dismiss", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, s.theme, .ResolveInboxItem { item_id: item.id.clone(), choice: "dismiss" })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_status_view(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let hdr_st = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) })
+    let sub_st = v.style(ui.Style { color: .Some(p.muted), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 8.0
+        pad: ui.Insets.all(16.0)
+    })
+    v.col("status_main", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets.all(18.0) }) { mut v =>
+        v.row("st_top", ui.Box { align: .Center }) { mut v =>
+            v.text("st_h", "Dux & Peers", hdr_st)
+            v.space()
+            ui.kit.button(mut v, "st_ref", "Refresh", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, s.theme, .Refresh)
+        }
+        v.col("dux_card", ui.Box { gap: 6.0, style: card_st }) { mut v =>
+            v.text("dh", "Coordinator (Dux)", hdr_st)
+            if s.dux is .Some(d) {
+                v.row("dl", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    ui.kit.badge(mut v, "db", if d.live { "live" } else { "offline" }, if d.live { .Ok } else { .Danger }, s.theme)
+                    v.text("dt", "Pending handoffs: ${d.pending_handoffs}  ·  Pending comments: ${d.pending_comments}", sub_st)
+                }
+                if d.handle is .Some(h) {
+                    v.text("dhnd", "${h.host} · ${h.thread_id}", sub_st)
+                }
+            } else {
+                v.text("dn", "No status loaded.", sub_st)
+            }
+        }
+        v.col("peer_card", ui.Box { gap: 6.0, style: card_st }) { mut v =>
+            v.text("ph", "Tailscale Peers", hdr_st)
+            if s.peers is .Some(ps) {
+                if ps.error is .Some(pe) {
+                    v.text("pe", "Sync note: $pe", sub_st)
+                }
+                if ps.membership is .Some(m) {
+                    v.text("pm", "Cluster revision ${m.revision} · Authority: ${m.authority_node_id}", sub_st)
+                    for i in 0..m.members.len() {
+                        let mem = m.members[i]
+                        v.row("mem_${mem.node_id}", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                            ui.kit.badge(mut v, "mr", mem.role, .Neutral, s.theme)
+                            v.text("mn", mem.node_id, sub_st)
+                        }
+                    }
+                }
+            } else {
+                v.text("pn", "No peer data loaded.", sub_st)
+            }
+        }
+    }
+}
+
+priv fn draw_drawer(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let .Some(key) = s.selected_key else { return }
+    let dr_st = v.style(ui.Style {
+        bg: .Some(p.sidebar)
+        pad: ui.Insets.all(16.0)
+    })
+    let key_st = v.style(ui.Style { color: .Some(p.subtle), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
+    let title_st = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) })
+    let body_st = v.style(ui.Style { color: .Some(p.muted), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
+    let sec_st = v.style(ui.Style { color: .Some(p.subtle), font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD) })
+    let cmt_card = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 6.0
+        pad: ui.Insets.all(10.0)
+    })
+    let input_st = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 6.0
+        color: .Some(p.text)
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+
+    ui.kit.divider_v(mut v, "ddiv", s.theme)
+    v.col("drawer", ui.Box { w: .Fixed(390.0), h: .Fill, gap: 12.0, style: dr_st }) { mut v =>
+        v.row("dh", ui.Box { align: .Center }) { mut v =>
+            v.text("dk", key, key_st)
+            v.space()
+            ui.kit.button(mut v, "dclose", "Close", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, s.theme, .CloseDrawer)
+        }
+        if s.detail is .Some(d) {
+            let t = d.summary
+            v.text("dt", t.title, title_st)
+            v.col("dstatus", ui.Box { gap: 6.0 }) { mut v =>
+                v.text("sl", "STATUS", sec_st)
+                v.row("sr1", ui.Box { gap: 6.0 }) { mut v =>
+                    for st in ["backlog", "todo", "in_progress"] {
+                        let sv = st.clone()
+                        let kind: ui.kit.ButtonKind = if t.status == sv { .Primary } else { .Secondary }
+                        ui.kit.button(mut v, "mv_$sv", status_label(sv.clone()), ui.kit.ButtonStyle { kind, size: .Sm }, s.theme, .MoveSelected(sv))
+                    }
+                }
+                v.row("sr2", ui.Box { gap: 6.0 }) { mut v =>
+                    for st in ["in_review", "done", "canceled"] {
+                        let sv = st.clone()
+                        let kind: ui.kit.ButtonKind = if t.status == sv { .Primary } else { .Secondary }
+                        ui.kit.button(mut v, "mv_$sv", status_label(sv.clone()), ui.kit.ButtonStyle { kind, size: .Sm }, s.theme, .MoveSelected(sv))
+                    }
+                }
+            }
+            v.col("dprio", ui.Box { gap: 6.0 }) { mut v =>
+                v.text("pl", "PRIORITY", sec_st)
+                v.row("pr", ui.Box { gap: 6.0 }) { mut v =>
+                    for pr in ["low", "medium", "high", "urgent"] {
+                        let pv = pr.clone()
+                        let kind: ui.kit.ButtonKind = if t.priority == pv { .Primary } else { .Secondary }
+                        ui.kit.button(mut v, "pr_$pv", pv.clone(), ui.kit.ButtonStyle { kind, size: .Sm }, s.theme, .SetSelectedPriority(pv))
+                    }
+                }
+            }
+            if !t.description.trim().is_empty() {
+                ui.kit.divider_h(mut v, "dd1", s.theme)
+                v.text("dl", "DESCRIPTION", sec_st)
+                v.text("dd", t.description, body_st)
+            }
+            ui.kit.divider_h(mut v, "dd2", s.theme)
+            v.text("cl", "COMMENTS (${d.comments.len()})", sec_st)
+            v.scroll("cmt_scroll", ui.Box.fill()) { mut v =>
+                v.col("cmts", ui.Box { gap: 8.0 }) { mut v =>
+                    for i in 0..d.comments.len() {
+                        let cr = d.comments[i]
+                        v.col("c_${cr.seq}", ui.Box { gap: 4.0, style: cmt_card }) { mut v =>
+                            v.text("ca", "#${cr.seq} · ${cr.comment.author_name}", key_st)
+                            v.text("cb", cr.comment.body, body_st)
+                        }
+                    }
+                }
+            }
+            v.row("cmt_new", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.col("cfw", ui.Box { w: .Fill }) { mut v =>
+                    v.field("cmt_in", "Add comment...", s.comment_draft, ui.FieldSpec { style: input_st, h: .Fixed(32.0) }, { move txt => .CommentDraftChanged(txt) })
+                }
+                ui.kit.button(
+                    mut v,
+                    "cmt_send",
+                    "Send",
+                    ui.kit.ButtonStyle { kind: .Primary, size: .Sm, disabled: s.comment_draft.trim().is_empty() },
+                    s.theme,
+                    .SubmitComment,
+                )
+            }
+        } else {
+            v.text("dload", "Loading task…", body_st)
+        }
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let p = palette(s.theme)
+    let root_st = v.style(ui.Style { bg: .Some(p.bg) })
+    v.row("root", ui.Box { h: .Fill, style: root_st }) { mut v =>
+        draw_sidebar(s, p, mut v)
+        ui.kit.divider_v(mut v, "s_div_v", s.theme)
+        match s.section {
+            .Inbox => draw_inbox_view(s, p, mut v)
+            .Status => draw_status_view(s, p, mut v)
+            _ => draw_issues_view(s, p, mut v)
+        }
+        draw_drawer(s, p, mut v)
+    }
+}
+
+pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .SelectSection(sec) => {
+            s.section = sec
+            s.error_msg = ""
+            s.status_msg = ""
+            s.pending = .RefreshAll
+        }
+        .SelectProject(proj) => {
+            s.selected_project = move proj
+            if s.section is .Inbox || s.section is .Status {
+                s.section = .Active
+            }
+            s.pending = .RefreshAll
+        }
+        .ToggleTheme => {
+            s.theme = if s.theme is .Dark { .Light } else { .Dark }
+        }
+        .Refresh => {
+            s.error_msg = ""
+            s.pending = .RefreshAll
+        }
+        .SearchChanged(q) => {
+            s.search = move q
+        }
+        .OpenTask(key) => {
+            s.selected_key = .Some(key.clone())
+            s.detail = .None
+            s.comment_draft = ""
+            s.pending = .LoadTask(move key)
+        }
+        .CloseDrawer => {
+            s.selected_key = .None
+            s.detail = .None
+            s.comment_draft = ""
+        }
+        .ToggleNewTask => {
+            s.show_new_task = !s.show_new_task
+            s.error_msg = ""
+        }
+        .NewTitleChanged(t) => s.new_title = move t
+        .NewDescChanged(d) => s.new_desc = move d
+        .NewPriorityChanged(pr) => s.new_priority = move pr
+        .NewStatusChanged(st) => s.new_status = move st
+        .SubmitNewTask => {
+            let proj = match s.selected_project {
+                .Some(pr) => pr.clone()
+                .None => if s.projects.len() > 0 { s.projects[0].prefix.clone() } else { "HOM" }
+            }
+            if !s.new_title.trim().is_empty() {
+                s.pending = .CreateTask {
+                    project: proj
+                    title: s.new_title.clone()
+                    description: s.new_desc.clone()
+                    priority: s.new_priority.clone()
+                    status: s.new_status.clone()
+                }
+            }
+        }
+        .MoveSelected(st) => {
+            if s.selected_key is .Some(k) {
+                s.pending = .MoveTask { key: k.clone(), status: move st }
+            }
+        }
+        .SetSelectedPriority(pr) => {
+            if s.selected_key is .Some(k) {
+                s.pending = .SetPriority { key: k.clone(), priority: move pr }
+            }
+        }
+        .CommentDraftChanged(c) => s.comment_draft = move c
+        .SubmitComment => {
+            if s.selected_key is .Some(k) && !s.comment_draft.trim().is_empty() {
+                s.pending = .AddComment { key: k.clone(), body: s.comment_draft.clone() }
+            }
+        }
+        .InboxNoteChanged(n) => s.inbox_note = move n
+        .ResolveInboxItem { item_id, choice } => {
+            s.pending = .ResolveInbox { item_id, choice, note: s.inbox_note.clone() }
+        }
+        .ClearToast => {
+            s.error_msg = ""
+            s.status_msg = ""
+        }
+    }
+    move cmds
+}

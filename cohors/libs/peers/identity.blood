@@ -239,6 +239,8 @@ pub layer PeerManager.Discovery(port: u16): PeerManager
         let destinations: Vec<Destination> = []
         for m in doc.members {
             if m.node_id == local.node_id || m.revoked.is_some() || m.role != "replica" { continue }
+            // Strict total order prevents AB-BA deadlocks when two single-writer daemons poll each other.
+            if cohors_replica.cmp_str_bytes(local.node_id, m.node_id) != .Less { continue }
             if TailIdentity.address(m.node_id) is .Some(ip) {
                 destinations.push(Destination { node: m.node_id.clone(), ip: ip.clone(), port })
             }

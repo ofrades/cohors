@@ -153,17 +153,33 @@ pub fn exchange(mut db: cohors_store.Store, dest: Destination) -> PeerManagerRep
         return report
     }
     let theirs = decode<Vec<cohors_core.Frontier>>(rpc(mut db, dest, "/v1/frontier", "")?)?
-    let outgoing = cohors_replica.missing(mut db, theirs, cohors_replica.SyncLimits.default())?
-    let ack = decode<cohors_replica.IngestResult>(rpc(mut db, dest, "/v1/ingest", std.json.encode(outgoing))?)?
-    let ours = cohors_replica.frontier(mut db)?
-    let incoming = decode<cohors_replica.SyncPage>(rpc(mut db, dest, "/v1/missing", std.json.encode(ours))?)?
-    let result = cohors_replica.ingest(mut db, incoming, .None)?
-    report.ingested_changes = result.applied
-    if result.held + ack.held > 0 || result.quarantined + ack.quarantined > 0 {
+    let total_held: u64 = 0
+    let total_quarantined: u64 = 0
+    for _ in 0..8 {
+        let outgoing = cohors_replica.missing(mut db, theirs, cohors_replica.SyncLimits.default())?
+        let has_more = outgoing.has_more
+        let page_ack = decode<cohors_replica.IngestResult>(rpc(mut db, dest, "/v1/ingest", std.json.encode(outgoing))?)?
+        total_held += page_ack.held
+        total_quarantined += page_ack.quarantined
+        if !has_more || page_ack.applied == 0 { break }
+        theirs = decode<Vec<cohors_core.Frontier>>(rpc(mut db, dest, "/v1/frontier", "")?)?
+    }
+    for _ in 0..8 {
+        let ours = cohors_replica.frontier(mut db)?
+        let incoming = decode<cohors_replica.SyncPage>(rpc(mut db, dest, "/v1/missing", std.json.encode(ours))?)?
+        let has_more = incoming.has_more
+        let result = cohors_replica.ingest(mut db, incoming, .None)?
+        report.ingested_changes += result.applied
+        total_held += result.held
+        total_quarantined += result.quarantined
+        if !has_more || result.applied == 0 { break }
+    }
+    if total_held > 0 || total_quarantined > 0 {
         report.error = .Some("missing dependencies or quarantined writes")
     }
-    let pending = cohors_replica.pending_blobs(mut db)?
-    if pending.get_cloned(0) is .Some(blob) {
+    for _ in 0..16 {
+        let pending = cohors_replica.pending_blobs(mut db)?
+        let .Some(blob) = pending.get_cloned(0) else { break }
         let req = BlobRange { digest: blob.digest.clone(), offset: blob.bytes_received }
         let bytes = decode<Vec<u8>>(rpc(mut db, dest, "/v1/blob", std.json.encode(req))?)?
         if bytes.len() > 65536 || (bytes.is_empty() && blob.bytes_received < blob.size_bytes) {

@@ -513,10 +513,13 @@ pub layer BoardHttpExchange(
                 .Ok(.Some((ev_id, b64))) => {
                     let topic = "sid:$sid"
                     let _ = http.SseHub.subscribe(meta.conn_id, topic)
+                    // We retain only the original SSR bindings, not a replay log.
+                    // On reconnect the browser may already have applied later diffs.
+                    let reconnect = req.header("last-event-id").is_some()
                     let _ = http.SseHub.push_to(meta.conn_id, http.SseFrame {
-                        event: "bw-op",
+                        event: if reconnect { "bw-resync" } else { "bw-op" },
                         id: ev_id,
-                        data: b64,
+                        data: if reconnect { "reload" } else { b64 },
                     })
                     .Sse { head: http.ResponseHead.new(200u16) }
                 }

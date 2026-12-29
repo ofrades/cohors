@@ -1,0 +1,20 @@
+/// Pull-only feedback collector & no-tools triage (`cohors_feedback`):
+/// - `WorkerClient` service with pinned `http.tls.Live` + PLAN §6 dated HMAC protocol
+/// - Strict 5-key no-tools `claude`/`pi` triage with NDJSON `tools: []` proof
+/// - Atomic `0600` local original storage, expiry purge, deduplication, daily quota in `bsqlite`,
+///   and automatic `AppMessage` item creation / reply resolution via `cohors_rex_inbox`.
+Package {
+    name: "cohors_feedback"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "cohors_core", caps: [] }
+        Dep { name: "cohors_store", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "cohors_replica", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "cohors_domain", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+        Dep { name: "cohors_rex_inbox", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

@@ -1,0 +1,1007 @@
+namespace cohors_feedback
+
+// Private Cloudflare Worker collector client (`WorkerClient` service):
+// - Enforces PLAN §6 dated HMAC-SHA-256 request & response authentication.
+// - Live layer `WorkerClient.Blood` uses pinned `http.tls.Live` + `http.ClientFetch`
+//   with fail-closed defaults (HTTPS only, system roots, SNI/hostname check,
+//   TLS 1.3, no redirects, no caching, bounded response, 20 s deadline).
+// - `WorkerClient.WithHttp` runs the exact same signing/verification over a
+//   caller-provided `http.Client` (used by live layer and protocol tests).
+// - `WorkerClient.Stub` provides an in-memory deterministic fake for collector tests.
+
+/// Default per-request deadline for Worker calls (PLAN §6: 20 s).
+pub const DEFAULT_WORKER_TIMEOUT_MS: u64 = 20_000
+
+/// Maximum accepted response body bytes from the Worker (512 KiB).
+pub const DEFAULT_MAX_WORKER_RESPONSE_BYTES: u64 = 524_288
+
+/// Minimum plausible Unix epoch seconds (2023-11-14) for fail-closed clock validation.
+pub const MIN_VALID_EPOCH_S: u64 = 1_700_000_000
+
+/// Maximum key ID length (matches `worker/security.blood`).
+pub const KEY_ID_MAX_LEN: u64 = 32
+
+/// Operation ID bounds (matches `worker/security.blood`).
+pub const OPERATION_MIN_LEN: u64 = 8
+pub const OPERATION_MAX_LEN: u64 = 64
+
+/// One uncollected message returned by `GET /v1/collector/messages`.
+@derive(std.Json, Eq, Show)
+pub struct WorkerMessage {
+    pub id: str
+    pub app: str
+    pub text: str
+    pub page: str
+    pub app_version: str
+    pub language: str
+    pub reply_email: Option<str> = .None
+    pub created_at: str
+    pub expires_at: str
+}
+
+/// Receipt returned by `POST /v1/collector/messages/:id/ack`.
+@derive(std.Json, Eq, Show)
+pub struct AckReceipt {
+    pub id: str
+    pub status: str
+    pub collected_at: Option<str> = .None
+    pub task_key: Option<str> = .None
+}
+
+/// Receipt returned by `POST /v1/collector/messages/:id/answer`.
+@derive(std.Json, Eq, Show)
+pub struct AnswerReceipt {
+    pub id: str
+    pub status: str
+    pub answered_at: str
+    pub expires_at: Option<str> = .None
+}
+
+/// Configuration for `WorkerClient.Blood` / `WorkerClient.WithHttp`.
+/// Keys are 32-byte raw secrets loaded from desktop-only 0600 key files (never env files).
+@derive(Eq)
+pub struct WorkerClientConfig {
+    /// Fixed HTTPS origin, e.g. `"https://inbox.example"` (no path, query, or trailing slash).
+    pub origin: str
+    /// Key ID sent in `X-Cohors-Key` (1..=32 opaque token chars).
+    pub key_id: str
+    /// 32-byte request HMAC-SHA-256 key.
+    pub request_key: [u8; 32]
+    /// 32-byte response HMAC-SHA-256 key.
+    pub response_key: [u8; 32]
+    /// Request timeout in milliseconds (default 20 s).
+    pub timeout_ms: u64 = DEFAULT_WORKER_TIMEOUT_MS
+    /// Maximum response bytes accepted (default 512 KiB).
+    pub max_response_bytes: u64 = DEFAULT_MAX_WORKER_RESPONSE_BYTES
+    /// When false, fail closed before sending any request (clock untrusted).
+    pub clock_trusted: bool = true
+    /// Optional fixed Unix epoch seconds for deterministic protocol vector tests.
+    /// When `.None`, uses `std.sys.Clock.wall()`.
+    pub now_epoch_s: Option<u64> = .None
+    /// Optional fixed 32-char lowercase hex nonce for deterministic protocol vector tests.
+    /// When `.None`, generates a fresh 128-bit random nonce via `std.sys.Random.bytes(16)`.
+    pub fixed_nonce: Option<str> = .None
+}
+
+/// Pull-only Worker client service.
+pub service WorkerClient {
+    fn fetch_new(limit: u64) -> Vec<WorkerMessage> fails { cohors_core.CohorsError }
+    fn ack(msg_id: str, task_key: Option<str>, operation_id: str) -> AckReceipt fails { cohors_core.CohorsError }
+    fn answer(msg_id: str, text: str, operation_id: str) -> AnswerReceipt fails { cohors_core.CohorsError }
+}
+
+// --- PLAN §6 cryptographic primitives (exact match to worker/security.blood) ---
+
+/// Lowercase SHA-256 hex of raw bytes.
+pub fn sha256_bytes_hex(raw: [u8]) -> str {
+    std.enc.hex_str(std.crypto.sha256(raw))
+}
+
+/// Lowercase SHA-256 hex of UTF-8 string bytes.
+pub fn sha256_str_hex(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    sha256_bytes_hex(b.view_of())
+}
+
+/// Lowercase HMAC-SHA-256 hex over `data`.
+pub fn hmac_hex(key: [u8; 32], data: [u8]) -> str {
+    std.enc.hex_str(std.crypto.hmac_sha256(key, data))
+}
+
+/// Length-prefixed UTF-8 fields (4-byte big-endian byte length + UTF-8 bytes).
+pub fn lp_concat(parts: Vec<str>) -> Vec<u8> {
+    let total: u64 = 0
+    for p in parts {
+        total += 4 + p.len()
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    for p in parts {
+        out.push_u32_be(p.len().to_u32())
+        out.push_str(p)
+    }
+    out.into_vec()
+}
+
+/// Exact signing base for a private collector request (PLAN §6).
+pub fn request_base(
+    key_id: str,
+    origin: str,
+    method: str,
+    target: str,
+    time_s: str,
+    nonce: str,
+    operation: str,
+    body_sha_hex: str,
+) -> Vec<u8> {
+    lp_concat([
+        "cohors-req-v1",
+        key_id.clone(),
+        origin.clone(),
+        method.clone(),
+        target.clone(),
+        time_s.clone(),
+        nonce.clone(),
+        operation.clone(),
+        body_sha_hex.clone(),
+    ])
+}
+
+/// Lowercase hex HMAC-SHA-256 tag for a collector request.
+pub fn request_tag_hex(
+    key: [u8; 32],
+    key_id: str,
+    origin: str,
+    method: str,
+    target: str,
+    time_s: str,
+    nonce: str,
+    operation: str,
+    body_sha_hex: str,
+) -> str {
+    let base = request_base(key_id, origin, method, target, time_s, nonce, operation, body_sha_hex)
+    hmac_hex(key, base.view_of())
+}
+
+/// Exact signing base for a private collector response (PLAN §6).
+pub fn response_base(request_tag: str, status_decimal: str, body_sha_hex: str) -> Vec<u8> {
+    lp_concat([
+        "cohors-res-v1",
+        request_tag.clone(),
+        status_decimal.clone(),
+        body_sha_hex.clone(),
+    ])
+}
+
+/// Lowercase hex HMAC-SHA-256 tag for a collector response.
+pub fn response_tag_hex(
+    response_key: [u8; 32],
+    request_tag: str,
+    status: u16,
+    body_sha_hex: str,
+) -> str {
+    let base = response_base(request_tag, "$status", body_sha_hex)
+    hmac_hex(response_key, base.view_of())
+}
+
+/// Digest binding a logical operation to its method, target, and body SHA-256.
+pub fn operation_digest(method: str, target: str, body_sha_hex: str) -> str {
+    let base = lp_concat(["cohors-op-v1", method.clone(), target.clone(), body_sha_hex.clone()])
+    sha256_bytes_hex(base.view_of())
+}
+
+/// Decodes exactly 64 lowercase hex chars into a 32-byte key.
+pub fn parse_key_hex(s: str) -> Option<[u8; 32]> {
+    let trimmed = s.trim()
+    if trimmed.len() != 64 || !std.enc.is_lower_hex(trimmed) {
+        return .None
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let n = std.enc.hex_decode(trimmed, mut out) ?? 0
+    if n != 32 {
+        return .None
+    }
+    .Some(out)
+}
+
+/// True when every byte of `key` is zero (uninitialized / missing key).
+pub fn is_all_zero_key(key: [u8; 32]) -> bool {
+    let acc: u8 = 0
+    for i in 0..32 {
+        acc = acc | key[i]
+    }
+    acc == 0
+}
+
+/// Loads a 32-byte lowercase-hex collector key from a desktop-only `0600` key file.
+/// Refuses symlinks, group/world-accessible permissions, missing, malformed, or all-zero keys.
+/// Never includes key bytes in any error message.
+pub fn load_key_file_0600(path: str) -> [u8; 32]
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let st = try { std.sys.Fs.lstat(path)? } catch { _ =>
+        fail cohors_core.CohorsError.guard_denied("collector key file missing or unreadable: $path")
+    }
+    if st.kind != std.sys.FileKind.File {
+        fail cohors_core.CohorsError.guard_denied("collector key path must be a regular file (not symlink/dir): $path")
+    }
+    // On POSIX host filesystems, st.mode is non-zero; refuse any group/other bits (0o077 = 63).
+    if st.mode != 0u16 && (st.mode & 63u16) != 0u16 {
+        fail cohors_core.CohorsError.guard_denied("collector key file must be mode 0600 (no group/world permissions): $path")
+    }
+    let raw = try { std.sys.Fs.read_text(path)? } catch { _ =>
+        fail cohors_core.CohorsError.guard_denied("failed to read collector key file: $path")
+    }
+    let .Some(key) = parse_key_hex(raw) else {
+        fail cohors_core.CohorsError.invalid_input("collector key file must contain 64 lowercase hex characters: $path")
+    }
+    if is_all_zero_key(key) {
+        fail cohors_core.CohorsError.invalid_input("collector key file must not be all-zero: $path")
+    }
+    key
+}
+
+// --- Strict origin, path, ID, and token validators ---
+
+/// True when `s` is an opaque ASCII token (`[A-Za-z0-9._-]`) within `[min_len, max_len]`.
+pub fn is_opaque_token(s: str, min_len: u64, max_len: u64) -> bool {
+    let n = s.len()
+    if n < min_len || n > max_len {
+        return false
+    }
+    for i in 0..n {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+            || b == '.'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// True when `s` matches `^msg_[a-z0-9]{9}_[0-9a-f]{20}$`.
+pub fn is_valid_message_id(s: str) -> bool {
+    if s.len() != 34 {
+        return false
+    }
+    if !s.starts_with("msg_") {
+        return false
+    }
+    for i in 4..13 {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if !ok {
+            return false
+        }
+    }
+    if s.byte(13) != '_' {
+        return false
+    }
+    for i in 14..34 {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// True when `s` matches `^[a-z][a-z0-9_-]{0,31}$`.
+pub fn is_valid_app_id(s: str) -> bool {
+    let n = s.len()
+    if n == 0 || n > 32 {
+        return false
+    }
+    let first = s.byte(0)
+    if first < 'a' || first > 'z' {
+        return false
+    }
+    for i in 1..n {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates a fixed HTTPS Worker origin (no plain HTTP, no path, no query, no fragment,
+/// no userinfo, no trailing slash, valid hostname).
+pub fn validate_worker_origin(raw: str) -> str fails { cohors_core.CohorsError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail cohors_core.CohorsError.invalid_input("worker origin is required")
+    }
+    if !trimmed.starts_with("https://") {
+        fail cohors_core.CohorsError.guard_denied("worker origin must use https:// (plain http:// is refused)")
+    }
+    let rest: view str = trimmed[8..]
+    if rest.is_empty() {
+        fail cohors_core.CohorsError.invalid_input("worker origin missing host")
+    }
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' || b == '@' || b <= ' ' || b >= 127 {
+            fail cohors_core.CohorsError.invalid_input("worker origin must be a bare https://host[:port] origin without path, query, or userinfo")
+        }
+    }
+    // Split optional :port.
+    let colon = rest.find(":") ?? rest.len()
+    let host: view str = rest[..colon]
+    if host.is_empty() || host.starts_with(".") || host.ends_with(".") || host.starts_with("-") || host.ends_with("-") {
+        fail cohors_core.CohorsError.invalid_input("worker origin has invalid host")
+    }
+    let prev_dot = false
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '.'
+        if !ok {
+            fail cohors_core.CohorsError.invalid_input("worker origin host contains invalid character")
+        }
+        if b == '.' {
+            if prev_dot {
+                fail cohors_core.CohorsError.invalid_input("worker origin host contains empty label")
+            }
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+    }
+    if colon < rest.len() {
+        let port_s: view str = rest[colon + 1..]
+        if port_s.is_empty() || port_s.len() > 5 {
+            fail cohors_core.CohorsError.invalid_input("worker origin has invalid port")
+        }
+        for i in 0..port_s.len() {
+            let b = port_s.byte(i)
+            if b < '0' || b > '9' {
+                fail cohors_core.CohorsError.invalid_input("worker origin port must be numeric")
+            }
+        }
+        let port_n = std.num.parse_u64(port_s.to_owned()) ?? 0
+        if port_n == 0 || port_n > 65535 {
+            fail cohors_core.CohorsError.invalid_input("worker origin port out of range")
+        }
+    }
+    trimmed
+}
+
+/// Allowlists only the three private collector routes defined in PLAN §6.
+pub fn validate_worker_path(method: str, target: str) -> bool {
+    if target.is_empty() || !target.starts_with("/v1/collector/messages") {
+        return false
+    }
+    for i in 0..target.len() {
+        let b = target.byte(i)
+        if b <= ' ' || b >= 127 || b == '\\' {
+            return false
+        }
+    }
+    if target.contains("..") {
+        return false
+    }
+    if method == "GET" {
+        if target == "/v1/collector/messages" {
+            return true
+        }
+        if target.starts_with("/v1/collector/messages?limit=") {
+            let lim: view str = target[29..]
+            if lim.is_empty() || lim.len() > 4 {
+                return false
+            }
+            for i in 0..lim.len() {
+                let b = lim.byte(i)
+                if b < '0' || b > '9' {
+                    return false
+                }
+            }
+            return true
+        }
+        return false
+    }
+    if method == "POST" {
+        let prefix = "/v1/collector/messages/"
+        if !target.starts_with(prefix) {
+            return false
+        }
+        let tail: view str = target[prefix.len()..]
+        if tail.ends_with("/ack") && tail.len() > 4 {
+            let id: view str = tail[..tail.len() - 4]
+            return is_valid_message_id(id.to_owned())
+        }
+        if tail.ends_with("/answer") && tail.len() > 7 {
+            let id: view str = tail[..tail.len() - 7]
+            return is_valid_message_id(id.to_owned())
+        }
+        return false
+    }
+    false
+}
+
+/// Extracts the exact list of `X-Cohors-MAC` header values from a response.
+priv fn response_mac_headers(headers: http.ClientHeaders) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in headers.entries() {
+        if cohors_core.ascii_eq_ignore_case(h.name, "x-cohors-mac") {
+            let val = std.text.from_utf8_slice(h.value.view_of()) ?? ""
+            out.push(val.trim())
+        }
+    }
+    out
+}
+
+/// Verifies the response `X-Cohors-MAC` header before any response body is parsed or acted on.
+/// Fails closed on missing, duplicate, malformed, wrong-nonce, or tampered tags.
+pub fn verify_response_mac(
+    response_key: [u8; 32],
+    request_mac_hex: str,
+    status: u16,
+    body_bytes: [u8],
+    mac_headers: Vec<str>,
+) fails { cohors_core.CohorsError } {
+    if is_all_zero_key(response_key) {
+        fail cohors_core.CohorsError.guard_denied("missing collector response key")
+    }
+    if mac_headers.len() == 0 {
+        fail cohors_core.CohorsError.external("worker response missing X-Cohors-MAC header")
+    }
+    if mac_headers.len() > 1 {
+        fail cohors_core.CohorsError.external("worker response contained duplicate X-Cohors-MAC headers")
+    }
+    let mac = mac_headers[0].clone()
+    if mac.len() != 64 || !std.enc.is_lower_hex(mac) {
+        fail cohors_core.CohorsError.external("worker response had malformed X-Cohors-MAC header")
+    }
+    let tag = std.enc.hex_decode_vec(mac) ?? []
+    if tag.len() != 32 {
+        fail cohors_core.CohorsError.external("worker response had invalid X-Cohors-MAC length")
+    }
+    let body_sha = sha256_bytes_hex(body_bytes)
+    let base = response_base(request_mac_hex, "$status", body_sha)
+    if !std.crypto.hmac_sha256_verify(response_key, base.view_of(), tag.view_of()) {
+        fail cohors_core.CohorsError.external("worker response MAC verification failed (possible tampering or key mismatch)")
+    }
+}
+
+/// Generates a fresh 128-bit lowercase hex nonce (32 hex chars).
+pub fn generate_nonce_hex() -> str needs { std.sys.Random } fails { cohors_core.CohorsError } {
+    let bytes = try { std.sys.Random.bytes(16)? } catch { _ =>
+        fail cohors_core.CohorsError.external("random source unavailable for collector nonce")
+    }
+    std.enc.hex_str(bytes.view_of())
+}
+
+/// Generates a stable random operation ID (`op-<24 hex chars>`).
+pub fn generate_operation_id(prefix: str) -> str needs { std.sys.Random } fails { cohors_core.CohorsError } {
+    let bytes = try { std.sys.Random.bytes(12)? } catch { _ =>
+        fail cohors_core.CohorsError.external("random source unavailable for operation id")
+    }
+    "${prefix}-${std.enc.hex_str(bytes.view_of())}"
+}
+
+/// Validates config invariants before any network I/O (origin, keys, clock).
+pub fn validate_worker_config(config: WorkerClientConfig) -> (str, u64)
+    needs { std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    let origin = validate_worker_origin(config.origin)?
+    if !is_opaque_token(config.key_id, 1, KEY_ID_MAX_LEN) {
+        fail cohors_core.CohorsError.invalid_input("invalid collector key_id")
+    }
+    if is_all_zero_key(config.request_key) {
+        fail cohors_core.CohorsError.guard_denied("missing collector request key")
+    }
+    if is_all_zero_key(config.response_key) {
+        fail cohors_core.CohorsError.guard_denied("missing collector response key")
+    }
+    if !config.clock_trusted {
+        fail cohors_core.CohorsError.guard_denied("refusing collector request: local clock is untrusted")
+    }
+    let now_s: u64 = match config.now_epoch_s {
+        .Some(t) => t
+        .None => {
+            let wall_ns = std.sys.Clock.wall().ns
+            if wall_ns <= 0 {
+                fail cohors_core.CohorsError.guard_denied("refusing collector request: invalid wall clock")
+            }
+            (wall_ns / 1_000_000_000).to_u64()
+        }
+    }
+    if now_s < MIN_VALID_EPOCH_S {
+        fail cohors_core.CohorsError.guard_denied("refusing collector request: wall clock is out of range")
+    }
+    (origin, now_s)
+}
+
+/// Builds, signs, sends, and authenticates one private collector HTTP request
+/// over the provided `http.Client`.
+pub fn execute_signed_request(
+    config: WorkerClientConfig,
+    method: str,
+    target: str,
+    body_json: Option<str>,
+    operation_id: str,
+) -> (u16, str)
+    needs { http.Client, std.sys.Clock, std.sys.Random }
+    fails { cohors_core.CohorsError } {
+    let (origin, now_s) = validate_worker_config(config)?
+    if !validate_worker_path(method, target) {
+        fail cohors_core.CohorsError.guard_denied("disallowed collector path: $method $target")
+    }
+    if !is_opaque_token(operation_id, OPERATION_MIN_LEN, OPERATION_MAX_LEN) {
+        fail cohors_core.CohorsError.invalid_input("invalid collector operation_id")
+    }
+
+    let nonce = match config.fixed_nonce {
+        .Some(n) => {
+            if n.len() != 32 || !std.enc.is_lower_hex(n) {
+                fail cohors_core.CohorsError.invalid_input("invalid collector nonce")
+            }
+            n.clone()
+        }
+        .None => generate_nonce_hex()?
+    }
+
+    let body_text = body_json ?? ""
+    let body_sha = sha256_str_hex(body_text)
+    let time_s = "$now_s"
+    let req_mac = request_tag_hex(
+        config.request_key,
+        config.key_id,
+        origin,
+        method,
+        target,
+        time_s,
+        nonce,
+        operation_id,
+        body_sha,
+    )
+
+    let full_url = "$origin$target"
+    let base_req = if method == "GET" {
+        http.ClientRequest.get(full_url)
+    } else {
+        http.ClientRequest.post(full_url)
+    }
+    let timeout_ms = if config.timeout_ms == 0 { DEFAULT_WORKER_TIMEOUT_MS } else { config.timeout_ms }
+    let max_bytes = if config.max_response_bytes == 0 { DEFAULT_MAX_WORKER_RESPONSE_BYTES } else { config.max_response_bytes }
+
+    let req = base_req
+        .with_timeout(http.ClientTimeout {
+            connect_ms: timeout_ms,
+            headers_ms: timeout_ms,
+            total_ms: timeout_ms,
+            idle_ms: timeout_ms,
+        })
+        .with_max_response_bytes(max_bytes)
+
+    let req = if body_json is .Some(jb) {
+        req.with_json_body(jb)
+    } else {
+        req
+    }
+
+    let req = try {
+        let r1 = req.with_header("X-Cohors-Key", config.key_id)?
+        let r2 = r1.with_header("X-Cohors-Time", time_s)?
+        let r3 = r2.with_header("X-Cohors-Nonce", nonce)?
+        let r4 = r3.with_header("X-Cohors-Operation", operation_id)?
+        let r5 = r4.with_header("X-Cohors-MAC", req_mac)?
+        r5.with_header("Cache-Control", "no-store")?
+    } catch { _ =>
+        fail cohors_core.CohorsError.invalid_input("failed to attach collector auth headers")
+    }
+
+    let resp = try { http.Client.execute(req)? } catch { e =>
+        fail map_client_error(e)
+    }
+
+    // Fail closed on redirects (PLAN §6: no redirects).
+    if resp.status >= 300u16 && resp.status < 400u16 {
+        fail cohors_core.CohorsError.guard_denied("worker refused redirect response (HTTP ${resp.status})")
+    }
+
+    // Reject non-200 status without leaking body/secrets in diagnostics.
+    if resp.status != 200u16 {
+        fail cohors_core.CohorsError.external("worker request failed with HTTP ${resp.status}")
+    }
+
+    // Authenticate the response BEFORE parsing any sensitive fields.
+    let mac_hdrs = response_mac_headers(resp.headers)
+    verify_response_mac(config.response_key, req_mac, resp.status, resp.body.view_of(), mac_hdrs)?
+
+    let text = try { std.text.from_utf8_slice(resp.body.view_of())? } catch { _ =>
+        fail cohors_core.CohorsError.external("worker response body was not valid UTF-8")
+    }
+    (resp.status, text)
+}
+
+/// Maps `http.ClientError` to a redacted `CohorsError` (never leaks keys, bodies, or signatures).
+priv fn map_client_error(err: http.ClientError) -> cohors_core.CohorsError {
+    match err {
+        .Request { kind, .. } => match kind {
+            .Insecure => cohors_core.CohorsError.guard_denied("worker client refused insecure http:// transport")
+            .PrivateAddress { .. } => cohors_core.CohorsError.guard_denied("worker client refused private/loopback address")
+            .Downgrade { .. } => cohors_core.CohorsError.guard_denied("worker client refused HTTPS downgrade")
+            .BadRedirect { .. } => cohors_core.CohorsError.guard_denied("worker client refused redirect")
+            .TooManyRedirects { .. } => cohors_core.CohorsError.guard_denied("worker client refused redirect")
+            .Tls { kind: tk, .. } => cohors_core.CohorsError.external("worker TLS verification failed: $tk")
+            .Dns { .. } => cohors_core.CohorsError.external("worker DNS lookup failed")
+            .Connect { .. } => cohors_core.CohorsError.external("worker connection failed")
+            .InvalidUrl { .. } => cohors_core.CohorsError.invalid_input("invalid worker URL")
+            .InvalidHeader { .. } => cohors_core.CohorsError.invalid_input("invalid worker request header")
+            .Cancelled => cohors_core.CohorsError.external("worker request cancelled")
+            _ => cohors_core.CohorsError.external("worker request error")
+        }
+        .Response { .. } => cohors_core.CohorsError.external("worker response framing or size error")
+    }
+}
+
+// --- JSON response decoders ---
+
+@derive(std.Json)
+priv struct FetchMessagesEnvelope {
+    messages: Vec<WorkerMessage>
+}
+
+@derive(std.Json)
+priv struct AckRequestBody {
+    task_key: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct AnswerRequestBody {
+    text: str
+}
+
+/// Validates a decoded `WorkerMessage` before returning it to the collector.
+pub fn validate_worker_message(msg: WorkerMessage) -> WorkerMessage fails { cohors_core.CohorsError } {
+    if !is_valid_message_id(msg.id) {
+        fail cohors_core.CohorsError.external("worker returned invalid message id")
+    }
+    if !is_valid_app_id(msg.app) {
+        fail cohors_core.CohorsError.external("worker returned invalid app id for ${msg.id}")
+    }
+    msg.clone()
+}
+
+priv fn decode_fetch_messages(body: str) -> Vec<WorkerMessage> fails { cohors_core.CohorsError } {
+    let env = try { std.json.decode<FetchMessagesEnvelope>(body)? } catch { _ =>
+        fail cohors_core.CohorsError.external("worker fetch returned invalid JSON shape")
+    }
+    let out: Vec<WorkerMessage> = []
+    for m in env.messages {
+        out.push(validate_worker_message(m)?)
+    }
+    out
+}
+
+priv fn decode_ack_receipt(body: str, expected_id: str) -> AckReceipt fails { cohors_core.CohorsError } {
+    let rec = try { std.json.decode<AckReceipt>(body)? } catch { _ =>
+        fail cohors_core.CohorsError.external("worker ack returned invalid JSON shape")
+    }
+    if rec.id != expected_id {
+        fail cohors_core.CohorsError.external("worker ack receipt id mismatch")
+    }
+    rec
+}
+
+priv fn decode_answer_receipt(body: str, expected_id: str) -> AnswerReceipt fails { cohors_core.CohorsError } {
+    let rec = try { std.json.decode<AnswerReceipt>(body)? } catch { _ =>
+        fail cohors_core.CohorsError.external("worker answer returned invalid JSON shape")
+    }
+    if rec.id != expected_id {
+        fail cohors_core.CohorsError.external("worker answer receipt id mismatch")
+    }
+    rec
+}
+
+// --- `WorkerClient.WithHttp` & `WorkerClient.Blood` layers ---
+
+/// Protocol-enforcing `WorkerClient` over any `http.Client` (used by `WorkerClient.Blood`
+/// and by unit tests exercising signing, MAC verification, redirects, rotation, etc.).
+pub layer WorkerClient.WithHttp(config: WorkerClientConfig): WorkerClient
+    needs { http.Client, std.sys.Clock, std.sys.Random } {
+    fn fetch_new(limit: u64) -> Vec<WorkerMessage> fails { cohors_core.CohorsError } {
+        let clamped = if limit == 0 { 1 } else if limit > 100 { 100 } else { limit }
+        let op_id = generate_operation_id("fetch")?
+        let (_, body) = execute_signed_request(
+            config,
+            "GET",
+            "/v1/collector/messages?limit=$clamped",
+            .None,
+            op_id,
+        )?
+        decode_fetch_messages(body)?
+    }
+
+    fn ack(msg_id: str, task_key: Option<str>, operation_id: str) -> AckReceipt fails { cohors_core.CohorsError } {
+        if !is_valid_message_id(msg_id) {
+            fail cohors_core.CohorsError.invalid_input("invalid feedback message id: $msg_id")
+        }
+        let body_json = std.json.encode(AckRequestBody { task_key: task_key.clone() })
+        let (_, body) = execute_signed_request(
+            config,
+            "POST",
+            "/v1/collector/messages/$msg_id/ack",
+            .Some(body_json),
+            operation_id,
+        )?
+        decode_ack_receipt(body, msg_id)?
+    }
+
+    fn answer(msg_id: str, text: str, operation_id: str) -> AnswerReceipt fails { cohors_core.CohorsError } {
+        if !is_valid_message_id(msg_id) {
+            fail cohors_core.CohorsError.invalid_input("invalid feedback message id: $msg_id")
+        }
+        let body_json = std.json.encode(AnswerRequestBody { text: text.clone() })
+        let (_, body) = execute_signed_request(
+            config,
+            "POST",
+            "/v1/collector/messages/$msg_id/answer",
+            .Some(body_json),
+            operation_id,
+        )?
+        decode_answer_receipt(body, msg_id)?
+    }
+}
+
+/// Live `WorkerClient` layer pinned to `http.tls.Live` + `http.ClientFetch`
+/// with fail-closed defaults (`allow_http: false`, `allow_private_ips: false`,
+/// TLS 1.3, system roots, SNI/hostname verification, no redirects).
+pub layer WorkerClient.Blood(config: WorkerClientConfig): WorkerClient
+    needs {
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.TlsRoots,
+        std.sys.Fs,
+        std.sys.Dns,
+    } {
+    fn fetch_new(limit: u64) -> Vec<WorkerMessage> fails { cohors_core.CohorsError } {
+        provide {
+            http.DnsLookup,
+            http.tls.Live,
+            http.ClientFetch(http.ClientFetchConfig.default()),
+            WorkerClient.WithHttp(config),
+        } {
+            WorkerClient.fetch_new(limit)?
+        }
+    }
+
+    fn ack(msg_id: str, task_key: Option<str>, operation_id: str) -> AckReceipt fails { cohors_core.CohorsError } {
+        provide {
+            http.DnsLookup,
+            http.tls.Live,
+            http.ClientFetch(http.ClientFetchConfig.default()),
+            WorkerClient.WithHttp(config),
+        } {
+            WorkerClient.ack(msg_id, task_key, operation_id)?
+        }
+    }
+
+    fn answer(msg_id: str, text: str, operation_id: str) -> AnswerReceipt fails { cohors_core.CohorsError } {
+        provide {
+            http.DnsLookup,
+            http.tls.Live,
+            http.ClientFetch(http.ClientFetchConfig.default()),
+            WorkerClient.WithHttp(config),
+        } {
+            WorkerClient.answer(msg_id, text, operation_id)?
+        }
+    }
+}
+
+// --- Deterministic in-memory test stub (`WorkerClient.Stub`) ---
+
+/// Recorded ack call captured by `StubWorkerClient`.
+@derive(Eq, Show)
+pub struct StubAckCall {
+    pub msg_id: str
+    pub task_key: Option<str>
+    pub operation_id: str
+}
+
+/// Recorded answer call captured by `StubWorkerClient`.
+@derive(Eq, Show)
+pub struct StubAnswerCall {
+    pub msg_id: str
+    pub text: str
+    pub operation_id: str
+}
+
+priv struct StubMsgEntry {
+    msg: WorkerMessage
+    acked: bool
+    task_key: Option<str>
+    answered_at: Option<str>
+}
+
+priv struct StubWorkerState {
+    entries: Vec<StubMsgEntry>
+    acks: Vec<StubAckCall>
+    answers: Vec<StubAnswerCall>
+    fail_fetch: Option<str>
+    fail_next_ack: Option<str>
+    fail_next_answer: Option<str>
+    /// Tracks idempotent operation IDs for write deduplication in stub.
+    ack_receipts: Map<str, AckReceipt>
+    answer_receipts: Map<str, AnswerReceipt>
+    default_answered_at: str
+    default_extended_expires_at: Option<str>
+}
+
+/// Shared handle for driving and inspecting `WorkerClient.Stub` in tests.
+pub linear struct StubWorkerClient {
+    priv inner: std.sync.Shared<std.sync.Mutex<StubWorkerState>>
+}
+
+pub fn StubWorkerClient.new() -> StubWorkerClient {
+    let st = StubWorkerState {
+        entries: [],
+        acks: [],
+        answers: [],
+        fail_fetch: .None,
+        fail_next_ack: .None,
+        fail_next_answer: .None,
+        ack_receipts: Map.new<str, AckReceipt>(),
+        answer_receipts: Map.new<str, AnswerReceipt>(),
+        default_answered_at: "2026-12-28T12:00:00.000Z",
+        default_extended_expires_at: .Some("2027-04-28T12:00:00.000Z"),
+    }
+    StubWorkerClient {
+        inner: std.sync.Shared.new_mutex<StubWorkerState>(move st),
+    }
+}
+
+pub fn StubWorkerClient.share(s: StubWorkerClient) -> StubWorkerClient {
+    StubWorkerClient { inner: s.inner.share() }
+}
+
+pub fn StubWorkerClient.release(move s: StubWorkerClient) {
+    let StubWorkerClient { inner } = s
+    std.sync.Shared.release_mutex(move inner)
+}
+
+pub fn StubWorkerClient.add_message(s: StubWorkerClient, msg: WorkerMessage) {
+    std.sync.Shared.with_mutex(s.inner) { st =>
+        st.entries.push(StubMsgEntry {
+            msg: msg.clone(),
+            acked: false,
+            task_key: .None,
+            answered_at: .None,
+        })
+    }
+}
+
+pub fn StubWorkerClient.set_fail_fetch(s: StubWorkerClient, err: Option<str>) {
+    std.sync.Shared.with_mutex(s.inner) { st =>
+        st.fail_fetch = err.clone()
+    }
+}
+
+pub fn StubWorkerClient.fail_next_ack_with(s: StubWorkerClient, err: str) {
+    std.sync.Shared.with_mutex(s.inner) { st =>
+        st.fail_next_ack = .Some(err.clone())
+    }
+}
+
+pub fn StubWorkerClient.fail_next_answer_with(s: StubWorkerClient, err: str) {
+    std.sync.Shared.with_mutex(s.inner) { st =>
+        st.fail_next_answer = .Some(err.clone())
+    }
+}
+
+pub fn StubWorkerClient.acks(s: StubWorkerClient) -> Vec<StubAckCall> {
+    std.sync.Shared.with_mutex(s.inner) { st => st.acks.clone() }
+}
+
+pub fn StubWorkerClient.answers(s: StubWorkerClient) -> Vec<StubAnswerCall> {
+    std.sync.Shared.with_mutex(s.inner) { st => st.answers.clone() }
+}
+
+/// Test layer for `WorkerClient` backed by `StubWorkerClient`.
+pub layer WorkerClient.Stub(move stub: StubWorkerClient): WorkerClient {
+    defer StubWorkerClient.release(move stub)
+
+    fn fetch_new(limit: u64) -> Vec<WorkerMessage> fails { cohors_core.CohorsError } {
+        let res: Result<Vec<WorkerMessage>, cohors_core.CohorsError> = std.sync.Shared.with_mutex(stub.inner) { st =>
+            if st.fail_fetch is .Some(err) {
+                return .Err(cohors_core.CohorsError.external(err.clone()))
+            }
+            let out: Vec<WorkerMessage> = []
+            for e in st.entries {
+                if !e.acked && out.len() < limit {
+                    out.push(e.msg.clone())
+                }
+            }
+            .Ok(out)
+        }
+        res?
+    }
+
+    fn ack(msg_id: str, task_key: Option<str>, operation_id: str) -> AckReceipt fails { cohors_core.CohorsError } {
+        let res: Result<AckReceipt, cohors_core.CohorsError> = std.sync.Shared.with_mutex(stub.inner) { st =>
+            if st.fail_next_ack.clone() is .Some(err) {
+                st.fail_next_ack = .None
+                return .Err(cohors_core.CohorsError.external(err))
+            }
+            st.acks.push(StubAckCall {
+                msg_id: msg_id.clone(),
+                task_key: task_key.clone(),
+                operation_id: operation_id.clone(),
+            })
+            if st.ack_receipts.lookup(operation_id) is .Some(prev) {
+                return .Ok(prev)
+            }
+            let found = false
+            for i in 0..st.entries.len() {
+                if st.entries[i].msg.id == msg_id {
+                    st.entries[i].acked = true
+                    st.entries[i].task_key = task_key.clone()
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                return .Err(cohors_core.CohorsError.not_found("feedback_message", msg_id.clone()))
+            }
+            let rec = AckReceipt {
+                id: msg_id.clone(),
+                status: "collected",
+                collected_at: .Some("2026-12-28T11:00:00.000Z"),
+                task_key: task_key.clone(),
+            }
+            st.ack_receipts.insert(operation_id.clone(), rec.clone())
+            .Ok(rec)
+        }
+        res?
+    }
+
+    fn answer(msg_id: str, text: str, operation_id: str) -> AnswerReceipt fails { cohors_core.CohorsError } {
+        let res: Result<AnswerReceipt, cohors_core.CohorsError> = std.sync.Shared.with_mutex(stub.inner) { st =>
+            if st.fail_next_answer.clone() is .Some(err) {
+                st.fail_next_answer = .None
+                return .Err(cohors_core.CohorsError.external(err))
+            }
+            st.answers.push(StubAnswerCall {
+                msg_id: msg_id.clone(),
+                text: text.clone(),
+                operation_id: operation_id.clone(),
+            })
+            if st.answer_receipts.lookup(operation_id) is .Some(prev) {
+                return .Ok(prev)
+            }
+            let found = false
+            for i in 0..st.entries.len() {
+                if st.entries[i].msg.id == msg_id {
+                    st.entries[i].answered_at = .Some(st.default_answered_at.clone())
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                return .Err(cohors_core.CohorsError.not_found("feedback_message", msg_id.clone()))
+            }
+            let rec = AnswerReceipt {
+                id: msg_id.clone(),
+                status: "answered",
+                answered_at: st.default_answered_at.clone(),
+                expires_at: st.default_extended_expires_at.clone(),
+            }
+            st.answer_receipts.insert(operation_id.clone(), rec.clone())
+            .Ok(rec)
+        }
+        res?
+    }
+}

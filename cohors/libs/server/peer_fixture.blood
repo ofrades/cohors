@@ -1,0 +1,60 @@
+namespace cohors_server.peer_fixture
+
+priv layer SyntheticTail(desktop: bool): cohors_peers.TailIdentity {
+    fn synthetic_loopback() -> bool { true }
+    fn status() -> cohors_peers.TailStatus {
+        cohors_peers.TailStatus { online: true, user_id: "42", tailnet: "test",
+            node_id: if desktop { "a" } else { "b" },
+            ipv4: .Some(if desktop { "127.0.0.2" } else { "127.0.0.3" }) }
+    }
+    fn address(node: str) -> Option<str> {
+        if node == "a" { .Some("127.0.0.2") } else if node == "b" { .Some("127.0.0.3") } else { .None }
+    }
+    fn lookup(ip: str) -> Option<str> {
+        if ip == "127.0.0.1" { return .Some(if desktop { "b" } else { "a" }) }
+        if ip == "127.0.0.2" { .Some("a") } else if ip == "127.0.0.3" { .Some("b") } else { .None }
+    }
+}
+
+priv fn synthetic_daemon(dir: str, port: u16, desktop: bool) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll,
+        std.sys.Process, std.sys.Stdio, std.os.Libc, cohors_peers.TailIdentity, cohors_peers.PeerManager } {
+    let cfg = cohors_server.DaemonConfig { port: 0, peer_port: port, data_dir: "$dir/data", runtime_dir: "$dir/run",
+        web_assets_dir: "$dir/assets", enable_dbus: false, desktop_pin: if desktop { .None } else { .Some("a") } }
+    provide {
+        cohors_notify.DesktopNotifier.Fake(cohors_notify.FakeNotifier.new()),
+        cohors_dux.T3Client.Stub(cohors_dux.StubT3Client.new()),
+        cohors_dux.VerifyAndGit.Stub(cohors_dux.StubVerifyAndGit.new()),
+        cohors_feedback.WorkerClient.Stub(cohors_feedback.StubWorkerClient.new()),
+        cohors_feedback.TriageRunner.Stub(cohors_feedback.StubTriageRunner.new(.Fail("disabled"))),
+        cohors_rex_inbox.ReplyDelivery.Stub(cohors_rex_inbox.StubReplyDelivery.new()),
+    } {
+        let result = cohors_server.run_daemon_with_ready(cfg, false) { _port, _path, move h =>
+            http.ServerHandle.release(move h)
+            if (try std.sys.Stdio.write_out("ready\n")).is_err() { std.sys.Stdio.eprintln("readiness pipe closed") }
+        }
+        if result is .Err(err) { std.sys.Stdio.eprintln(err.text()) }
+        result.is_ok()
+    }
+}
+
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        let args = std.os.args()
+        let dir = args.get_cloned(0) ?? ""
+        let port = std.num.parse_u64(args.get_cloned(1) ?? "") ?? 0
+        if !dir.starts_with("/tmp/cohors-srv-test-two-") || dir.contains("..") || port == 0 || port > 65535 { return 2 }
+        let desktop = args.get_cloned(2) == .Some("a")
+        let ok = if desktop {
+            provide { SyntheticTail(true), cohors_peers.PeerManager.None } {
+                synthetic_daemon(dir, port.to_u16(), true)
+            }
+        } else {
+            provide { SyntheticTail(false), cohors_peers.PeerManager.Discovery(port.to_u16()) } {
+                synthetic_daemon(dir, port.to_u16(), false)
+            }
+        }
+        if ok { 0u8 } else { 1u8 }
+    }
+}

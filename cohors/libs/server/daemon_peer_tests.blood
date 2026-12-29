@@ -1,0 +1,74 @@
+namespace cohors_server
+
+priv const PEER_BIN: str = "build/peer-tests/fixture"
+
+priv fn start_peer(dir: str, port: u16, node: str) -> std.sys.IoChild
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(PEER_BIN)
+    std.sys.arg(mut cmd, "$dir/$node")
+    std.sys.arg(mut cmd, "$port")
+    std.sys.arg(mut cmd, node)
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+priv fn both_origins(sock: str) -> bool needs { std.sys.Net, std.sys.Unix } {
+    let .Ok(data) = ipc_call(sock, "peer.status", "{}") else { return false }
+    let entries: Option<str> = try { std.json.Cursor.new(data).field("frontier")?.index(1)?.field("origin")?.as_str()? }
+    entries.is_some()
+}
+
+test "two daemon loops enroll via owner IPC and automatically sync independent projects" {
+    provide { std.sys.Host } {
+        try {
+        let dir = test_temp_dir("two")
+        defer cleanup_dir(dir)
+        std.sys.Fs.make_dir_all("build/peer-tests")?
+        let lock = std.sys.Fs.lock_path("build/peer-tests/build.lock")?
+        defer std.sys.Fs.Lock.release(move lock)
+        let cmd = std.sys.command(std.sys.Env.var("COHORS_BLOOD") ?? "")
+        for arg in ["--db", "build/peer-tests/compiler", "build", "cohors_server.peer_fixture.main", "-o", PEER_BIN] {
+            std.sys.arg(mut cmd, arg)
+        }
+        let built = std.sys.Process.run(cmd)?
+        assert built.status is .Code { code: 0 }
+        let probe = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        let port = std.sys.Net.local_port(probe) ?? 0u16
+        std.sys.Net.close_quiet(move probe)
+        assert port > 0
+        let a = start_peer(dir, port, "a")?
+        defer std.sys.IoChild.abort(move a)
+        let b = start_peer(dir, port, "b")?
+        defer std.sys.IoChild.abort(move b)
+        let first = std.bytes.Bytes.new()
+        assert a.read_stdout_within(mut first, 5000000000u64)? > 0
+        let left = "$dir/a/run/ctl.sock"
+        let right = "$dir/b/run/ctl.sock"
+        let pending = ipc_call(left, "peer.add", r#"{"node_id":"b","web":false}"#)?
+        assert pending.contains("pending")
+        let second = std.bytes.Bytes.new()
+        assert b.read_stdout_within(mut second, 8000000000u64)? > 0
+        let _ = ipc_call(left, "project.create", r#"{"name":"Alpha","prefix":"AAA"}"#)?
+        let _ = ipc_call(right, "project.create", r#"{"name":"Beta","prefix":"BBB"}"#)?
+        let deadline = std.sys.Clock.now() + 7000000000u64
+        while std.sys.Clock.now() < deadline {
+            if both_origins(left) && both_origins(right) { break }
+        }
+        let _ = ipc_call(right, "shutdown", "{}")?
+        let _ = ipc_call(left, "shutdown", "{}")?
+        assert a.wait_within(3000000000u64)? is .Some(.Code { code: 0 })
+        assert b.wait_within(3000000000u64)? is .Some(.Code { code: 0 })
+        for node in ["a", "b"] {
+            let db = cohors_store.Store.open("$dir/$node/data/cohors.sqlite3")?
+            defer cohors_store.Store.close(move db)
+            assert db.scalar_i64("SELECT count(*) FROM projects WHERE prefix IN ('AAA','BBB')")? == .Some(2)
+        }
+    }
+        catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("daemon fixture: $path $kind")
+                fail std.sys.io(kind, path)
+            }
+            e => fail e
+        }
+    }
+}

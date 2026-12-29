@@ -13,6 +13,7 @@ pub struct TailStatus {
 /// Tailscale identity provider (`cohors_peers.TailIdentity`).
 pub service TailIdentity default TailIdentity.LocalOnly {
     fn status() -> TailStatus
+    fn synthetic_loopback() -> bool { false }
     fn address(_node: str) -> Option<str> { .None }
     fn lookup(_ip: str) -> Option<str> { .None }
 }
@@ -246,4 +247,10 @@ pub layer PeerManager.Discovery(port: u16): PeerManager
             poll_peers(mut db, destinations, mut states, now_ms, commit_epoch)
         })
     }
+}
+
+pub fn bindable(ip: str) -> bool needs { TailIdentity } {
+    if tail_ip(ip) { return true }
+    let .Ok(addr) = try std.sys.Ipv4Addr.parse(ip) else { return false }
+    TailIdentity.synthetic_loopback() && addr.octets()[0] == 127u8
 }

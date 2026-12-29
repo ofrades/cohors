@@ -803,7 +803,7 @@ priv fn dispatch_ipc_op(
                 if op == "peer.status" {
                     let doc = cohors_peers.membership(mut st.store)?
                     let pending = cohors_peers.pending(mut st.store)?
-                    "{\"membership\":${std.json.encode(doc)},\"pending\":${std.json.encode(pending)}}"
+                    "{\"frontier\":${std.json.encode(cohors_replica.frontier(mut st.store)?)},\"membership\":${std.json.encode(doc)},\"pending\":${std.json.encode(pending)}}"
                 } else {
                     let arg = try { std.json.decode<cohors_peers.Enrollment>(req.params_json)? } catch {
                         std.json.Bad { .. } => fail cohors_core.CohorsError.invalid_input("expected node_id and optional web")

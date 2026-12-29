@@ -272,7 +272,7 @@ priv fn run_daemon_tick(
                 retained.push_linear(move t)
             } else { close_tail(move t) }
         })
-        if retained.len() == 0 && current is .Some(ip) && cohors_peers.tail_ip(ip) {
+        if retained.len() == 0 && current is .Some(ip) && cohors_peers.bindable(ip) {
             let port = std.sync.Shared.with_mutex(shared, { st => st.port })
             let bound: Option<TailSockets> = try bind_tail(ip, port, cfg.peer_port)
             match move bound {

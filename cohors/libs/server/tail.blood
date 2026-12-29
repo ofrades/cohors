@@ -192,7 +192,7 @@ priv fn await_pairing(cfg: DaemonConfig, desktop: str)
     loop {
         let local = cohors_peers.TailIdentity.status()
         let address = local.ipv4 ?? ""
-        if !local.online || !cohors_peers.tail_ip(address) {
+        if !local.online || !cohors_peers.bindable(address) {
             std.sys.Clock.sleep(std.time.millis(1000i64))
             continue
         }
@@ -206,7 +206,7 @@ priv fn await_pairing(cfg: DaemonConfig, desktop: str)
         if (try std.sys.Net.set_nonblocking(listener, true)).is_err() {
             fail cohors_core.CohorsError.storage("cannot set enrollment listener nonblocking")
         }
-        for _i in 0..20 {
+        while cohors_peers.TailIdentity.status() == local {
             let accepted = try std.sys.Net.accept_nonblocking(listener)
             match move accepted {
                 .Err(_) => std.sys.Clock.sleep(std.time.millis(50i64))

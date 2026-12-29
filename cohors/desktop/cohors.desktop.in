@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Cohors
+Comment=Task tracker, board, rex inbox & dux engine
+Exec=sh -c 'url=$("@BINDIR@/cohors" open | sed -n "s/.*\"url\":\"\\([^\"]*\\)\".*/\\1/p"); [ -n "$url" ] && exec xdg-open "$url"'
+Icon=view-list-symbolic
+Terminal=false
+Categories=Development;Utility;
+StartupNotify=false

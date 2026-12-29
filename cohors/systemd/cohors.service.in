@@ -1,0 +1,16 @@
+[Unit]
+Description=Cohors — task tracker, board, rex inbox & dux engine
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=@BINDIR@/cohors serve --port @PORT@ --peer-port @PEERPORT@ --data-dir @DATADIR@ --assets-dir @ASSETSDIR@@EXTRA_ARGS@
+EnvironmentFile=-%h/.config/cohors/inbox.env
+UMask=0077
+Restart=on-failure
+RestartSec=3
+MemoryMax=256M
+
+[Install]
+WantedBy=graphical-session.target

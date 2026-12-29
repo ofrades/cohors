@@ -1,0 +1,1311 @@
+namespace cohors_server
+
+// `0600` `AF_UNIX` control socket (`$runtime_dir/ctl.sock`) JSON-line RPC server & client,
+// `0600` `service.json` discovery file, non-blocking `inbox.wait` waiters, and isolated
+// `0600` bootstrap service mode for empty-directory migration import (Package 09).
+
+pub const IPC_MAX_LINE_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+pub const IPC_MAX_CLIENTS: u64 = 32u64
+pub const IPC_BACKLOG: i32 = 16i32
+pub const IPC_CLIENT_IDLE_MS: u64 = 10_000u64
+pub const IPC_DEFAULT_WAIT_TIMEOUT_MS: u64 = 30_000u64
+
+const MODE_SOCKET_MASK: u32 = 0o170000u32
+const MODE_SOCKET_TYPE: u32 = 0o140000u32
+const MODE_0600: u32 = 0o600u32
+const MODE_0700: u32 = 0o700u32
+
+// --- Wire structs ---
+
+@derive(std.Json, Eq, Show)
+pub struct ServiceInfo {
+    pub pid: u64
+    pub port: u16
+    pub ctl_sock: str
+    pub data_dir: str
+    pub node_id: str
+    pub started_at: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct IpcRequest {
+    pub op: str
+    pub params_json: str = "{}"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct IpcResponse {
+    pub ok: bool
+    pub data_json: str = ""
+    pub error: Option<str> = .None
+    pub code: Option<str> = .None
+}
+
+// --- Socket & service.json helpers (modeled on hex_net/ctl.blood) ---
+
+priv fn is_socket_mode(mode: u32) -> bool {
+    (mode & MODE_SOCKET_MASK) == MODE_SOCKET_TYPE
+}
+
+priv fn unlink_socket_if_same(path: str, dev: u64, ino: u64, ino_hi: u64) -> bool needs { std.sys.Fs } {
+    let st = match try std.sys.Fs.lstat(path) {
+        .Ok(s) => s
+        .Err(e) => return e.kind is .NotFound
+    }
+    if !is_socket_mode(st.mode.to_u32()) || st.dev != dev || st.inode != ino || st.inode_hi != ino_hi {
+        return false
+    }
+    match try std.sys.Fs.remove(path) {
+        .Ok(_) => true
+        .Err(e) => e.kind is .NotFound
+    }
+}
+
+/// Ensures `path` is free to bind without clobbering a live server or non-socket entry.
+/// Only `ECONNREFUSED` proves an existing socket is stale.
+pub fn prepare_unix_socket_path(path: str)
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net }
+    fails { cohors_core.CohorsError } {
+    let st = match try std.sys.Fs.lstat(path) {
+        .Ok(s) => s
+        .Err(e) => {
+            if e.kind is .NotFound {
+                return ()
+            }
+            fail cohors_core.CohorsError.storage("lstat failed on $path: ${e.kind}")
+        }
+    }
+    if !is_socket_mode(st.mode.to_u32()) {
+        fail cohors_core.CohorsError.conflict("refusing to overwrite non-socket at $path")
+    }
+    let probe = try std.sys.Unix.connect(path)
+    match move probe {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            fail cohors_core.CohorsError.conflict("live daemon already listening at $path")
+        }
+        .Err(e) => {
+            match e.kind {
+                .NotFound => return ()
+                .Other { code } => {
+                    if code == std.os.ECONNREFUSED {
+                        if !unlink_socket_if_same(path, st.dev, st.inode, st.inode_hi) {
+                            fail cohors_core.CohorsError.storage("failed to unlink stale socket $path")
+                        }
+                        return ()
+                    }
+                    fail cohors_core.CohorsError.storage("socket probe failed on $path: ${e.kind}")
+                }
+                _ => fail cohors_core.CohorsError.storage("socket probe failed on $path: ${e.kind}")
+            }
+        }
+    }
+}
+
+/// Writes `0600` `service.json` atomically inside `runtime_dir`.
+pub fn write_service_json(runtime_dir: str, info: ServiceInfo)
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    if (try std.sys.Fs.make_dir_all(runtime_dir)) is .Err(e) {
+        fail cohors_core.CohorsError.storage("failed to create runtime_dir $runtime_dir: ${e.kind}")
+    }
+    let final_path = "$runtime_dir/service.json"
+    let body = std.json.encode(info)
+    let raw = std.bytes.of_str(body)
+    let file = match try std.sys.AtomicFile.create(final_path, MODE_0600) {
+        .Ok(f) => f
+        .Err(e) => fail cohors_core.CohorsError.storage("failed to create service.json: ${e.kind}")
+    }
+    match try file.write_all(raw.view_of()) {
+        .Err(e) => {
+            std.sys.AtomicFile.abort(move file)
+            fail cohors_core.CohorsError.storage("failed to write service.json: ${e.kind}")
+        }
+        .Ok(_) => ()
+    }
+    if (try std.sys.AtomicFile.commit_durable(move file, std.os.SyncMode.Stable)) is .Err(e) {
+        fail cohors_core.CohorsError.storage("failed to commit service.json: ${e.kind}")
+    }
+}
+
+pub fn remove_service_json(runtime_dir: str) needs { std.sys.Fs } {
+    match try std.sys.Fs.remove("$runtime_dir/service.json") {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+}
+
+// --- Client: `ipc_call` (exact spec signature) ---
+
+priv fn is_would_block_io(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .WouldBlock => true
+        .Other { code } => code == std.os.EAGAIN
+        _ => false
+    }
+}
+
+priv fn is_interrupted_io(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .Other { code } => code == std.os.EINTR
+        _ => false
+    }
+}
+
+priv fn str_to_bytes_buf(s: str) -> std.bytes.Bytes {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    out.push_bytes(raw.view_of())
+    out
+}
+
+priv fn send_all_blocking(fd: view std.os.Fd, data: [u8])
+    needs { std.sys.Net }
+    fails { cohors_core.CohorsError } {
+    loop {
+        match try std.sys.Net.send(fd, data) {
+            .Ok(_) => return ()
+            .Err(e) => {
+                if is_interrupted_io(e) {
+                    continue
+                }
+                fail cohors_core.CohorsError.external("IPC send failed: ${e.kind}")
+            }
+        }
+    }
+}
+
+/// Calls one JSON-line RPC operation on the daemon's `0600` Unix control socket.
+/// Used by Package 09 CLI & MCP to attach to the live daemon.
+pub fn ipc_call(ctl_sock: str, op: str, params_json: str) -> Result<str, cohors_core.CohorsError>
+    needs { std.sys.Unix, std.sys.Net } {
+    let conn = try std.sys.Unix.connect(ctl_sock)
+    let fd = match move conn {
+        .Ok(f) => f
+        .Err(e) => return .Err(cohors_core.CohorsError.external("failed to connect to $ctl_sock: ${e.kind}"))
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let req_line = "${std.json.encode(IpcRequest { op: op.clone(), params_json: params_json.clone() })}\n"
+    let req_bytes = std.bytes.of_str(req_line)
+    if (try send_all_blocking(fd, req_bytes.view_of())) is .Err(e) {
+        return .Err(e)
+    }
+
+    let rx = std.bytes.Bytes.with_capacity(1024u64)
+    loop {
+        if rx.len() >= IPC_MAX_LINE_BYTES {
+            return .Err(cohors_core.CohorsError.external("IPC response exceeded size cap"))
+        }
+        let want = IPC_MAX_LINE_BYTES - rx.len()
+        match try std.sys.Net.recv_upto(fd, mut rx, want) {
+            .Ok(got) => {
+                if got == 0u64 {
+                    break
+                }
+                let nl = std.bytes.find_byte(rx.view_of(), 0u64, rx.len(), '\n')
+                if nl < rx.len() {
+                    break
+                }
+            }
+            .Err(e) => {
+                if is_interrupted_io(e) {
+                    continue
+                }
+                return .Err(cohors_core.CohorsError.external("IPC recv failed: ${e.kind}"))
+            }
+        }
+    }
+
+    let raw_v = rx.view_of()
+    let nl = std.bytes.find_byte(raw_v, 0u64, raw_v.len(), '\n')
+    let line_end = if nl < raw_v.len() { nl } else { raw_v.len() }
+    let line_str = match try std.text.from_utf8(raw_v[0u64..line_end].to_vec()) {
+        .Ok(s) => s
+        .Err(_) => return .Err(cohors_core.CohorsError.external("IPC response was not valid UTF-8"))
+    }
+    let resp = match try std.json.decode<IpcResponse>(line_str) {
+        .Ok(r) => r
+        .Err(_) => return .Err(cohors_core.CohorsError.external("IPC response was malformed JSON"))
+    }
+    if resp.ok {
+        .Ok(resp.data_json)
+    } else {
+        let msg = resp.error ?? "IPC error"
+        let code = resp.code ?? "external"
+        if code == "not_found" {
+            return .Err(cohors_core.CohorsError.not_found("ipc", msg))
+        }
+        if code == "invalid_input" {
+            return .Err(cohors_core.CohorsError.invalid_input(move msg))
+        }
+        if code == "guard_denied" {
+            return .Err(cohors_core.CohorsError.guard_denied(move msg))
+        }
+        if code == "conflict" {
+            return .Err(cohors_core.CohorsError.conflict(move msg))
+        }
+        .Err(cohors_core.CohorsError.external(move msg))
+    }
+}
+
+// --- Non-blocking multi-client IPC server ---
+
+priv linear struct IpcClient {
+    fd: std.os.Fd
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    tx_off: u64
+    sending: bool
+    deadline_ms: u64
+}
+
+priv linear struct InboxWaiter {
+    fd: std.os.Fd
+    item_id: str
+    deadline_ms: u64
+}
+
+pub linear struct IpcServer {
+    priv listen_fd: std.os.Fd
+    priv path: str
+    priv dev: u64
+    priv ino: u64
+    priv ino_hi: u64
+    priv clients: Vec<IpcClient>
+    priv waiters: Vec<InboxWaiter>
+}
+
+pub fn IpcServer.bind(sock_path: str) -> IpcServer
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net }
+    fails { cohors_core.CohorsError } {
+    prepare_unix_socket_path(sock_path)?
+    let listen_fd = match try std.sys.Unix.listen_with_mode(sock_path, IPC_BACKLOG, MODE_0600) {
+        .Ok(fd) => fd
+        .Err(e) => fail cohors_core.CohorsError.storage("failed to listen on $sock_path: ${e.kind}")
+    }
+    if (try std.sys.Net.set_nonblocking(listen_fd, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move listen_fd)
+        fail cohors_core.CohorsError.storage("failed to set nonblocking on $sock_path: ${e.kind}")
+    }
+    let st = match try std.sys.Fs.lstat(sock_path) {
+        .Ok(s) => s
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listen_fd)
+            fail cohors_core.CohorsError.storage("lstat after bind failed on $sock_path: ${e.kind}")
+        }
+    }
+    IpcServer {
+        listen_fd: move listen_fd,
+        path: sock_path.clone(),
+        dev: st.dev,
+        ino: st.inode,
+        ino_hi: st.inode_hi,
+        clients: Vec.new_linear(),
+        waiters: Vec.new_linear(),
+    }
+}
+
+pub fn IpcServer.close(move srv: IpcServer) needs { std.sys.Fs, std.sys.Net } {
+    let IpcServer { listen_fd, path, dev, ino, ino_hi, clients, waiters } = move srv
+    std.Vec.drain_with(move clients, { move c =>
+        let IpcClient { fd, .. } = move c
+        std.sys.Net.close_quiet(move fd)
+    })
+    std.Vec.drain_with(move waiters, { move w =>
+        let InboxWaiter { fd, .. } = move w
+        std.sys.Net.close_quiet(move fd)
+    })
+    let _ = unlink_socket_if_same(path, dev, ino, ino_hi)
+    std.sys.Net.close_quiet(move listen_fd)
+}
+
+priv fn queue_ipc_reply(mut cli: IpcClient, resp: IpcResponse, now_ms: u64) {
+    let line = "${std.json.encode(resp)}\n"
+    cli.tx = str_to_bytes_buf(line)
+    cli.tx_off = 0u64
+    cli.sending = true
+    cli.deadline_ms = now_ms.checked_add(IPC_CLIENT_IDLE_MS) ?? std.u64.MAX
+}
+
+priv fn ipc_err_resp(code: str, msg: str) -> IpcResponse {
+    IpcResponse {
+        ok: false,
+        data_json: "",
+        error: .Some(msg.clone()),
+        code: .Some(code.clone()),
+    }
+}
+
+priv fn ipc_cohors_err(e: cohors_core.CohorsError) -> IpcResponse {
+    match e {
+        .NotFound { .. } => ipc_err_resp("not_found", e.text())
+        .InvalidInput { .. } => ipc_err_resp("invalid_input", e.text())
+        .GuardDenied { .. } => ipc_err_resp("guard_denied", e.text())
+        .Conflict { .. } => ipc_err_resp("conflict", e.text())
+        .Storage { .. } => ipc_err_resp("storage", e.text())
+        .External { .. } => ipc_err_resp("external", e.text())
+    }
+}
+
+priv fn is_inbox_terminal(state: str) -> bool {
+    state == "resolved" || state == "dismissed" || state == "expired" || state == "superseded"
+}
+
+// --- IPC op parameter structs ---
+
+@derive(std.Json)
+priv struct OpenTicketParams {
+    path: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct OpenTicketResult {
+    ticket: str
+    url: str
+}
+
+@derive(std.Json)
+priv struct InboxAskParams {
+    request_id: str
+    kind: str = "decision"
+    title: str
+    summary: str = ""
+    task_id: Option<str> = .None
+    task_key: Option<str> = .None
+    run_id: Option<str> = .None
+    ask_name: Option<str> = .None
+    reply_thread_id: Option<str> = .None
+    expected_head_sha: Option<str> = .None
+    choices: Vec<str> = []
+    expires_at: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct InboxResolveParams {
+    request_id: str
+    item_id: str
+    generation: Option<i64> = .None
+    choice: str
+    note: Option<str> = .None
+    expected_head_sha: Option<str> = .None
+    actual_head_sha: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct InboxWaitParams {
+    item_id: str
+    timeout_ms: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct TaskKeyParam {
+    key: str
+}
+
+@derive(std.Json)
+priv struct RevokePeerParams {
+    node_id: str
+}
+
+@derive(std.Json)
+priv struct IpcTaskCreateParams {
+    project: str
+    title: str
+    description: Option<str> = .None
+    priority: Option<str> = .None
+    status: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct IpcProjectCreateParams {
+    name: str
+    prefix: str
+}
+
+priv struct IpcDispatchOutcome {
+    resp: IpcResponse
+    frames: Vec<(str, str, str)>
+    notify_req: Option<cohors_notify.NotifyRequest>
+    evict_conns: Vec<http.ConnId>
+}
+
+priv fn dispatch_ipc_op(
+    shared: view std.sync.Shared<std.sync.Mutex<ServerState>>,
+    req: IpcRequest,
+    now_ms: u64,
+) -> IpcDispatchOutcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let op = req.op.trim()
+    let now_iso = cohors_domain.now_rfc3339()
+
+    if op == "health" || op == "status" {
+        let data = std.sync.Shared.with_mutex(shared, { mut st =>
+            let recovery = match try cohors_replica.local_identity(mut st.store) {
+                .Ok(id) => id.recovery_mode
+                .Err(_) => false
+            }
+            let degraded = !st.clock.trusted || recovery || (st.collection_gap_warning is .Some)
+            std.json.encode(HealthResponse {
+                ok: true,
+                node_id: st.local_node_id.clone(),
+                clock_trusted: st.clock.trusted,
+                clock_reason: st.clock.reason.clone(),
+                recovery_mode: recovery,
+                degraded,
+                collection_gap_warning: st.collection_gap_warning.clone(),
+                sessions: st.hub.session_count(),
+            })
+        })
+        return IpcDispatchOutcome {
+            resp: IpcResponse { ok: true, data_json: data },
+            frames: [],
+            notify_req: .None,
+            evict_conns: [],
+        }
+    }
+
+    if op == "open.ticket" {
+        let p = match try std.json.decode<OpenTicketParams>(req.params_json) {
+            .Ok(v) => v
+            .Err(_) => OpenTicketParams {}
+        }
+        let target = p.path ?? "/"
+        let res: Result<OpenTicketResult, cohors_core.CohorsError> = std.sync.Shared.with_mutex(shared, { mut st =>
+            let principal = cohors_board_web.Principal.local(st.local_node_id, st.local_user_id)
+            match try st.sessions.mint_ticket(principal, target, now_ms) {
+                .Ok(tok) => .Ok(OpenTicketResult {
+                    ticket: tok.clone(),
+                    url: "http://127.0.0.1:${st.port}/auth/ticket?t=$tok",
+                })
+                .Err(e) => .Err(e)
+            }
+        })
+        return match res {
+            .Ok(r) => IpcDispatchOutcome {
+                resp: IpcResponse { ok: true, data_json: std.json.encode(r) },
+                frames: [],
+                notify_req: .None,
+                evict_conns: [],
+            }
+            .Err(e) => IpcDispatchOutcome {
+                resp: ipc_cohors_err(e),
+                frames: [],
+                notify_req: .None,
+                evict_conns: [],
+            }
+        }
+    }
+
+    if op == "project.create" {
+        let parsed = match try std.json.decode<IpcProjectCreateParams>(req.params_json) {
+            .Ok(v) => v
+            .Err(_) => return IpcDispatchOutcome {
+                resp: ipc_err_resp("invalid_input", "malformed project.create params"),
+                frames: [],
+                notify_req: .None,
+                evict_conns: [],
+            }
+        }
+        let res: Result<(str, Vec<(str, str, str)>), cohors_core.CohorsError> =
+            std.sync.Shared.with_mutex(shared, { mut st =>
+                try {
+                    let principal = cohors_board_web.Principal.local(st.local_node_id, st.local_user_id)
+                    let caller = principal.to_caller_context(st.host_id)
+                    let req_id = cohors_board_web.mint_random_token()?
+                    let proj = cohors_domain.create_project(
+                        mut st.store,
+                        caller,
+                        cohors_domain.CreateProjectInput {
+                            name: parsed.name,
+                            prefix: parsed.prefix,
+                        },
+                        req_id,
+                    )?
+                    st.commit_epoch += 1u64
+                    let frames = st.hub.broadcast_refresh(mut st.store)?
+                    (std.json.encode(proj), frames)
+                }
+            })
+        return match res {
+            .Ok((data, frames)) => IpcDispatchOutcome {
+                resp: IpcResponse { ok: true, data_json: data },
+                frames,
+                notify_req: .None,
+                evict_conns: [],
+            }
+            .Err(e) => IpcDispatchOutcome {
+                resp: ipc_cohors_err(e),
+                frames: [],
+                notify_req: .None,
+                evict_conns: [],
+            }
+        }
+    }
+
+    if op == "task.create" {
+        let parsed = match try std.json.decode<IpcTaskCreateParams>(req.params_json) {
+            .Ok(v) => v
+            .Err(_) => return IpcDispatchOutcome {
+                resp: ipc_err_resp("invalid_input", "malformed task.create params"),
+                frames: [],
+                notify_req: .None,
+                evict_conns: [],
+            }
+        }
+        let res: Result<(str, Vec<(str, str, str)>), cohors_core.CohorsError> =
+            std.sync.Shared.with_mutex(shared, { mut st =>
+                try {
+                    let principal = cohors_board_web.Principal.local(st.local_node_id, st.local_user_id)
+                    let caller = principal.to_caller_context(st.host_id)
+                    let req_id = cohors_board_web.mint_random_token()?
+                    let task = cohors_domain.create_task(
+                        mut st.store,
+                        caller,
+                        cohors_domain.CreateTaskInput {
+                            project: parsed.project,
+                            title: parsed.title,
+                            description: parsed.description ?? "",
+                            priority: parsed.priority ?? "medium",
+                            status: parsed.status ?? "todo",
+                        },
+                        req_id,
+                    )?
+                    st.commit_epoch += 1u64
+                    let frames = st.hub.broadcast_refresh(mut st.store)?
+                    (std.json.encode(task), frames)
+                }
+            })
+        return match res {
+            .Ok((data, frames)) => IpcDispatchOutcome {
+                resp: IpcResponse { ok: true, data_json: data },
+                frames,
+                notify_req: .None,
+                evict_conns: [],
+            }
+            .Err(e) => IpcDispatchOutcome {
+                resp: ipc_cohors_err(e),
+                frames: [],
+                notify_req: .None,
+                evict_conns: [],
+            }
+        }
+    }
+
+    if op == "task.list" {
+        let res: Result<str, cohors_core.CohorsError> = std.sync.Shared.with_mutex(shared, { mut st =>
+            try {
+                let tasks = cohors_domain.list_tasks(
+                    mut st.store,
+                    cohors_core.ListFilters {
+                        project: .None,
+                        statuses: [],
+                        priority: .None,
+                        label: .None,
+                        search: .None,
+                        limit: .None,
+                        all: true,
+                    },
+                )?
+                std.json.encode(tasks)
+            }
+        })
+        return match res {
+            .Ok(data) => IpcDispatchOutcome {
+                resp: IpcResponse { ok: true, data_json: data },
+                frames: [],
+                notify_req: .None,
+                evict_conns: [],
+            }
+            .Err(e) => IpcDispatchOutcome {
+                resp: ipc_cohors_err(e),
+                frames: [],
+                notify_req: .None,
+                evict_conns: [],
+            }
+        }
+    }
+
+    if op == "task.show" {
+        let parsed = match try std.json.decode<TaskKeyParam>(req.params_json) {
+            .Ok(v) => v
+            .Err(_) => return IpcDispatchOutcome {
+                resp: ipc_err_resp("invalid_input", "malformed task.show params"),
+                frames: [],
+                notify_req: .None,
+                evict_conns: [],
+            }
+        }
+        let res: Result<str, cohors_core.CohorsError> = std.sync.Shared.with_mutex(shared, { mut st =>
+            try {
+                let shown = cohors_domain.show_task(mut st.store, parsed.key)?
+                std.json.encode(shown)
+            }
+        })
+        return match res {
+            .Ok(data) => IpcDispatchOutcome {
+                resp: IpcResponse { ok: true, data_json: data },
+                frames: [],
+                notify_req: .None,
+                evict_conns: [],
+            }
+            .Err(e) => IpcDispatchOutcome {
+                resp: ipc_cohors_err(e),
+                frames: [],
+                notify_req: .None,
+                evict_conns: [],
+            }
+        }
+    }
+
+    if op == "inbox.ask" {
+        let parsed = match try std.json.decode<InboxAskParams>(req.params_json) {
+            .Ok(v) => v
+            .Err(_) => return IpcDispatchOutcome {
+                resp: ipc_err_resp("invalid_input", "malformed inbox.ask params"),
+                frames: [],
+                notify_req: .None,
+                evict_conns: [],
+            }
+        }
+        let res: Result<(str, Vec<(str, str, str)>, Option<cohors_notify.NotifyRequest>), cohors_core.CohorsError> =
+            std.sync.Shared.with_mutex(shared, { mut st =>
+                try {
+                    let principal = cohors_board_web.Principal.local(st.local_node_id, st.local_user_id)
+                    let kind = cohors_core.InboxItemKind.parse(parsed.kind)?
+                    let item = cohors_rex_inbox.create_item(
+                        mut st.store,
+                        principal.to_inbox_caller(),
+                        cohors_rex_inbox.CreateInboxItemInput {
+                            owner_id: st.local_node_id.clone(),
+                            generation: 1i64,
+                            reply_host: .Some(st.host_id.clone()),
+                            kind,
+                            task_id: parsed.task_id,
+                            task_key: parsed.task_key,
+                            run_id: parsed.run_id,
+                            ask_name: parsed.ask_name,
+                            reply_thread_id: parsed.reply_thread_id,
+                            expected_head_sha: parsed.expected_head_sha,
+                            title: parsed.title,
+                            summary: parsed.summary,
+                            choices: parsed.choices,
+                            expires_at: parsed.expires_at,
+                        },
+                        parsed.request_id,
+                        now_iso,
+                    )?
+                    st.commit_epoch += 1u64
+                    let nreq = cohors_notify.format_item_notification(item)?
+                    let frames = st.hub.broadcast_refresh(mut st.store)?
+                    (std.json.encode(item), frames, .Some(nreq))
+                }
+            })
+        return match res {
+            .Ok((data, frames, nreq)) => IpcDispatchOutcome {
+                resp: IpcResponse { ok: true, data_json: data },
+                frames,
+                notify_req: nreq,
+                evict_conns: [],
+            }
+            .Err(e) => IpcDispatchOutcome {
+                resp: ipc_cohors_err(e),
+                frames: [],
+                notify_req: .None,
+                evict_conns: [],
+            }
+        }
+    }
+
+    if op == "inbox.list" {
+        let res: Result<str, cohors_core.CohorsError> = std.sync.Shared.with_mutex(shared, { mut st =>
+            try {
+                let items = cohors_rex_inbox.list_items(mut st.store, cohors_rex_inbox.ListInboxFilter.all())?
+                std.json.encode(items)
+            }
+        })
+        return match res {
+            .Ok(data) => IpcDispatchOutcome {
+                resp: IpcResponse { ok: true, data_json: data },
+                frames: [],
+                notify_req: .None,
+                evict_conns: [],
+            }
+            .Err(e) => IpcDispatchOutcome {
+                resp: ipc_cohors_err(e),
+                frames: [],
+                notify_req: .None,
+                evict_conns: [],
+            }
+        }
+    }
+
+    if op == "inbox.resolve" {
+        let parsed = match try std.json.decode<InboxResolveParams>(req.params_json) {
+            .Ok(v) => v
+            .Err(_) => return IpcDispatchOutcome {
+                resp: ipc_err_resp("invalid_input", "malformed inbox.resolve params"),
+                frames: [],
+                notify_req: .None,
+                evict_conns: [],
+            }
+        }
+        let res: Result<(str, Vec<(str, str, str)>), cohors_core.CohorsError> =
+            std.sync.Shared.with_mutex(shared, { mut st =>
+                try {
+                    let principal = cohors_board_web.Principal.local(st.local_node_id, st.local_user_id)
+                    let gen = if parsed.generation is .Some(g) {
+                        g
+                    } else {
+                        let existing = cohors_rex_inbox.get_item(mut st.store, parsed.item_id)?
+                        existing.generation
+                    }
+                    let outcome = cohors_rex_inbox.resolve_item(
+                        mut st.store,
+                        principal.to_inbox_caller(),
+                        cohors_rex_inbox.ResolveInput {
+                            request_id: parsed.request_id,
+                            item_id: parsed.item_id,
+                            generation: gen,
+                            expected_head_sha: parsed.expected_head_sha,
+                            choice: parsed.choice,
+                            note: parsed.note,
+                            now_iso,
+                            clock_trusted: st.clock.trusted,
+                            actual_head_sha: parsed.actual_head_sha,
+                        },
+                    )?
+                    st.commit_epoch += 1u64
+                    let frames = st.hub.broadcast_refresh(mut st.store)?
+                    (std.json.encode(outcome), frames)
+                }
+            })
+        return match res {
+            .Ok((data, frames)) => IpcDispatchOutcome {
+                resp: IpcResponse { ok: true, data_json: data },
+                frames,
+                notify_req: .None,
+                evict_conns: [],
+            }
+            .Err(e) => IpcDispatchOutcome {
+                resp: ipc_cohors_err(e),
+                frames: [],
+                notify_req: .None,
+                evict_conns: [],
+            }
+        }
+    }
+
+    if op == "peer.revoke" {
+        let parsed = match try std.json.decode<RevokePeerParams>(req.params_json) {
+            .Ok(v) => v
+            .Err(_) => return IpcDispatchOutcome {
+                resp: ipc_err_resp("invalid_input", "malformed peer.revoke params"),
+                frames: [],
+                notify_req: .None,
+                evict_conns: [],
+            }
+        }
+        let conns = std.sync.Shared.with_mutex(shared, { mut st =>
+            revoke_node_sessions(mut st, parsed.node_id)
+        })
+        return IpcDispatchOutcome {
+            resp: IpcResponse { ok: true, data_json: r#"{"ok":true}"# },
+            frames: [],
+            notify_req: .None,
+            evict_conns: conns,
+        }
+    }
+
+    if op == "shutdown" {
+        std.sync.Shared.with_mutex(shared, { mut st =>
+            st.shutdown_requested = true
+        })
+        return IpcDispatchOutcome {
+            resp: IpcResponse { ok: true, data_json: r#"{"ok":true}"# },
+            frames: [],
+            notify_req: .None,
+            evict_conns: [],
+        }
+    }
+
+    IpcDispatchOutcome {
+        resp: ipc_err_resp("not_found", "unknown IPC op: $op"),
+        frames: [],
+        notify_req: .None,
+        evict_conns: [],
+    }
+}
+
+/// Polls the non-blocking Unix control socket: accepts new clients, reads requests,
+/// dispatches ops, triggers desktop notifications & SSE refreshes, flushes replies,
+/// and wakes any blocked `inbox.wait` clients whose items have committed terminal state.
+pub fn IpcServer.poll_once(
+    mut srv: IpcServer,
+    shared: view std.sync.Shared<std.sync.Mutex<ServerState>>,
+    enable_dbus: bool,
+    now_ms: u64,
+) needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, http.SseHub, cohors_notify.DesktopNotifier } {
+    // 1. Accept pending clients up to IPC_MAX_CLIENTS.
+    while srv.clients.len() < IPC_MAX_CLIENTS {
+        let acc = try std.sys.Unix.accept(srv.listen_fd)
+        let cli_fd = match move acc {
+            .Ok(fd) => fd
+            .Err(_) => break
+        }
+        if (try std.sys.Net.set_nonblocking(cli_fd, true)) is .Err {
+            std.sys.Net.close_quiet(move cli_fd)
+            continue
+        }
+        let deadline_ms = now_ms.checked_add(IPC_CLIENT_IDLE_MS) ?? std.u64.MAX
+        srv.clients.push_linear(IpcClient {
+            fd: move cli_fd,
+            rx: std.bytes.Bytes.with_capacity(512u64),
+            tx: std.bytes.Bytes.new(),
+            tx_off: 0u64,
+            sending: false,
+            deadline_ms,
+        })
+    }
+
+    // 2. Service existing clients (read request or flush reply).
+    let old_clients = std.mem.replace(mut srv.clients, Vec.new_linear())
+    let kept_clients: Vec<IpcClient> = Vec.new_linear()
+    let new_waiters: Vec<InboxWaiter> = Vec.new_linear()
+
+    std.Vec.drain_with(move old_clients, { move cli =>
+        if cli.sending {
+            let total = cli.tx.len()
+            if cli.tx_off >= total {
+                let IpcClient { fd, .. } = move cli
+                std.sys.Net.close_quiet(move fd)
+                return ()
+            }
+            match try std.sys.Net.send_from(cli.fd, cli.tx, cli.tx_off) {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        let IpcClient { fd, .. } = move cli
+                        std.sys.Net.close_quiet(move fd)
+                        return ()
+                    }
+                    cli.tx_off += n
+                    if cli.tx_off >= total {
+                        let IpcClient { fd, .. } = move cli
+                        std.sys.Net.close_quiet(move fd)
+                        return ()
+                    }
+                    kept_clients.push_linear(move cli)
+                    return ()
+                }
+                .Err(e) => {
+                    if (is_would_block_io(e) || is_interrupted_io(e)) && now_ms < cli.deadline_ms {
+                        kept_clients.push_linear(move cli)
+                        return ()
+                    }
+                    let IpcClient { fd, .. } = move cli
+                    std.sys.Net.close_quiet(move fd)
+                    return ()
+                }
+            }
+        }
+
+        // Reading request line.
+        let got_line = false
+        let closed = false
+        loop {
+            if cli.rx.len() >= IPC_MAX_LINE_BYTES {
+                queue_ipc_reply(mut cli, ipc_err_resp("invalid_input", "IPC request line too long"), now_ms)
+                kept_clients.push_linear(move cli)
+                return ()
+            }
+            let want = IPC_MAX_LINE_BYTES - cli.rx.len()
+            match try std.sys.Net.recv_upto(cli.fd, mut cli.rx, want) {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        closed = true
+                        break
+                    }
+                    let nl = std.bytes.find_byte(cli.rx.view_of(), 0u64, cli.rx.len(), '\n')
+                    if nl < cli.rx.len() {
+                        got_line = true
+                        break
+                    }
+                }
+                .Err(e) => {
+                    if is_interrupted_io(e) {
+                        continue
+                    }
+                    if is_would_block_io(e) {
+                        break
+                    }
+                    closed = true
+                    break
+                }
+            }
+        }
+
+        if !got_line {
+            if closed || now_ms >= cli.deadline_ms {
+                let IpcClient { fd, .. } = move cli
+                std.sys.Net.close_quiet(move fd)
+                return ()
+            }
+            kept_clients.push_linear(move cli)
+            return ()
+        }
+
+        let raw_v = cli.rx.view_of()
+        let nl = std.bytes.find_byte(raw_v, 0u64, raw_v.len(), '\n')
+        let line_str = match try std.text.from_utf8(raw_v[0u64..nl].to_vec()) {
+            .Ok(s) => s
+            .Err(_) => {
+                queue_ipc_reply(mut cli, ipc_err_resp("invalid_input", "IPC request is not valid UTF-8"), now_ms)
+                kept_clients.push_linear(move cli)
+                return ()
+            }
+        }
+        let parsed_req = match try std.json.decode<IpcRequest>(line_str) {
+            .Ok(r) => r
+            .Err(_) => {
+                queue_ipc_reply(mut cli, ipc_err_resp("invalid_input", "malformed IPC request JSON"), now_ms)
+                kept_clients.push_linear(move cli)
+                return ()
+            }
+        }
+
+        // Handle blocking `inbox.wait` specially so it does not hold the loop.
+        if parsed_req.op.trim() == "inbox.wait" {
+            let wp = match try std.json.decode<InboxWaitParams>(parsed_req.params_json) {
+                .Ok(w) => w
+                .Err(_) => {
+                    queue_ipc_reply(mut cli, ipc_err_resp("invalid_input", "malformed inbox.wait params"), now_ms)
+                    kept_clients.push_linear(move cli)
+                    return ()
+                }
+            }
+            let already_done: Option<Result<str, cohors_core.CohorsError>> =
+                std.sync.Shared.with_mutex(shared, { mut st =>
+                    match try cohors_rex_inbox.get_item(mut st.store, wp.item_id) {
+                        .Ok(item) => {
+                            if is_inbox_terminal(item.state) {
+                                .Some(.Ok(std.json.encode(item)))
+                            } else {
+                                .None
+                            }
+                        }
+                        .Err(e) => .Some(.Err(e))
+                    }
+                })
+            if already_done is .Some(done_res) {
+                match done_res {
+                    .Ok(data) => queue_ipc_reply(mut cli, IpcResponse { ok: true, data_json: data }, now_ms)
+                    .Err(e) => queue_ipc_reply(mut cli, ipc_cohors_err(e), now_ms)
+                }
+                kept_clients.push_linear(move cli)
+                return ()
+            }
+            let wait_ms = wp.timeout_ms ?? IPC_DEFAULT_WAIT_TIMEOUT_MS
+            let wait_deadline = now_ms.checked_add(wait_ms) ?? std.u64.MAX
+            let IpcClient { fd, .. } = move cli
+            new_waiters.push_linear(InboxWaiter {
+                fd: move fd,
+                item_id: wp.item_id,
+                deadline_ms: wait_deadline,
+            })
+            return ()
+        }
+
+        // Dispatch standard IPC op.
+        let outcome = dispatch_ipc_op(shared, parsed_req, now_ms)
+        if enable_dbus {
+            if outcome.notify_req is .Some(nreq) {
+                match try cohors_notify.DesktopNotifier.send(nreq) {
+                    .Ok(_) => ()
+                    .Err(_) => ()
+                }
+            }
+        }
+        if !outcome.evict_conns.is_empty() {
+            evict_sse_conns(outcome.evict_conns)
+        }
+        if !outcome.frames.is_empty() {
+            publish_sse_frames(outcome.frames)
+        }
+        queue_ipc_reply(mut cli, outcome.resp, now_ms)
+        // Attempt an immediate non-blocking write chunk so fast clients finish in one tick.
+        let total = cli.tx.len()
+        match try std.sys.Net.send_from(cli.fd, cli.tx, 0u64) {
+            .Ok(n) => {
+                cli.tx_off = n
+                if cli.tx_off >= total {
+                    let IpcClient { fd, .. } = move cli
+                    std.sys.Net.close_quiet(move fd)
+                    return ()
+                }
+            }
+            .Err(_) => {}
+        }
+        kept_clients.push_linear(move cli)
+    })
+
+    std.Vec.drain_with(move kept_clients, { move c =>
+        srv.clients.push_linear(move c)
+    })
+    std.Vec.drain_with(move new_waiters, { move w =>
+        srv.waiters.push_linear(move w)
+    })
+
+    // 3. Check all `inbox.wait` waiters against committed terminal state or timeout.
+    if !srv.waiters.is_empty() {
+        let old_waiters = std.mem.replace(mut srv.waiters, Vec.new_linear())
+        let still_waiting: Vec<InboxWaiter> = Vec.new_linear()
+        std.Vec.drain_with(move old_waiters, { move w =>
+            let check_res: Option<IpcResponse> = std.sync.Shared.with_mutex(shared, { mut st =>
+                match try cohors_rex_inbox.get_item(mut st.store, w.item_id) {
+                    .Ok(item) => {
+                        if is_inbox_terminal(item.state) {
+                            .Some(IpcResponse { ok: true, data_json: std.json.encode(item) })
+                        } else if now_ms >= w.deadline_ms {
+                            .Some(ipc_err_resp("timeout", "inbox.wait timed out"))
+                        } else {
+                            .None
+                        }
+                    }
+                    .Err(e) => .Some(ipc_cohors_err(e))
+                }
+            })
+            if check_res is .Some(resp) {
+                let InboxWaiter { fd, .. } = move w
+                let line = "${std.json.encode(resp)}\n"
+                let tx = str_to_bytes_buf(line)
+                let cli = IpcClient {
+                    fd: move fd,
+                    rx: std.bytes.Bytes.new(),
+                    tx: move tx,
+                    tx_off: 0u64,
+                    sending: true,
+                    deadline_ms: now_ms.checked_add(IPC_CLIENT_IDLE_MS) ?? std.u64.MAX,
+                }
+                srv.clients.push_linear(move cli)
+            } else {
+                still_waiting.push_linear(move w)
+            }
+        })
+        std.Vec.drain_with(move still_waiting, { move w =>
+            srv.waiters.push_linear(move w)
+        })
+    }
+}
+
+// --- Isolated Bootstrap Service Mode (Package 09 empty-directory import) ---
+
+@derive(std.Json)
+pub struct BootstrapBatchParams {
+    pub page: cohors_replica.SyncPage
+    pub membership: Option<cohors_replica.SignedMembership> = .None
+}
+
+@derive(std.Json)
+pub struct BootstrapBlobParams {
+    pub digest: str
+    pub expected_size: i64
+    pub offset: i64 = 0i64
+    pub data_b64: str
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct BootstrapVerifyResult {
+    pub changes_count: i64
+    pub tasks_count: i64
+    pub projects_count: i64
+    pub finalized: bool
+}
+
+/// Isolated `0600` bootstrap service: no web, no peer sync, no effect processing.
+/// Refuses to open unless the target directory is empty (zero changes & zero tasks).
+/// Closes bootstrap RPCs permanently on `bootstrap.finalize`.
+pub linear struct BootstrapServer {
+    priv store: cohors_store.Store
+    priv listen_fd: std.os.Fd
+    priv sock_path: str
+    priv dev: u64
+    priv ino: u64
+    priv ino_hi: u64
+    pub finalized: bool
+}
+
+pub fn BootstrapServer.open(data_dir: str, sock_path: str) -> BootstrapServer
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { cohors_core.CohorsError } {
+    if (try std.sys.Fs.make_dir_all(data_dir)) is .Err(e) {
+        fail cohors_core.CohorsError.storage("failed to create data_dir $data_dir: ${e.kind}")
+    }
+    let db_path = "$data_dir/cohors.sqlite3"
+    let store = cohors_store.Store.open(db_path)?
+    let empty_check: Result<bool, cohors_core.CohorsError> = try {
+        let changes_n = store.scalar_i64("SELECT COUNT(*) FROM changes")? ?? 0i64
+        let tasks_n = store.scalar_i64("SELECT COUNT(*) FROM tasks")? ?? 0i64
+        let already_fin = cohors_replica.meta_get(mut store, "bootstrap.finalized")? is .Some
+        changes_n == 0i64 && tasks_n == 0i64 && !already_fin
+    }
+    match empty_check {
+        .Err(e) => {
+            store.close()
+            fail e
+        }
+        .Ok(is_empty) => {
+            if !is_empty {
+                store.close()
+                fail cohors_core.CohorsError.guard_denied("bootstrap mode requires an empty, unfinalized data directory")
+            }
+        }
+    }
+    if (try prepare_unix_socket_path(sock_path)) is .Err(e) {
+        store.close()
+        fail e
+    }
+    let listen_fd = match try std.sys.Unix.listen_with_mode(sock_path, IPC_BACKLOG, MODE_0600) {
+        .Ok(fd) => fd
+        .Err(e) => {
+            store.close()
+            fail cohors_core.CohorsError.storage("failed to bind bootstrap socket $sock_path: ${e.kind}")
+        }
+    }
+    let st = match try std.sys.Fs.lstat(sock_path) {
+        .Ok(s) => s
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listen_fd)
+            store.close()
+            fail cohors_core.CohorsError.storage("lstat bootstrap socket failed: ${e.kind}")
+        }
+    }
+    BootstrapServer {
+        store: move store,
+        listen_fd: move listen_fd,
+        sock_path: sock_path.clone(),
+        dev: st.dev,
+        ino: st.inode,
+        ino_hi: st.inode_hi,
+        finalized: false,
+    }
+}
+
+/// Serves one blocking bootstrap RPC request on `sock_path` and returns `true` if finalized.
+pub fn BootstrapServer.serve_one(mut srv: BootstrapServer) -> bool
+    needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    let cli_fd = match try std.sys.Unix.accept(srv.listen_fd) {
+        .Ok(fd) => fd
+        .Err(e) => fail cohors_core.CohorsError.storage("bootstrap accept failed: ${e.kind}")
+    }
+    defer std.sys.Net.close_quiet(move cli_fd)
+
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        if rx.len() >= IPC_MAX_LINE_BYTES {
+            let resp = ipc_err_resp("invalid_input", "bootstrap request too large")
+            let line = std.bytes.of_str("${std.json.encode(resp)}\n")
+            match try send_all_blocking(cli_fd, line.view_of()) {
+                .Ok(_) => ()
+                .Err(_) => ()
+            }
+            return srv.finalized
+        }
+        match try std.sys.Net.recv_upto(cli_fd, mut rx, IPC_MAX_LINE_BYTES - rx.len()) {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                if std.bytes.find_byte(rx.view_of(), 0u64, rx.len(), '\n') < rx.len() { break }
+            }
+            .Err(e) => {
+                if is_interrupted_io(e) { continue }
+                break
+            }
+        }
+    }
+    let raw_v = rx.view_of()
+    let nl = std.bytes.find_byte(raw_v, 0u64, raw_v.len(), '\n')
+    let end = if nl < raw_v.len() { nl } else { raw_v.len() }
+    let resp = if srv.finalized {
+        ipc_err_resp("guard_denied", "bootstrap service is permanently finalized")
+    } else {
+        match try std.text.from_utf8(raw_v[0u64..end].to_vec()) {
+            .Err(_) => ipc_err_resp("invalid_input", "bootstrap request is not valid UTF-8")
+            .Ok(line_str) => match try std.json.decode<IpcRequest>(line_str) {
+                .Err(_) => ipc_err_resp("invalid_input", "malformed bootstrap JSON")
+                .Ok(req) => handle_bootstrap_op(mut srv, req)
+            }
+        }
+    }
+    let out = std.bytes.of_str("${std.json.encode(resp)}\n")
+    match try send_all_blocking(cli_fd, out.view_of()) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+    srv.finalized
+}
+
+priv fn handle_bootstrap_op(mut srv: BootstrapServer, req: IpcRequest) -> IpcResponse
+    needs { std.sys.Fs, std.sys.Clock } {
+    let op = req.op.trim()
+    if op == "bootstrap.batch" {
+        let parsed = match try std.json.decode<BootstrapBatchParams>(req.params_json) {
+            .Ok(p) => p
+            .Err(_) => return ipc_err_resp("invalid_input", "malformed bootstrap.batch params")
+        }
+        return match try cohors_replica.ingest(mut srv.store, parsed.page, parsed.membership) {
+            .Ok(res) => IpcResponse { ok: true, data_json: std.json.encode(res) }
+            .Err(e) => ipc_cohors_err(e)
+        }
+    }
+    if op == "bootstrap.blob" {
+        let parsed = match try std.json.decode<BootstrapBlobParams>(req.params_json) {
+            .Ok(p) => p
+            .Err(_) => return ipc_err_resp("invalid_input", "malformed bootstrap.blob params")
+        }
+        let bytes = cohors_board_web.decode_base64(parsed.data_b64)
+        return match try cohors_replica.accept_chunk(
+            mut srv.store,
+            parsed.digest,
+            parsed.expected_size,
+            parsed.offset,
+            bytes.view_of(),
+        ) {
+            .Ok(st) => IpcResponse { ok: true, data_json: std.json.encode(st) }
+            .Err(e) => ipc_cohors_err(e)
+        }
+    }
+    if op == "bootstrap.verify" {
+        let res: Result<BootstrapVerifyResult, cohors_core.CohorsError> = try {
+            let changes_count = srv.store.scalar_i64("SELECT COUNT(*) FROM changes")? ?? 0i64
+            let tasks_count = srv.store.scalar_i64("SELECT COUNT(*) FROM tasks")? ?? 0i64
+            let projects_count = srv.store.scalar_i64("SELECT COUNT(*) FROM projects")? ?? 0i64
+            BootstrapVerifyResult {
+                changes_count,
+                tasks_count,
+                projects_count,
+                finalized: srv.finalized,
+            }
+        }
+        return match res {
+            .Ok(v) => IpcResponse { ok: true, data_json: std.json.encode(v) }
+            .Err(e) => ipc_cohors_err(e)
+        }
+    }
+    if op == "bootstrap.finalize" {
+        return match try cohors_replica.meta_set(mut srv.store, "bootstrap.finalized", "1") {
+            .Ok(_) => {
+                srv.finalized = true
+                IpcResponse { ok: true, data_json: r#"{"finalized":true}"# }
+            }
+            .Err(e) => ipc_cohors_err(e)
+        }
+    }
+    ipc_err_resp("guard_denied", "operation not permitted in isolated bootstrap mode: $op")
+}
+
+pub fn BootstrapServer.close(move srv: BootstrapServer) needs { std.sys.Fs, std.sys.Net } {
+    let BootstrapServer { store, listen_fd, sock_path, dev, ino, ino_hi, .. } = move srv
+    let _ = unlink_socket_if_same(sock_path, dev, ino, ino_hi)
+    std.sys.Net.close_quiet(move listen_fd)
+    store.close()
+}

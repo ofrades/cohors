@@ -1,0 +1,1346 @@
+namespace cohors_replica
+
+// The replication service interface on a borrowed `cohors_store.Store`:
+// `init_replica`, `record`, `record_with_hook`, `frontier`, `missing`,
+// `ingest`, `ingest_with_hook`, `conflicts`, `resolve`, `resolve_lifecycle`,
+// ambiguous alias resolution, and recovery mode on restore.
+
+/// Cached idempotency record stored in local `kv_meta` under `"req:<request_id>"`.
+@derive(std.Json)
+priv struct CachedRequest {
+    payload_digest: str
+    origin: str
+    seq: i64
+    entity_id: str
+    changed_entities: Vec<str>
+}
+
+// --- Initialization & local identity ---
+
+/// Initializes a fresh replica installation with a random 128-bit origin and
+/// Ed25519 keypair stored in `<data_dir>/replica.key` (`0600`), pinning
+/// `cluster_id` and `authority_public_key` in local `kv_meta`.
+pub fn init_replica(
+    mut store: cohors_store.Store,
+    cluster_id: str,
+    node_id: str,
+    authority_node_id: str,
+    authority_public_key: [u8],
+) -> LocalIdentity
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { cohors_core.CohorsError } {
+    if cluster_id.len() == 0 || node_id.len() == 0 || authority_node_id.len() == 0 {
+        fail cohors_core.CohorsError.invalid_input("cluster_id, node_id and authority_node_id must be non-empty")
+    }
+    if authority_public_key.len() != 32 {
+        fail cohors_core.CohorsError.invalid_input("authority_public_key must be 32 bytes")
+    }
+    let origin = generate_origin()?
+    let (seed, pub_key) = generate_keypair()?
+    save_private_key(key_path_of(store.path), seed.view_of())?
+    let pub_hex = hex_encode(pub_key.view_of())
+    let auth_hex = hex_encode(authority_public_key)
+    let _ = store.transaction_immediate<(), cohors_core.CohorsError> { tx =>
+        meta_set(mut tx, META_CLUSTER_ID, cluster_id)?
+        meta_set(mut tx, META_NODE_ID, node_id)?
+        meta_set(mut tx, META_ORIGIN, origin)?
+        meta_set(mut tx, META_PUBLIC_KEY_HEX, pub_hex)?
+        meta_set(mut tx, META_AUTHORITY_NODE_ID, authority_node_id)?
+        meta_set(mut tx, META_AUTHORITY_PUBKEY_HEX, auth_hex)?
+        meta_set(mut tx, META_RECOVERY_MODE, "false")?
+        let _ = tx.exec_params(
+            "INSERT OR IGNORE INTO frontier(origin, applied) VALUES (?, 0)",
+            [bsqlite.OwnedVal.text(origin)],
+        )?
+    }?
+    LocalIdentity {
+        cluster_id: cluster_id.clone(),
+        node_id: node_id.clone(),
+        origin,
+        public_key: pub_key,
+        recovery_mode: false,
+    }
+}
+
+/// Initializes the cluster authority replica (e.g., the desktop), generating its
+/// origin, replica keypair, and membership authority keypair, and applying revision 1
+/// of `MembershipDocument`. Returns `(identity, authority_seed, signed_rev1)`.
+pub fn init_authority_replica(
+    mut store: cohors_store.Store,
+    cluster_id: str,
+    node_id: str,
+    user_id: str,
+) -> (LocalIdentity, Vec<u8>, SignedMembership)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { cohors_core.CohorsError } {
+    let (auth_seed, auth_pub) = generate_keypair()?
+    let ident = init_replica(mut store, cluster_id, node_id, node_id, auth_pub.view_of())?
+    let doc = MembershipDocument {
+        revision: 1,
+        cluster_id: cluster_id.clone(),
+        authority_node_id: node_id.clone(),
+        authority_public_key: auth_pub,
+        members: [
+            MemberEntry {
+                node_id: node_id.clone(),
+                user_id: user_id.clone(),
+                role: "replica",
+                origin: .Some(ident.origin.clone()),
+                public_key: .Some(ident.public_key.clone()),
+                joined: 1,
+                revoked: .None,
+                revoked_last_seq: .None,
+                revoked_prefix_digest: .None,
+            },
+        ],
+    }
+    let sm = sign_membership(doc, auth_seed.view_of())?
+    let _ = apply_membership(mut store, sm)?
+    (ident, auth_seed, sm)
+}
+
+/// Reads the local replica identity from `kv_meta`.
+pub fn local_identity(mut store: cohors_store.Store) -> LocalIdentity
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let .Some(cluster_id) = meta_get(mut store, META_CLUSTER_ID)? else {
+        fail cohors_core.CohorsError.guard_denied("replica is not initialized")
+    }
+    let .Some(node_id) = meta_get(mut store, META_NODE_ID)? else {
+        fail cohors_core.CohorsError.guard_denied("replica missing node_id")
+    }
+    let .Some(origin) = meta_get(mut store, META_ORIGIN)? else {
+        fail cohors_core.CohorsError.guard_denied("replica missing origin")
+    }
+    let .Some(pub_hex) = meta_get(mut store, META_PUBLIC_KEY_HEX)? else {
+        fail cohors_core.CohorsError.guard_denied("replica missing public key")
+    }
+    let rec = (meta_get(mut store, META_RECOVERY_MODE)? ?? "false") == "true"
+    LocalIdentity {
+        cluster_id,
+        node_id,
+        origin,
+        public_key: hex_decode(pub_hex)?,
+        recovery_mode: rec,
+    }
+}
+
+// --- Frontier & depth helpers ---
+
+/// Returns the contiguous applied counter per origin, sorted by `origin ASC`.
+pub fn frontier(mut store: cohors_store.Store) -> Vec<cohors_core.Frontier>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let rows = store.query("SELECT origin, applied FROM frontier WHERE applied > 0 ORDER BY origin ASC")?
+    let out: Vec<cohors_core.Frontier> = []
+    for i in 0..rows.len() {
+        let orig = if rows.cell(i, 0) is .Some(v) { v.as_str() ?? "" } else { "" }
+        let applied = if rows.cell(i, 1) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+        out.push(cohors_core.Frontier { origin: orig, applied })
+    }
+    out
+}
+
+/// Returns the contiguous applied counter for one origin (`0` if unseen).
+priv fn origin_frontier(mut store: cohors_store.Store, origin: str) -> i64
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let rows = store.query_params(
+        "SELECT applied FROM frontier WHERE origin = ?",
+        [bsqlite.OwnedVal.text(origin)],
+    )?
+    if rows.len() == 0 {
+        return 0
+    }
+    if rows.cell(0, 0) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+}
+
+/// Computes the expected causal depth for `(origin, seq, deps)` given `change_log`.
+/// Depth is `0` for the empty base (`seq == 1` and `deps` empty), otherwise `1 + max(parent.depth)`.
+priv fn compute_depth(
+    mut store: cohors_store.Store,
+    origin: str,
+    seq: i64,
+    deps: Vec<cohors_core.Frontier>,
+) -> i64
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    if seq == 1 && deps.len() == 0 {
+        return 0
+    }
+    let has_parent = false
+    let max_d: i64 = 0
+    if seq > 1 {
+        let rows = store.query_params(
+            "SELECT depth FROM change_log WHERE origin = ? AND seq = ?",
+            [bsqlite.OwnedVal.text(origin), bsqlite.OwnedVal.Int(seq - 1)],
+        )?
+        if rows.len() == 0 {
+            fail cohors_core.CohorsError.conflict("missing previous counter ($origin:${seq - 1})")
+        }
+        let d = if rows.cell(0, 0) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+        max_d = d
+        has_parent = true
+    }
+    for dep in deps {
+        let rows = store.query_params(
+            "SELECT depth FROM change_log WHERE origin = ? AND seq = ?",
+            [bsqlite.OwnedVal.text(dep.origin), bsqlite.OwnedVal.Int(dep.applied)],
+        )?
+        if rows.len() == 0 {
+            fail cohors_core.CohorsError.conflict("missing dependency (${dep.origin}:${dep.applied})")
+        }
+        let d = if rows.cell(0, 0) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+        if !has_parent || d > max_d {
+            max_d = d
+            has_parent = true
+        }
+    }
+    if !has_parent {
+        return 0
+    }
+    if max_d == std.i64.MAX {
+        fail cohors_core.CohorsError.conflict("causal depth overflow")
+    }
+    max_d + 1
+}
+
+/// Checks local preconditions before committing an ordinary local mutation:
+/// - rejects writes to unresolved multi-head fields,
+/// - rejects ordinary writes to hidden/tombstoned entities,
+/// - rejects stale forms whose explicit `observed.field_heads` were superseded locally.
+priv fn check_local_write_preconditions(
+    mut store: cohors_store.Store,
+    mutation: Mutation,
+    observed: Observed,
+) needs { std.sys.Fs } fails { cohors_core.CohorsError } {
+    // 1. Stale form check: every explicitly observed field head must still be the sole head.
+    for obs in observed.field_heads {
+        let current = get_field_heads(mut store, mutation.entity_id, obs.field)?
+        if current.len() != 1 || current[0].origin != obs.origin || current[0].seq != obs.seq {
+            fail cohors_core.CohorsError.conflict(
+                "stale form for ${mutation.entity_id}.${obs.field}: observed ${obs.origin}:${obs.seq} was replaced",
+            )
+        }
+    }
+
+    // 2. Ordinary update check: reject writes to unresolved fields or tombstoned/hidden entities.
+    let target_fields: Vec<str> = []
+    if mutation.kind == "task_update" {
+        let life = entity_lifecycle_state(mut store, mutation.entity_id)?
+        if life != "live" {
+            fail cohors_core.CohorsError.conflict(
+                "cannot update ${mutation.entity_id}: lifecycle is $life (resolve or restore first)",
+            )
+        }
+        let p = try { std.json.decode<TaskUpdatePayload>(mutation.payload_json)? } catch { e =>
+            fail cohors_core.CohorsError.invalid_input("invalid task_update payload: $e")
+        }
+        if p.title is .Some(_) { target_fields.push("title") }
+        if p.description is .Some(_) { target_fields.push("description") }
+        if p.status is .Some(_) { target_fields.push("status") }
+        if p.priority is .Some(_) { target_fields.push("priority") }
+        if p.clear_due_date || p.due_date is .Some(_) { target_fields.push("due_date") }
+        if p.clear_parent || p.parent_task_id is .Some(_) { target_fields.push("parent_task_id") }
+        if p.position is .Some(_) { target_fields.push("position") }
+    } else if mutation.kind == "project_update" {
+        let life = entity_lifecycle_state(mut store, mutation.entity_id)?
+        if life != "live" {
+            fail cohors_core.CohorsError.conflict("cannot update ${mutation.entity_id}: lifecycle is $life")
+        }
+        let p = try { std.json.decode<ProjectUpdatePayload>(mutation.payload_json)? } catch { e =>
+            fail cohors_core.CohorsError.invalid_input("invalid project_update payload: $e")
+        }
+        if p.name is .Some(_) { target_fields.push("name") }
+        if p.prefix is .Some(_) { target_fields.push("prefix") }
+        if p.color is .Some(_) { target_fields.push("color") }
+        if p.clear_folder || p.folder_id is .Some(_) { target_fields.push("folder_id") }
+    } else if mutation.kind == "folder_update" {
+        let life = entity_lifecycle_state(mut store, mutation.entity_id)?
+        if life != "live" {
+            fail cohors_core.CohorsError.conflict("cannot update ${mutation.entity_id}: lifecycle is $life")
+        }
+        let p = try { std.json.decode<FolderUpdatePayload>(mutation.payload_json)? } catch { e =>
+            fail cohors_core.CohorsError.invalid_input("invalid folder_update payload: $e")
+        }
+        if p.name is .Some(_) { target_fields.push("name") }
+        if p.clear_parent || p.parent_folder_id is .Some(_) { target_fields.push("parent_folder_id") }
+    } else if mutation.kind == "label_update" {
+        let life = entity_lifecycle_state(mut store, mutation.entity_id)?
+        if life != "live" {
+            fail cohors_core.CohorsError.conflict("cannot update ${mutation.entity_id}: lifecycle is $life")
+        }
+        let p = try { std.json.decode<LabelUpdatePayload>(mutation.payload_json)? } catch { e =>
+            fail cohors_core.CohorsError.invalid_input("invalid label_update payload: $e")
+        }
+        if p.name is .Some(_) { target_fields.push("name") }
+        if p.color is .Some(_) { target_fields.push("color") }
+    } else if mutation.kind == "config_set" {
+        let heads = get_field_heads(mut store, "config:${mutation.entity_id}", "value")?
+        if heads.len() > 1 {
+            fail cohors_core.CohorsError.conflict("unresolved conflict on config ${mutation.entity_id}")
+        }
+    } else if mutation.kind == "field_resolve" {
+        let p = try { std.json.decode<FieldResolvePayload>(mutation.payload_json)? } catch { e =>
+            fail cohors_core.CohorsError.invalid_input("invalid field_resolve payload: $e")
+        }
+        verify_exact_heads(mut store, mutation.entity_id, p.field, p.expected_heads)?
+    } else if mutation.kind == "task_restore" || mutation.kind == "project_restore" || mutation.kind == "folder_restore"
+        || mutation.kind == "task_confirm_delete" || mutation.kind == "project_confirm_delete" || mutation.kind == "folder_confirm_delete" {
+        let p = try { std.json.decode<LifecyclePayload>(mutation.payload_json)? } catch { e =>
+            fail cohors_core.CohorsError.invalid_input("invalid lifecycle payload: $e")
+        }
+        verify_exact_heads(mut store, mutation.entity_id, "lifecycle", p.expected_heads)?
+    }
+
+    for f in target_fields {
+        let heads = get_field_heads(mut store, mutation.entity_id, f)?
+        if heads.len() > 1 {
+            fail cohors_core.CohorsError.conflict(
+                "unresolved conflict on ${mutation.entity_id}.$f (${heads.len()} heads); resolve first",
+            )
+        }
+    }
+}
+
+// --- `record` ---
+
+/// Records a local signed mutation with default no-op transaction hook.
+pub fn record(
+    mut store: cohors_store.Store,
+    mutation: Mutation,
+    observed: Observed,
+    actor: Actor,
+    request_id: str,
+) -> RecordResult
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    record_with_hook<cohors_core.CohorsError>(mut store, mutation, observed, actor, request_id) { _tx, _ctx => () }?
+}
+
+/// Records a local signed mutation under `BEGIN IMMEDIATE`, invoking `hook` inside
+/// the transaction for 04/05 validation and derived rows/effects.
+///
+/// Guarantees:
+/// - Validates actor, local identity, active membership, and non-recovery mode.
+/// - Idempotent on `(request_id, canonical bytes)`; rejects `request_id` reuse with other bytes.
+/// - Rejects oversized single events before local commit.
+/// - Allocates local next counter, signs canonical binary encoding, applies via the shared
+///   reducer, updates frontier and commits atomically.
+/// - Returns `RecordResult` only after commit.
+pub fn record_with_hook<E>(
+    mut store: cohors_store.Store,
+    mutation: Mutation,
+    observed: Observed,
+    actor: Actor,
+    request_id: str,
+    hook: (mut cohors_store.Store, ApplyContext) -> () from { hook } fails E,
+) -> RecordResult
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError, E } {
+    if request_id.len() == 0 {
+        fail cohors_core.CohorsError.invalid_input("request_id must be non-empty")
+    }
+    if mutation.kind.len() == 0 || mutation.entity_id.len() == 0 {
+        fail cohors_core.CohorsError.invalid_input("mutation kind and entity_id must be non-empty")
+    }
+    if actor.node_id.len() == 0 || actor.user_id.len() == 0 {
+        fail cohors_core.CohorsError.invalid_input("actor node_id and user_id must be non-empty")
+    }
+
+    let ident = local_identity(mut store)?
+    if ident.recovery_mode {
+        fail cohors_core.CohorsError.guard_denied(
+            "replica is in recovery mode; reconcile signed history before writing",
+        )
+    }
+    if actor.node_id != ident.node_id {
+        fail cohors_core.CohorsError.guard_denied(
+            "actor node_id ${actor.node_id} does not match local node ${ident.node_id}",
+        )
+    }
+
+    let seed = load_private_key(key_path_of(store.path))?
+    let req_digest = sha256_hex(
+        std.bytes.of_str("${mutation.kind}\n${mutation.entity_id}\n${mutation.payload_json}\n${actor.node_id}").view_of(),
+    )
+    let req_key = "req:$request_id"
+
+    let result = store.transaction_immediate<RecordResult, E> { tx =>
+        // 1. Check idempotency inside transaction.
+        if meta_get(mut tx, req_key)? is .Some(cached_json) {
+            let cached = try { std.json.decode<CachedRequest>(cached_json)? } catch { e =>
+                fail cohors_core.CohorsError.storage("corrupt cached request $request_id: $e")
+            }
+            if cached.payload_digest != req_digest {
+                fail cohors_core.CohorsError.conflict(
+                    "request_id $request_id was already used with different bytes",
+                )
+            }
+            return RecordResult {
+                id: ChangeId { origin: cached.origin, seq: cached.seq },
+                entity_id: cached.entity_id,
+                changed_entities: cached.changed_entities,
+                deduplicated: true,
+            }
+        }
+
+        // 2. Verify local origin is an active (unrevoked) replica member.
+        let rev = latest_membership_revision(mut tx)?
+        if rev < 1 {
+            fail cohors_core.CohorsError.guard_denied("no membership revision loaded")
+        }
+        let .Some(me) = member_by_origin(mut tx, ident.origin)? else {
+            fail cohors_core.CohorsError.guard_denied("local origin ${ident.origin} is not enrolled in membership")
+        }
+        if me.revoked is .Some(_) {
+            fail cohors_core.CohorsError.guard_denied("local origin ${ident.origin} has been revoked")
+        }
+
+        // 3. Local conflict / stale-form / tombstone preconditions.
+        check_local_write_preconditions(mut tx, mutation, observed)?
+
+        // 4. Allocate local next counter.
+        let cur_seq = origin_frontier(mut tx, ident.origin)?
+        let next_seq = if cur_seq == 0 {
+            cohors_core.FIRST_COUNTER
+        } else {
+            cohors_core.increment_counter(cur_seq)?
+        }
+
+        // 5. Build canonical dependency vector from current frontier (excluding self).
+        let deps_raw: Vec<cohors_core.Frontier> = []
+        let local_f = frontier(mut tx)?
+        for f in local_f {
+            if f.origin != ident.origin && f.applied > 0 {
+                deps_raw.push(f.clone())
+            }
+        }
+        // Validate any caller-supplied observed frontier entries against local state.
+        for of in observed.frontier {
+            let have = origin_frontier(mut tx, of.origin)?
+            if of.applied > have {
+                fail cohors_core.CohorsError.conflict(
+                    "observed frontier ${of.origin}:${of.applied} exceeds local applied $have",
+                )
+            }
+        }
+        let deps = canonicalize_deps(deps_raw)?
+        let depth = compute_depth(mut tx, ident.origin, next_seq, deps)?
+
+        // 6. Encode & sign canonical bytes; reject oversized event BEFORE commit.
+        let payload_bytes = std.bytes.of_str(mutation.payload_json)
+        let signed_bytes = encode_change_signed_bytes(
+            ENVELOPE_VERSION,
+            ident.cluster_id,
+            ident.origin,
+            next_seq,
+            rev,
+            deps,
+            depth,
+            mutation.kind,
+            mutation.entity_id,
+            payload_bytes.view_of(),
+        )?
+        let signature = sign_bytes(seed.view_of(), signed_bytes.view_of())?
+        let _ = encode_signed_envelope(signed_bytes.view_of(), signature.view_of())?
+
+        // 7. Persist change_log, apply shared reducer, run hook, advance frontier & cache request.
+        let deps_json = std.json.encode(deps)
+        let _ = tx.exec_params(
+            """
+            INSERT INTO change_log(origin, seq, version, revision, deps_json, depth, kind, entity_id, payload, signature)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                bsqlite.OwnedVal.text(ident.origin),
+                bsqlite.OwnedVal.Int(next_seq),
+                bsqlite.OwnedVal.Int(ENVELOPE_VERSION),
+                bsqlite.OwnedVal.Int(rev),
+                bsqlite.OwnedVal.text(deps_json),
+                bsqlite.OwnedVal.Int(depth),
+                bsqlite.OwnedVal.text(mutation.kind),
+                bsqlite.OwnedVal.text(mutation.entity_id),
+                bsqlite.OwnedVal.Blob(payload_bytes),
+                bsqlite.OwnedVal.Blob(signature),
+            ],
+        )?
+
+        let changed = apply_change_to_projection(
+            mut tx,
+            ident.origin,
+            next_seq,
+            deps,
+            mutation.kind,
+            mutation.entity_id,
+            mutation.payload_json,
+        )?
+
+        let ctx = ApplyContext {
+            origin: ident.origin.clone(),
+            seq: next_seq,
+            kind: mutation.kind.clone(),
+            entity_id: mutation.entity_id.clone(),
+            payload_json: mutation.payload_json.clone(),
+            is_local: true,
+            is_replay: false,
+            local_origin: ident.origin.clone(),
+            local_node_id: ident.node_id.clone(),
+        }
+        hook(mut tx, ctx)?
+
+        let _ = tx.exec_params(
+            "INSERT OR REPLACE INTO frontier(origin, applied) VALUES (?, ?)",
+            [bsqlite.OwnedVal.text(ident.origin), bsqlite.OwnedVal.Int(next_seq)],
+        )?
+
+        let cache_entry = CachedRequest {
+            payload_digest: req_digest.clone(),
+            origin: ident.origin.clone(),
+            seq: next_seq,
+            entity_id: mutation.entity_id.clone(),
+            changed_entities: changed.clone(),
+        }
+        meta_set(mut tx, req_key, std.json.encode(cache_entry))?
+
+        RecordResult {
+            id: ChangeId { origin: ident.origin.clone(), seq: next_seq },
+            entity_id: mutation.entity_id.clone(),
+            changed_entities: changed,
+            deduplicated: false,
+        }
+    }?
+
+    result
+}
+
+// --- `missing` ---
+
+/// Returns one bounded page of exact signed envelopes that `remote` has not yet applied,
+/// including relayed history from all origins, ordered dependencies-first (`depth, origin, seq`).
+pub fn missing(
+    mut store: cohors_store.Store,
+    remote: Vec<cohors_core.Frontier>,
+    limits: SyncLimits,
+) -> SyncPage
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let ident = local_identity(mut store)?
+    let max_ops = if limits.max_ops == 0 || limits.max_ops > MAX_PAGE_OPS {
+        MAX_PAGE_OPS
+    } else {
+        limits.max_ops
+    }
+    let max_bytes = if limits.max_bytes == 0 || limits.max_bytes > MAX_PAGE_BYTES {
+        MAX_PAGE_BYTES
+    } else {
+        limits.max_bytes
+    }
+
+    let remote_map: Map<str, i64> = Map.new()
+    for f in remote {
+        if f.applied < 0 {
+            fail cohors_core.CohorsError.invalid_input("negative remote frontier counter for ${f.origin}")
+        }
+        remote_map.insert(f.origin.clone(), f.applied)
+    }
+
+    let rows = store.query(
+        """
+        SELECT origin, seq, version, revision, deps_json, depth, kind, entity_id, payload, signature
+          FROM change_log
+         ORDER BY depth ASC, origin ASC, seq ASC
+        """,
+    )?
+
+    let envelopes: Vec<Vec<u8>> = []
+    let total_bytes: u64 = 0
+    let has_more = for i in 0..rows.len() {
+        let origin = if rows.cell(i, 0) is .Some(v) { v.as_str() ?? "" } else { "" }
+        let seq = if rows.cell(i, 1) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+        let have = remote_map.lookup(origin) ?? 0
+        if seq <= have {
+            continue
+        }
+        let version = if rows.cell(i, 2) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+        let revision = if rows.cell(i, 3) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+        let deps_text = if rows.cell(i, 4) is .Some(v) { v.as_str() ?? "[]" } else { "[]" }
+        let depth = if rows.cell(i, 5) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+        let kind = if rows.cell(i, 6) is .Some(v) { v.as_str() ?? "" } else { "" }
+        let entity_id = if rows.cell(i, 7) is .Some(v) { v.as_str() ?? "" } else { "" }
+        let payload: Vec<u8> = if rows.cell(i, 8) is .Some(v) {
+            if v.as_blob() is .Some(b) { b.to_vec() } else { [] }
+        } else { [] }
+        let signature: Vec<u8> = if rows.cell(i, 9) is .Some(v) {
+            if v.as_blob() is .Some(b) { b.to_vec() } else { [] }
+        } else { [] }
+
+        let deps = try { std.json.decode<Vec<cohors_core.Frontier>>(deps_text)? } catch { e =>
+            fail cohors_core.CohorsError.storage("corrupt deps_json in change_log ($origin:$seq): $e")
+        }
+        let signed = encode_change_signed_bytes(
+            version,
+            ident.cluster_id,
+            origin,
+            seq,
+            revision,
+            deps,
+            depth,
+            kind,
+            entity_id,
+            payload.view_of(),
+        )?
+        let env = encode_signed_envelope(signed.view_of(), signature.view_of())?
+        let env_len = env.len()
+        if envelopes.len() >= max_ops || (envelopes.len() > 0 && total_bytes + env_len > max_bytes) {
+            break true
+        }
+        envelopes.push(env)
+        total_bytes += env_len
+    } else { false }
+
+    SyncPage { envelopes, total_bytes, has_more }
+}
+
+// --- `ingest` ---
+
+/// Ingests one bounded page of signed envelopes (and optional membership update) with a no-op hook.
+pub fn ingest(
+    mut store: cohors_store.Store,
+    page: SyncPage,
+    membership: Option<SignedMembership>,
+) -> IngestResult
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    ingest_with_hook<cohors_core.CohorsError>(mut store, page, membership) { _tx, _ctx => () }?
+}
+
+/// Checks if `(origin, seq)` already exists in `change_log` and compares exact signed bytes.
+/// Returns: `0` = not present, `1` = exact duplicate, `2` = fork (conflicting bytes).
+priv fn check_existing_change(
+    mut store: cohors_store.Store,
+    cluster_id: str,
+    env: DecodedEnvelope,
+) -> i64
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let rows = store.query_params(
+        "SELECT version, revision, deps_json, depth, kind, entity_id, payload, signature FROM change_log WHERE origin = ? AND seq = ?",
+        [bsqlite.OwnedVal.text(env.origin), bsqlite.OwnedVal.Int(env.seq)],
+    )?
+    if rows.len() == 0 {
+        return 0
+    }
+    let version = if rows.cell(0, 0) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+    let revision = if rows.cell(0, 1) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+    let deps_text = if rows.cell(0, 2) is .Some(v) { v.as_str() ?? "[]" } else { "[]" }
+    let depth = if rows.cell(0, 3) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+    let kind = if rows.cell(0, 4) is .Some(v) { v.as_str() ?? "" } else { "" }
+    let entity_id = if rows.cell(0, 5) is .Some(v) { v.as_str() ?? "" } else { "" }
+    let payload: Vec<u8> = if rows.cell(0, 6) is .Some(v) {
+        if v.as_blob() is .Some(b) { b.to_vec() } else { [] }
+    } else { [] }
+    let signature: Vec<u8> = if rows.cell(0, 7) is .Some(v) {
+        if v.as_blob() is .Some(b) { b.to_vec() } else { [] }
+    } else { [] }
+    let deps = try { std.json.decode<Vec<cohors_core.Frontier>>(deps_text)? } catch { e =>
+        fail cohors_core.CohorsError.storage("corrupt deps_json in change_log: $e")
+    }
+    let stored_signed = encode_change_signed_bytes(
+        version,
+        cluster_id,
+        env.origin,
+        env.seq,
+        revision,
+        deps,
+        depth,
+        kind,
+        entity_id,
+        payload.view_of(),
+    )?
+    if stored_signed == env.signed_bytes && signature == env.signature {
+        1
+    } else {
+        2
+    }
+}
+
+/// Checks if a verified envelope's causal predecessors and parent exist locally.
+/// Returns `.None` when ready, or `.Some(reason)` when it must be held.
+priv fn readiness_block_reason(
+    mut store: cohors_store.Store,
+    env: DecodedEnvelope,
+    payload_text: str,
+) -> Option<str>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let have_prev = origin_frontier(mut store, env.origin)?
+    if env.seq > have_prev + 1 {
+        return .Some("missing_prev:${env.origin}:${have_prev + 1}")
+    }
+    for d in env.deps {
+        let have_dep = origin_frontier(mut store, d.origin)?
+        if have_dep < d.applied {
+            return .Some("missing_dep:${d.origin}:${d.applied}")
+        }
+    }
+    if check_missing_parent(mut store, env.kind, payload_text)? is .Some(parent_id) {
+        return .Some("missing_parent:$parent_id")
+    }
+    .None
+}
+
+/// Applies one ready, verified envelope inside an active transaction, advancing `frontier`.
+priv fn apply_ready_envelope_in_tx<E>(
+    mut tx: cohors_store.Store,
+    ident: LocalIdentity,
+    env: DecodedEnvelope,
+    payload_text: str,
+    hook: (mut cohors_store.Store, ApplyContext) -> () from { hook } fails E,
+) -> Vec<str>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError, E } {
+    let expected_depth = compute_depth(mut tx, env.origin, env.seq, env.deps)?
+    if env.depth != expected_depth {
+        fail cohors_core.CohorsError.invalid_input(
+            "causal depth mismatch for ${env.origin}:${env.seq}: header=${env.depth}, expected=$expected_depth",
+        )
+    }
+    let deps_json = std.json.encode(env.deps)
+    let _ = tx.exec_params(
+        """
+        INSERT INTO change_log(origin, seq, version, revision, deps_json, depth, kind, entity_id, payload, signature)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        [
+            bsqlite.OwnedVal.text(env.origin),
+            bsqlite.OwnedVal.Int(env.seq),
+            bsqlite.OwnedVal.Int(env.version),
+            bsqlite.OwnedVal.Int(env.revision),
+            bsqlite.OwnedVal.text(deps_json),
+            bsqlite.OwnedVal.Int(env.depth),
+            bsqlite.OwnedVal.text(env.kind),
+            bsqlite.OwnedVal.text(env.entity_id),
+            bsqlite.OwnedVal.Blob(env.payload.clone()),
+            bsqlite.OwnedVal.Blob(env.signature.clone()),
+        ],
+    )?
+    let changed = apply_change_to_projection(
+        mut tx,
+        env.origin,
+        env.seq,
+        env.deps,
+        env.kind,
+        env.entity_id,
+        payload_text,
+    )?
+    let ctx = ApplyContext {
+        origin: env.origin.clone(),
+        seq: env.seq,
+        kind: env.kind.clone(),
+        entity_id: env.entity_id.clone(),
+        payload_json: payload_text.clone(),
+        is_local: false,
+        is_replay: ident.recovery_mode,
+        local_origin: ident.origin.clone(),
+        local_node_id: ident.node_id.clone(),
+    }
+    hook(mut tx, ctx)?
+    let _ = tx.exec_params(
+        "INSERT OR REPLACE INTO frontier(origin, applied) VALUES (?, ?)",
+        [bsqlite.OwnedVal.text(env.origin), bsqlite.OwnedVal.Int(env.seq)],
+    )?
+    changed
+}
+
+/// Ingests one bounded page of signed envelopes under `BEGIN IMMEDIATE`, invoking `hook`
+/// for each applied change. Verifies signatures before decoding payloads, ignores exact
+/// duplicates, quarantines forks, durably holds gaps/missing deps/missing parents, and
+/// wakes waiting changes once their dependencies arrive.
+pub fn ingest_with_hook<E>(
+    mut store: cohors_store.Store,
+    page: SyncPage,
+    membership: Option<SignedMembership>,
+    hook: (mut cohors_store.Store, ApplyContext) -> () from { hook } fails E,
+) -> IngestResult
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError, E } {
+    if page.envelopes.len() > MAX_PAGE_OPS {
+        fail cohors_core.CohorsError.invalid_input(
+            "ingest page exceeds max_ops (${page.envelopes.len()} > $MAX_PAGE_OPS)",
+        )
+    }
+    let page_bytes: u64 = 0
+    for e in page.envelopes {
+        if e.len() > MAX_EVENT_BYTES {
+            fail cohors_core.CohorsError.invalid_input("envelope in page exceeds MAX_EVENT_BYTES")
+        }
+        page_bytes += e.len()
+    }
+    if page_bytes > MAX_PAGE_BYTES {
+        fail cohors_core.CohorsError.invalid_input(
+            "ingest page exceeds max_bytes ($page_bytes > $MAX_PAGE_BYTES)",
+        )
+    }
+
+    let ident = local_identity(mut store)?
+
+    store.transaction_immediate<IngestResult, E> { tx =>
+        if membership is .Some(sm) {
+            let _ = apply_membership_in_tx(mut tx, sm)?
+        }
+
+        let applied: u64 = 0
+        let duplicates: u64 = 0
+        let held: u64 = 0
+        let quarantined: u64 = 0
+        let changed_set: Set<str> = Set.new()
+        let changed_entities: Vec<str> = []
+
+        for raw in page.envelopes {
+            let env = decode_signed_envelope(raw.view_of())?
+            if env.cluster_id != ident.cluster_id {
+                fail cohors_core.CohorsError.guard_denied(
+                    "cluster_id mismatch in envelope: expected ${ident.cluster_id}, got ${env.cluster_id}",
+                )
+            }
+            let (pk, _node_id) = verify_member_for_change(mut tx, env.origin, env.seq, env.revision)?
+            // Verify Ed25519 signature BEFORE decoding payload JSON!
+            if !verify_bytes(pk.view_of(), env.signed_bytes.view_of(), env.signature.view_of()) {
+                fail cohors_core.CohorsError.guard_denied(
+                    "invalid Ed25519 signature for change ${env.origin}:${env.seq}",
+                )
+            }
+
+            let exist_state = check_existing_change(mut tx, ident.cluster_id, env)?
+            if exist_state == 1 {
+                duplicates += 1
+                continue
+            }
+            if exist_state == 2 {
+                let dig = sha256_hex(raw.view_of())
+                let reason = "fork: conflicting bytes for ${env.origin}:${env.seq}"
+                let _ = tx.exec_params(
+                    "INSERT OR IGNORE INTO held_changes(origin, seq, digest, envelope, reason) VALUES (?, ?, ?, ?, ?)",
+                    [
+                        bsqlite.OwnedVal.text(env.origin),
+                        bsqlite.OwnedVal.Int(env.seq),
+                        bsqlite.OwnedVal.text(dig),
+                        bsqlite.OwnedVal.Blob(raw.clone()),
+                        bsqlite.OwnedVal.text(reason),
+                    ],
+                )?
+                quarantined += 1
+                continue
+            }
+
+            // Also check for fork against an already-held envelope with the same (origin, seq) and different digest.
+            let raw_digest = sha256_hex(raw.view_of())
+            let held_same = tx.query_params(
+                "SELECT digest FROM held_changes WHERE origin = ? AND seq = ?",
+                [bsqlite.OwnedVal.text(env.origin), bsqlite.OwnedVal.Int(env.seq)],
+            )?
+            let is_held_fork = false
+            for hi in 0..held_same.len() {
+                let hd = if held_same.cell(hi, 0) is .Some(v) { v.as_str() ?? "" } else { "" }
+                if hd != raw_digest {
+                    is_held_fork = true
+                }
+            }
+            if is_held_fork {
+                let reason = "fork: conflicting held bytes for ${env.origin}:${env.seq}"
+                let _ = tx.exec_params(
+                    "INSERT OR IGNORE INTO held_changes(origin, seq, digest, envelope, reason) VALUES (?, ?, ?, ?, ?)",
+                    [
+                        bsqlite.OwnedVal.text(env.origin),
+                        bsqlite.OwnedVal.Int(env.seq),
+                        bsqlite.OwnedVal.text(raw_digest),
+                        bsqlite.OwnedVal.Blob(raw.clone()),
+                        bsqlite.OwnedVal.text(reason),
+                    ],
+                )?
+                quarantined += 1
+                continue
+            }
+
+            let payload_text = try { std.text.from_utf8(env.payload)? } catch { _ =>
+                fail cohors_core.CohorsError.invalid_input("change payload is not UTF-8")
+            }
+
+            if readiness_block_reason(mut tx, env, payload_text)? is .Some(reason) {
+                let _ = tx.exec_params(
+                    "INSERT OR IGNORE INTO held_changes(origin, seq, digest, envelope, reason) VALUES (?, ?, ?, ?, ?)",
+                    [
+                        bsqlite.OwnedVal.text(env.origin),
+                        bsqlite.OwnedVal.Int(env.seq),
+                        bsqlite.OwnedVal.text(raw_digest),
+                        bsqlite.OwnedVal.Blob(raw.clone()),
+                        bsqlite.OwnedVal.text(reason),
+                    ],
+                )?
+                held += 1
+                continue
+            }
+
+            let ch = apply_ready_envelope_in_tx<E>(mut tx, ident, env, payload_text, hook)?
+            for cid in ch {
+                if changed_set.insert(cid.clone()) {
+                    changed_entities.push(cid.clone())
+                }
+            }
+            applied += 1
+        }
+
+        // Wake any waiting held changes whose dependencies or parents are now satisfied.
+        loop {
+            let made_progress = false
+            let waiting = tx.query(
+                "SELECT origin, seq, digest, envelope FROM held_changes WHERE reason NOT LIKE 'fork:%' ORDER BY origin ASC, seq ASC",
+            )?
+            for wi in 0..waiting.len() {
+                let w_origin = if waiting.cell(wi, 0) is .Some(v) { v.as_str() ?? "" } else { "" }
+                let w_seq = if waiting.cell(wi, 1) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+                let w_digest = if waiting.cell(wi, 2) is .Some(v) { v.as_str() ?? "" } else { "" }
+                let w_raw: Vec<u8> = if waiting.cell(wi, 3) is .Some(v) {
+                    if v.as_blob() is .Some(b) { b.to_vec() } else { [] }
+                } else { [] }
+
+                let w_env = decode_signed_envelope(w_raw.view_of())?
+                let w_exist = check_existing_change(mut tx, ident.cluster_id, w_env)?
+                if w_exist == 1 {
+                    let _ = tx.exec_params(
+                        "DELETE FROM held_changes WHERE origin = ? AND seq = ? AND digest = ?",
+                        [bsqlite.OwnedVal.text(w_origin), bsqlite.OwnedVal.Int(w_seq), bsqlite.OwnedVal.text(w_digest)],
+                    )?
+                    made_progress = true
+                    continue
+                }
+                if w_exist == 2 {
+                    let _ = tx.exec_params(
+                        "UPDATE held_changes SET reason = ? WHERE origin = ? AND seq = ? AND digest = ?",
+                        [
+                            bsqlite.OwnedVal.text("fork: conflicting bytes for $w_origin:$w_seq"),
+                            bsqlite.OwnedVal.text(w_origin),
+                            bsqlite.OwnedVal.Int(w_seq),
+                            bsqlite.OwnedVal.text(w_digest),
+                        ],
+                    )?
+                    quarantined += 1
+                    continue
+                }
+
+                let w_payload = try { std.text.from_utf8(w_env.payload)? } catch { _ =>
+                    fail cohors_core.CohorsError.storage("corrupt held payload")
+                }
+                if readiness_block_reason(mut tx, w_env, w_payload)? is .Some(_) {
+                    continue
+                }
+
+                let _ = tx.exec_params(
+                    "DELETE FROM held_changes WHERE origin = ? AND seq = ? AND digest = ?",
+                    [bsqlite.OwnedVal.text(w_origin), bsqlite.OwnedVal.Int(w_seq), bsqlite.OwnedVal.text(w_digest)],
+                )?
+                let ch = apply_ready_envelope_in_tx<E>(mut tx, ident, w_env, w_payload, hook)?
+                for cid in ch {
+                    if changed_set.insert(cid.clone()) {
+                        changed_entities.push(cid.clone())
+                    }
+                }
+                applied += 1
+                made_progress = true
+            }
+            if !made_progress {
+                break
+            }
+        }
+
+        let cur_frontier = frontier(mut tx)?
+        IngestResult {
+            applied,
+            duplicates,
+            held,
+            quarantined,
+            frontier: cur_frontier,
+            changed_entities,
+        }
+    }?
+}
+
+// --- `conflicts` and `resolve` ---
+
+/// Returns every unresolved conflict (field, lifecycle, hierarchy cycle, concurrent child write, fork).
+pub fn conflicts(mut store: cohors_store.Store) -> Vec<FieldConflict>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    list_conflicts(mut store)?
+}
+
+/// Resolves a conflicted field by recording a new signed change observing the exact
+/// set of `heads` the user reviewed. Fails with `Conflict` if `heads` is stale.
+pub fn resolve(
+    mut store: cohors_store.Store,
+    entity_kind: str,
+    entity_id: str,
+    field: str,
+    heads: Vec<ChangeId>,
+    choice_json: str,
+    actor: Actor,
+    request_id: str,
+) -> RecordResult
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    let payload = FieldResolvePayload {
+        entity_kind: entity_kind.clone(),
+        field: field.clone(),
+        expected_heads: heads.clone(),
+        value_json: choice_json.clone(),
+    }
+    record(
+        mut store,
+        Mutation {
+            kind: "field_resolve",
+            entity_id: entity_id.clone(),
+            payload_json: std.json.encode(payload),
+        },
+        Observed.empty(),
+        actor,
+        request_id,
+    )?
+}
+
+/// Explicitly restores or confirms deletion of a tombstoned/conflicted entity.
+/// Requires `heads` to match ALL current `"lifecycle"` heads.
+pub fn resolve_lifecycle(
+    mut store: cohors_store.Store,
+    entity_kind: str,
+    entity_id: str,
+    confirm_delete: bool,
+    heads: Vec<ChangeId>,
+    reason: Option<str>,
+    actor: Actor,
+    request_id: str,
+) -> RecordResult
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    let kind = if confirm_delete {
+        "${entity_kind}_confirm_delete"
+    } else {
+        "${entity_kind}_restore"
+    }
+    let payload = LifecyclePayload { expected_heads: heads.clone(), reason: reason.clone() }
+    record(
+        mut store,
+        Mutation {
+            kind,
+            entity_id: entity_id.clone(),
+            payload_json: std.json.encode(payload),
+        },
+        Observed.empty(),
+        actor,
+        request_id,
+    )?
+}
+
+/// Lists all rows currently in `held_changes` (gaps, missing deps/parents, quarantined forks).
+pub fn held_changes(mut store: cohors_store.Store) -> Vec<HeldChangeRow>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let rows = store.query(
+        "SELECT origin, seq, digest, reason FROM held_changes ORDER BY origin ASC, seq ASC, digest ASC",
+    )?
+    let out: Vec<HeldChangeRow> = []
+    for i in 0..rows.len() {
+        let origin = if rows.cell(i, 0) is .Some(v) { v.as_str() ?? "" } else { "" }
+        let seq = if rows.cell(i, 1) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+        let digest = if rows.cell(i, 2) is .Some(v) { v.as_str() ?? "" } else { "" }
+        let reason = if rows.cell(i, 3) is .Some(v) { v.as_str() ?? "" } else { "" }
+        out.push(HeldChangeRow { origin, seq, digest, reason })
+    }
+    out
+}
+
+// --- Ambiguous numeric aliases & qualified display keys (Rule 3 & SYNC §1) ---
+
+/// Returns the creation `(origin, seq)` of `entity_id` from `change_log`.
+priv fn creation_id_of(mut store: cohors_store.Store, entity_id: str) -> Option<ChangeId>
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let rows = store.query_params(
+        "SELECT origin, seq FROM change_log WHERE entity_id = ? ORDER BY depth ASC, origin ASC, seq ASC LIMIT 1",
+        [bsqlite.OwnedVal.text(entity_id)],
+    )?
+    if rows.len() == 0 {
+        return .None
+    }
+    let origin = if rows.cell(0, 0) is .Some(v) { v.as_str() ?? "" } else { "" }
+    let seq = if rows.cell(0, 1) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+    .Some(ChangeId { origin, seq })
+}
+
+/// Computes the canonical display key for `task_id`: `PREFIX-number` when unique,
+/// or `PREFIX-number@origin:seq` once any collision exists (including tombstoned tasks).
+pub fn display_task_key(mut store: cohors_store.Store, task_id: str) -> str
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let rows = store.query_params(
+        """
+        SELECT p.prefix, t.number, t.project_id
+          FROM tasks t
+          JOIN projects p ON p.id = t.project_id
+         WHERE t.id = ?
+        """,
+        [bsqlite.OwnedVal.text(task_id)],
+    )?
+    if rows.len() == 0 {
+        fail cohors_core.CohorsError.not_found("task", task_id.clone())
+    }
+    let prefix = if rows.cell(0, 0) is .Some(v) { v.as_str() ?? "" } else { "" }
+    let number = if rows.cell(0, 1) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+    let project_id = if rows.cell(0, 2) is .Some(v) { v.as_str() ?? "" } else { "" }
+
+    // Count ALL tasks with this number in this project (including tombstoned ones!).
+    let cnt_rows = store.query_params(
+        "SELECT count(*) FROM tasks WHERE project_id = ? AND number = ?",
+        [bsqlite.OwnedVal.text(project_id), bsqlite.OwnedVal.Int(number)],
+    )?
+    let cnt = if cnt_rows.cell(0, 0) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+    if cnt <= 1 {
+        return "$prefix-$number"
+    }
+    if creation_id_of(mut store, task_id)? is .Some(cid) {
+        return "$prefix-$number@${cid.origin}:${cid.seq}"
+    }
+    "$prefix-$number"
+}
+
+/// Resolves a user-typed task key (`HOM-40` or `HOM-40@origin:seq`) to a permanent `task_id`.
+/// Refuses ambiguous bare keys (including collisions with tombstoned tasks) and lists all
+/// qualified alternatives in the error message.
+pub fn resolve_task_key(mut store: cohors_store.Store, key_text: str) -> str
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let parsed = cohors_core.parse_task_key(key_text)?
+    let rows = store.query_params(
+        """
+        SELECT t.id
+          FROM tasks t
+          JOIN projects p ON p.id = t.project_id
+         WHERE upper(p.prefix) = upper(?) AND t.number = ?
+         ORDER BY t.id ASC
+        """,
+        [bsqlite.OwnedVal.text(parsed.prefix), bsqlite.OwnedVal.Int(parsed.number)],
+    )?
+    if rows.len() == 0 {
+        fail cohors_core.CohorsError.not_found("task", key_text.clone())
+    }
+    if parsed.origin is .Some(target_origin) {
+        for i in 0..rows.len() {
+            let tid = if rows.cell(i, 0) is .Some(v) { v.as_str() ?? "" } else { "" }
+            if creation_id_of(mut store, tid)? is .Some(cid) {
+                if cid.origin == target_origin && cid.seq == parsed.counter {
+                    return tid
+                }
+            }
+        }
+        fail cohors_core.CohorsError.not_found("task", key_text.clone())
+    }
+    if rows.len() == 1 {
+        return if rows.cell(0, 0) is .Some(v) { v.as_str() ?? "" } else { "" }
+    }
+    // Ambiguous bare key: list every qualified alternative.
+    let alts: Vec<str> = []
+    for i in 0..rows.len() {
+        let tid = if rows.cell(i, 0) is .Some(v) { v.as_str() ?? "" } else { "" }
+        alts.push(display_task_key(mut store, tid)?)
+    }
+    let joined = std.text.join(alts, ", ")
+    fail cohors_core.CohorsError.conflict("ambiguous task key $key_text; specify one of: $joined")
+}
+
+/// Computes the canonical display citation for `comment_id`: `#seq` when unique in its task,
+/// or `#seq@origin:seq` once two comments share `seq`.
+pub fn display_comment_citation(mut store: cohors_store.Store, comment_id: str) -> str
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let rows = store.query_params(
+        "SELECT task_id, seq FROM comments WHERE id = ?",
+        [bsqlite.OwnedVal.text(comment_id)],
+    )?
+    if rows.len() == 0 {
+        fail cohors_core.CohorsError.not_found("comment", comment_id.clone())
+    }
+    let task_id = if rows.cell(0, 0) is .Some(v) { v.as_str() ?? "" } else { "" }
+    let seq = if rows.cell(0, 1) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+    let cnt_rows = store.query_params(
+        "SELECT count(*) FROM comments WHERE task_id = ? AND seq = ?",
+        [bsqlite.OwnedVal.text(task_id), bsqlite.OwnedVal.Int(seq)],
+    )?
+    let cnt = if cnt_rows.cell(0, 0) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+    if cnt <= 1 {
+        return "#$seq"
+    }
+    if creation_id_of(mut store, comment_id)? is .Some(cid) {
+        return "#$seq@${cid.origin}:${cid.seq}"
+    }
+    "#$seq"
+}
+
+/// True when more than one project shares `prefix` (case-insensitive, including tombstoned).
+pub fn is_project_prefix_ambiguous(mut store: cohors_store.Store, prefix: str) -> bool
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let rows = store.query_params(
+        "SELECT count(*) FROM projects WHERE upper(prefix) = upper(?)",
+        [bsqlite.OwnedVal.text(prefix)],
+    )?
+    let cnt = if rows.cell(0, 0) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+    cnt > 1
+}
+
+/// True when more than one label in `project_id` shares `name` (case-insensitive, including tombstoned).
+pub fn is_label_name_ambiguous(mut store: cohors_store.Store, project_id: str, name: str) -> bool
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let rows = store.query_params(
+        "SELECT count(*) FROM labels WHERE project_id = ? AND lower(name) = lower(?)",
+        [bsqlite.OwnedVal.text(project_id), bsqlite.OwnedVal.text(name)],
+    )?
+    let cnt = if rows.cell(0, 0) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+    cnt > 1
+}
+
+// --- Recovery mode on restore (Rule 6) ---
+
+/// Transitions a restored store into recovery mode:
+/// - Records the old origin as `retired_origin` (never reused).
+/// - Generates a brand-new 128-bit origin and Ed25519 keypair, replacing `<data_dir>/replica.key`.
+/// - Marks `recovery_mode = true` (blocking all local writes and approvals).
+/// - Fences all local pending `effects` (`state = 'fenced'`) so old outbox items cannot replay.
+pub fn enter_recovery_mode(mut store: cohors_store.Store, reason: str) -> LocalIdentity
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { cohors_core.CohorsError } {
+    let old_ident = local_identity(mut store)?
+    let new_origin = generate_origin()?
+    let (new_seed, new_pub) = generate_keypair()?
+    // Overwrite old private key file with new key (fences old credentials).
+    save_private_key(key_path_of(store.path), new_seed.view_of())?
+    let new_pub_hex = hex_encode(new_pub.view_of())
+
+    let _ = store.transaction_immediate<(), cohors_core.CohorsError> { tx =>
+        meta_set(mut tx, META_RETIRED_ORIGIN, old_ident.origin)?
+        meta_set(mut tx, META_ORIGIN, new_origin)?
+        meta_set(mut tx, META_PUBLIC_KEY_HEX, new_pub_hex)?
+        meta_set(mut tx, META_RECOVERY_MODE, "true")?
+        meta_set(mut tx, META_RECOVERY_REASON, reason)?
+        // Fence all non-terminal local effects so old outbox cannot dispatch.
+        let _ = tx.exec(
+            "UPDATE effects SET state = 'fenced', error = 'fenced on backup restore' WHERE state <> 'done' AND state <> 'fenced'",
+        )?
+        let _ = tx.exec_params(
+            "INSERT OR IGNORE INTO frontier(origin, applied) VALUES (?, 0)",
+            [bsqlite.OwnedVal.text(new_origin)],
+        )?
+    }?
+
+    LocalIdentity {
+        cluster_id: old_ident.cluster_id,
+        node_id: old_ident.node_id,
+        origin: new_origin,
+        public_key: new_pub,
+        recovery_mode: true,
+    }
+}
+
+/// Reconciles signed history from surviving peers while in recovery mode.
+/// Surfaces any quarantined forks or unresolved gaps for the owner to review.
+pub fn reconcile_recovery(
+    mut store: cohors_store.Store,
+    pages: Vec<SyncPage>,
+    membership: Option<SignedMembership>,
+) -> RecoveryReport
+    needs { std.sys.Fs }
+    fails { cohors_core.CohorsError } {
+    let ident = local_identity(mut store)?
+    if !ident.recovery_mode {
+        fail cohors_core.CohorsError.guard_denied("replica is not in recovery mode")
+    }
+    let retired_origin = meta_get(mut store, META_RETIRED_ORIGIN)? ?? ""
+    let ingested: u64 = 0
+
+    if membership is .Some(sm) {
+        let _ = apply_membership(mut store, sm)?
+    }
+    for p in pages {
+        let res = ingest(mut store, p, .None)?
+        ingested += res.applied
+    }
+
+    let all_held = held_changes(mut store)?
+    let quarantined_forks: Vec<HeldChangeRow> = []
+    let pending_gaps: Vec<HeldChangeRow> = []
+    for h in all_held {
+        if h.reason.starts_with("fork:") {
+            quarantined_forks.push(h.clone())
+        } else {
+            pending_gaps.push(h.clone())
+        }
+    }
+    let ready = quarantined_forks.len() == 0 && pending_gaps.len() == 0
+
+    RecoveryReport {
+        retired_origin,
+        new_origin: ident.origin,
+        ingested,
+        quarantined_forks,
+        pending_gaps,
+        ready_to_complete: ready,
+    }
+}
+
+/// Exits recovery mode once signed membership revokes the retired origin and enrolls
+/// the new origin, and no unresolved forks or gaps remain.
+pub fn complete_recovery(
+    mut store: cohors_store.Store,
+    membership: SignedMembership,
+) -> LocalIdentity
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { cohors_core.CohorsError } {
+    let ident = local_identity(mut store)?
+    if !ident.recovery_mode {
+        fail cohors_core.CohorsError.guard_denied("replica is not in recovery mode")
+    }
+    let retired_origin = meta_get(mut store, META_RETIRED_ORIGIN)? ?? ""
+
+    let _ = store.transaction_immediate<(), cohors_core.CohorsError> { tx =>
+        let _ = apply_membership_in_tx(mut tx, membership)?
+        // Ensure the retired origin is revoked in membership.
+        if retired_origin.len() > 0 {
+            if member_by_origin(mut tx, retired_origin)? is .Some(old_m) {
+                if old_m.revoked is .None {
+                    fail cohors_core.CohorsError.guard_denied(
+                        "retired origin $retired_origin must be revoked in membership before exiting recovery",
+                    )
+                }
+            }
+        }
+        // Ensure the new origin is enrolled and active.
+        let .Some(new_m) = member_by_origin(mut tx, ident.origin)? else {
+            fail cohors_core.CohorsError.guard_denied(
+                "new origin ${ident.origin} is not yet enrolled in membership",
+            )
+        }
+        if new_m.revoked is .Some(_) {
+            fail cohors_core.CohorsError.guard_denied("new origin ${ident.origin} is revoked")
+        }
+        // Refuse to exit recovery while forks or gaps remain unresolved.
+        let unresolved = tx.scalar_i64("SELECT count(*) FROM held_changes")? ?? 0
+        if unresolved > 0 {
+            fail cohors_core.CohorsError.conflict(
+                "cannot exit recovery mode with $unresolved unresolved held/quarantined changes",
+            )
+        }
+        meta_set(mut tx, META_RECOVERY_MODE, "false")?
+    }?
+
+    local_identity(mut store)?
+}

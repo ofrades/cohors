@@ -131,7 +131,7 @@ priv fn board_principal(shared: view std.sync.Shared<std.sync.Mutex<ServerState>
 
 priv fn tail_turn(mut sockets: TailSockets, shared: std.sync.Shared<std.sync.Mutex<ServerState>>, cfg: DaemonConfig, now: u64)
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Env,
-        std.os.Libc, cohors_peers.TailIdentity, cohors_dux.T3Client } {
+        std.os.Libc, cohors_peers.TailIdentity, http.SseHub, cohors_dux.T3Client } {
     if sockets.bridges.len() < 16 {
         let accepted = try std.sys.Net.accept_nonblocking(sockets.board)
         match move accepted {
@@ -190,10 +190,14 @@ priv fn tail_turn(mut sockets: TailSockets, shared: std.sync.Shared<std.sync.Mut
         .Err(_) => ()
         .Ok(fd) => {
             defer std.sys.Net.close_quiet(move fd)
-            std.sync.Shared.with_mutex(shared, { mut st =>
+            let frames: Vec<(str, str, str)> = std.sync.Shared.with_mutex(shared, { mut st =>
+                let before = cohors_replica.frontier(mut st.store) ?? []
                 let served: Option<()> = try cohors_peers.serve_accepted(mut st.store, fd)
-                if served.is_some() { st.commit_epoch += 1 }
+                if served.is_none() { st.peer_error = .Some("inbound sync failed") }
+                if before == (cohors_replica.frontier(mut st.store) ?? []) { return [] }
+                st.hub.broadcast_refresh(mut st.store) ?? []
             })
+            if !frames.is_empty() { publish_sse_frames(shared, frames) }
         }
     }
 }

@@ -27,6 +27,7 @@ pub linear struct ServerState {
     /// Tracks active SSE `ConnId`s per `sid` so revocation can unsubscribe them immediately.
     pub sse_by_sid: Map<str, Vec<http.ConnId>>
     /// Tracks which `sid` a `ConnId` is bound to for `on_close` cleanup.
+    pub peer_error: Option<str>
     pub tail_streams: Map<str, TailStream>
     pub sid_by_conn: Map<u64, str>
     /// If `true`, loopback requests without a session cookie require a redeemed ticket cookie.

@@ -111,6 +111,7 @@ pub fn init_server_state(
         sse_by_sid: Map.new(),
         sid_by_conn: Map.new(),
         tail_streams: Map.new(),
+        peer_error: .None,
         require_ticket_cookie: false,
         collection_gap_warning: .None,
         shutdown_requested: false,
@@ -263,10 +264,20 @@ priv fn run_daemon_tick(
     if cfg.tailscale {
         let old = std.mem.replace(mut sched.tail, Vec.new_linear())
         let retained: Vec<TailSockets> = Vec.new_linear()
-        let current: Option<str> = if now_ms >= sched.last_peer_ms + PEER_SYNC_INTERVAL_MS || sched.last_peer_ms == 0 {
+        let current: Option<str> = if now_ms >= sched.last_peer_ms + PEER_SYNC_INTERVAL_MS || commit_epoch != sched.last_sync_epoch {
             let status = cohors_peers.TailIdentity.status()
-            if status.online { status.ipv4 } else { .None }
+            let trusted = std.sync.Shared.with_mutex(shared, { st =>
+                status.node_id == st.local_node_id && status.user_id == st.local_user_id
+            })
+            if status.online && trusted { status.ipv4 } else { .None }
         } else { sched.last_tail_ip.clone() }
+        if current != sched.last_tail_ip {
+            sched.last_tail_ip = current.clone()
+            std.sync.Shared.with_mutex(shared, { mut st =>
+                st.allowed_hosts = AllowedHosts.for_loopback(st.port)
+                if current is .Some(ip) { st.allowed_hosts.with_extra("$ip:${st.port}") }
+            })
+        }
         std.Vec.drain_with(move old, { move t =>
             if current == .Some(t.address.clone()) {
                 tail_turn(mut t, shared, cfg, now_ms)
@@ -291,34 +302,12 @@ priv fn run_daemon_tick(
     if now_ms >= sched.last_peer_ms + PEER_SYNC_INTERVAL_MS || commit_epoch != sched.last_sync_epoch {
         sched.last_peer_ms = now_ms
         sched.last_sync_epoch = commit_epoch
-        if cfg.tailscale {
-            let tstat = cohors_peers.TailIdentity.status()
-            if tstat.online {
-                if tstat.ipv4 is .Some(ip) {
-                    let changed = match sched.last_tail_ip {
-                        .Some(prev) => prev != ip
-                        .None => true
-                    }
-                    if changed {
-                        sched.last_tail_ip = .Some(ip.clone())
-                        std.sync.Shared.with_mutex(shared, { mut st =>
-                            st.allowed_hosts = AllowedHosts.for_loopback(st.port)
-                            st.allowed_hosts.with_extra("$ip:${st.port}")
-                        })
-                    }
-                }
-            } else if sched.last_tail_ip is .Some {
-                sched.last_tail_ip = .None
-                std.sync.Shared.with_mutex(shared, { mut st =>
-                    st.allowed_hosts = AllowedHosts.for_loopback(st.port)
-                })
-            }
-        }
         let report = if cfg.tailscale {
             std.sync.Shared.with_mutex(shared, { mut st =>
                 let pending = try cohors_peers.retry_pending(mut st.store, cfg.peer_port)
                 let result = cohors_peers.PeerManager.tick(mut st.store, now_ms, commit_epoch)
                 if pending is .Err(err) { result.error = .Some(err.text()) }
+                st.peer_error = result.error.clone()
                 result
             })
         } else { cohors_peers.PeerManagerReport {} }

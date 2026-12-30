@@ -63,6 +63,7 @@ pub struct State {
     pub cursor_key: Option<str> = .None
     pub selected_key: Option<str> = .None
     pub detail: Option<TaskDetail> = .None
+    pub detail_feedback: Option<str> = .None
     pub inbox: Vec<InboxItem> = []
     pub dux: Option<DuxStatus> = .None
     pub peers: Option<PeerStatus> = .None
@@ -767,6 +768,15 @@ priv fn draw_issues_view(s: State, p: Palette, mut v: ui.View<Msg>) {
     }
 }
 
+priv fn fmt_date(iso: str) -> str {
+    if iso.len() >= 16u64 {
+        let day = iso[0u64..10u64]
+        let hm = iso[11u64..16u64]
+        return "$day $hm UTC"
+    }
+    iso.clone()
+}
+
 priv fn draw_inbox_view(s: State, p: Palette, mut v: ui.View<Msg>) {
     let hdr_st = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD) })
     let title_st = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(14.5, ui.FACE_SEMIBOLD) })
@@ -803,24 +813,32 @@ priv fn draw_inbox_view(s: State, p: Palette, mut v: ui.View<Msg>) {
                 }
                 for i in 0..s.inbox.len() {
                     let item = s.inbox[i]
+                    let is_open = item.state == "open"
+                    let meta_st = v.style(ui.Style { color: .Some(p.subtle), font: ui.Font.sized(11.5, ui.FACE_MONO) })
                     v.col("ib_${item.id}", ui.Box { gap: 8.0, style: card_st }) { mut v =>
                         v.row("ih", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
                             chip_badge(mut v, "ik", item.kind, p.accent, p.accent.with_alpha(0.14))
-                            let scol = if item.state == "open" { p.warn } else { p.ok }
+                            let scol = if is_open { p.warn } else { p.ok }
                             chip_badge(mut v, "is", item.state, scol, scol.with_alpha(0.14))
                             if item.task_key is .Some(tk) {
-                                chip_badge(mut v, "tk", tk, p.muted, p.elevated)
+                                action_btn(mut v, p, "tk", tk.clone(), .Secondary, false, .OpenTask(tk.clone()))
                             }
                             v.space()
+                            if !item.created_at.is_empty() {
+                                v.text("dt", fmt_date(item.created_at), meta_st)
+                            }
                         }
-                        v.text("it", item.title, title_st)
+                        v.text_box("it", item.title, .Fill, .Hug, title_st)
                         if !item.summary.is_empty() {
-                            v.text("ism", item.summary, sub_st)
+                            v.text_box("ism", item.summary, .Fill, .Hug, sub_st)
                         }
-                        if item.state == "open" {
-                            v.row("iact", ui.Box { gap: 8.0 }) { mut v =>
+                        v.row("iact", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                            if is_open {
                                 action_btn(mut v, p, "ap", "Approve / Reply", .Primary, false, .ResolveInboxItem { item_id: item.id.clone(), choice: "reply" })
                                 action_btn(mut v, p, "dm", "Dismiss", .Secondary, false, .ResolveInboxItem { item_id: item.id.clone(), choice: "dismiss" })
+                            }
+                            if item.task_key is .Some(tk) {
+                                action_btn(mut v, p, "op", "Open $tk", .Ghost, false, .OpenTask(tk.clone()))
                             }
                         }
                     }
@@ -961,7 +979,13 @@ priv fn draw_drawer(s: State, p: Palette, mut v: ui.View<Msg>) {
                         }
                     }
 
-                    if !t.description.trim().is_empty() {
+                    if s.detail_feedback is .Some(fb) {
+                    v.col("dfb", ui.Box { gap: 4.0, style: cmt_card }) { mut v =>
+                        v.text("dfbl", "LOCAL FEEDBACK MESSAGE (0600)", sec_st)
+                        v.text_box("dfbt", fb, .Fill, .Hug, body_st)
+                    }
+                }
+                if !t.description.trim().is_empty() {
                         hairline_h(mut v, p, "dd1")
                         v.text("dl", "DESCRIPTION", sec_st)
                         v.text("dd", t.description, body_st)
@@ -1129,12 +1153,14 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.cursor_key = .Some(key.clone())
             s.selected_key = .Some(key.clone())
             s.detail = .None
+            s.detail_feedback = .None
             s.comment_draft = ""
             s.pending = .LoadTask(move key)
         }
         .CloseDrawer => {
             s.selected_key = .None
             s.detail = .None
+            s.detail_feedback = .None
             s.comment_draft = ""
         }
         .HandleEscape => {

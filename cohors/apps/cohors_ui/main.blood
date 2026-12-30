@@ -37,17 +37,18 @@ priv fn refresh_all(ctl_sock: str, mut s: State, include_status: bool) needs { s
     }
 }
 
-priv fn drain_pending(ctl_sock: str, mut s: State) -> bool needs { std.sys.Unix, std.sys.Net } {
+priv fn drain_pending(ctl_sock: str, mut s: State) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
     let op = s.pending.clone()
     s.pending = .None
     match move op {
         .None => return false
         .RefreshAll => refresh_all(ctl_sock, mut s, false)
         .LoadTask(key) => {
-            match fetch_task_detail(ctl_sock, key) {
+            match fetch_task_detail(ctl_sock, key.clone()) {
                 .Ok(det) => s.detail = .Some(move det)
                 .Err(e) => s.error_msg = e
             }
+            s.detail_feedback = fetch_feedback_text(ctl_sock, key)
         }
         .CreateTask { project, title, description, priority, status } => {
             match create_task(ctl_sock, project, title, description, priority, status) {
@@ -96,7 +97,12 @@ priv fn drain_pending(ctl_sock: str, mut s: State) -> bool needs { std.sys.Unix,
             }
         }
         .ResolveInbox { item_id, choice, note } => {
-            match resolve_inbox(ctl_sock, item_id, choice, note) {
+            let gen: i64 = 1
+            for i in 0..s.inbox.len() {
+                if s.inbox[i].id == item_id { gen = s.inbox[i].generation }
+            }
+            let req_id = "ui_${item_id}_${choice}_${std.sys.Clock.now()}"
+            match resolve_inbox(ctl_sock, req_id, item_id, gen, choice, note) {
                 .Ok(_) => {
                     s.inbox_note = ""
                     s.status_msg = "Resolved inbox item ($choice)"

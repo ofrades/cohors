@@ -77,6 +77,7 @@ pub struct InboxItem {
     pub id: str
     pub kind: str = ""
     pub state: str = ""
+    pub generation: i64 = 1
     pub task_key: Option<str> = .None
     pub title: str = ""
     pub summary: str = ""
@@ -173,10 +174,24 @@ struct TaskCommentParams {
 
 @derive(std.Json)
 struct InboxResolveParams {
+    request_id: str
     item_id: str
+    generation: Option<i64> = .None
     choice: str
-    note: str = ""
+    note: Option<str> = .None
     caller: IpcCallerMeta = IpcCallerMeta {}
+}
+
+@derive(std.Json)
+struct FeedbackShowParams {
+    task_key: str
+}
+
+@derive(std.Json)
+struct FeedbackShowResult {
+    pub text: Option<str> = .None
+    pub expired: bool = false
+    pub missing: bool = false
 }
 
 pub fn default_ctl_sock() -> str needs { std.sys.Env } {
@@ -349,10 +364,24 @@ pub fn add_comment(ctl_sock: str, key: str, body: str) -> Result<str, str> needs
     ipc_call(ctl_sock, "task.comment", std.json.encode(TaskCommentParams { key: key.clone(), body: body.trim().clone() }))
 }
 
-pub fn resolve_inbox(ctl_sock: str, item_id: str, choice: str, note: str) -> Result<str, str> needs { std.sys.Unix, std.sys.Net } {
+pub fn resolve_inbox(ctl_sock: str, request_id: str, item_id: str, generation: i64, choice: str, note: str) -> Result<str, str> needs { std.sys.Unix, std.sys.Net } {
+    let nt = note.trim()
     ipc_call(ctl_sock, "inbox.resolve", std.json.encode(InboxResolveParams {
+        request_id: request_id.clone()
         item_id: item_id.clone()
+        generation: .Some(generation)
         choice: choice.clone()
-        note: note.trim().clone()
+        note: if nt.is_empty() { .None } else { .Some(nt.clone()) }
     }))
+}
+
+pub fn fetch_feedback_text(ctl_sock: str, task_key: str) -> Option<str> needs { std.sys.Unix, std.sys.Net } {
+    let raw = match ipc_call(ctl_sock, "feedback.show", std.json.encode(FeedbackShowParams { task_key: task_key.clone() })) {
+        .Ok(r) => r
+        .Err(_) => return .None
+    }
+    match try std.json.decode<FeedbackShowResult>(raw) {
+        .Ok(res) => res.text
+        .Err(_) => .None
+    }
 }

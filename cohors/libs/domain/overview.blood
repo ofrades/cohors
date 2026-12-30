@@ -460,10 +460,12 @@ priv fn load_pending_owner_comments(mut store: cohors_store.Store) -> Vec<Pendin
     fails { cohors_core.CohorsError } {
     let rows = store.query(
         """
-        SELECT id, task_id, author_name, body, created_at, delivery_note
-          FROM comments
-         WHERE kind = 'user' AND delivered_at IS NULL
-         ORDER BY created_at ASC, id ASC
+        SELECT c.id, c.task_id, c.author_name, c.body, c.created_at, c.delivery_note
+          FROM comments c
+          JOIN tasks t ON t.id = c.task_id
+         WHERE c.kind = 'user' AND c.delivered_at IS NULL
+           AND t.status NOT IN ('done', 'canceled')
+         ORDER BY c.created_at ASC, c.id ASC
         """,
     )?
     let out: Vec<PendingComment> = []
@@ -491,10 +493,12 @@ priv fn load_pending_handoffs(mut store: cohors_store.Store) -> Vec<PendingHando
     fails { cohors_core.CohorsError } {
     let rows = store.query(
         """
-        SELECT id, task_id, event, author_name, created_at, delivery_note
-          FROM handoff_notices
-         WHERE delivered_at IS NULL
-         ORDER BY created_at ASC, id ASC
+        SELECT h.id, h.task_id, h.event, h.author_name, h.created_at, h.delivery_note
+          FROM handoff_notices h
+          JOIN tasks t ON t.id = h.task_id
+         WHERE h.delivered_at IS NULL
+           AND t.status NOT IN ('done', 'canceled')
+         ORDER BY h.created_at ASC, h.id ASC
         """,
     )?
     let out: Vec<PendingHandoff> = []
@@ -624,6 +628,9 @@ pub fn build_overview_from_parts(
 
     for c in comments {
         let .Some(t) = by_key.lookup(c.task_key) else { continue }
+        if t.status == "done" || t.status == "canceled" {
+            continue
+        }
         if proj_upper is .Some(pf) {
             if ascii_to_upper(t.project) != pf { continue }
         }

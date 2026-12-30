@@ -417,7 +417,13 @@ priv fn count_pending_owner_comments(mut store: cohors_store.Store) -> u64
     needs { std.sys.Fs }
     fails { cohors_core.CohorsError } {
     let rows = store.query(
-        "SELECT count(*) FROM comments WHERE kind = 'user' AND delivered_at IS NULL",
+        """
+        SELECT count(*)
+          FROM comments c
+          JOIN tasks t ON t.id = c.task_id
+         WHERE c.kind = 'user' AND c.delivered_at IS NULL
+           AND t.status NOT IN ('done', 'canceled')
+        """,
     )?
     col_i64(rows, 0, 0).to_u64()
 }
@@ -426,7 +432,13 @@ priv fn count_pending_handoff_notices(mut store: cohors_store.Store) -> u64
     needs { std.sys.Fs }
     fails { cohors_core.CohorsError } {
     let rows = store.query(
-        "SELECT count(*) FROM handoff_notices WHERE delivered_at IS NULL",
+        """
+        SELECT count(*)
+          FROM handoff_notices h
+          JOIN tasks t ON t.id = h.task_id
+         WHERE h.delivered_at IS NULL
+           AND t.status NOT IN ('done', 'canceled')
+        """,
     )?
     col_i64(rows, 0, 0).to_u64()
 }
@@ -449,6 +461,7 @@ pub fn dux_catch_up_with_sender(
           FROM comments c
           JOIN tasks t ON t.id = c.task_id
          WHERE c.kind = 'user' AND c.delivered_at IS NULL AND t.home_id = ?
+           AND t.status NOT IN ('done', 'canceled')
          ORDER BY c.created_at ASC, c.id ASC
         """,
         [bsqlite.OwnedVal.text(caller.host_id)],
@@ -459,6 +472,7 @@ pub fn dux_catch_up_with_sender(
           FROM handoff_notices h
           JOIN tasks t ON t.id = h.task_id
          WHERE h.delivered_at IS NULL AND t.home_id = ?
+           AND t.status NOT IN ('done', 'canceled')
            AND NOT EXISTS (SELECT 1 FROM kv_meta WHERE key = 'dux.review.active' AND value = h.id)
          ORDER BY h.created_at ASC, h.id ASC
         """,
@@ -747,6 +761,7 @@ pub fn claim_review_delivery(mut store: cohors_store.Store, host_id: str, now_se
         LEFT JOIN kv_meta retry ON retry.key = 'dux.review.retry.' || h.id
         WHERE c.origin = ? AND c.seq > CAST(k.value AS INTEGER)
           AND c.kind = 'handoff_notice_add' AND t.home_id = ?
+          AND t.status NOT IN ('done', 'canceled')
           AND h.event = 'moved to in_review' AND h.delivered_at IS NULL
           AND NOT EXISTS (SELECT 1 FROM kv_meta WHERE key = 'dux.review.active')
           AND (retry.value IS NULL OR CAST(retry.value AS INTEGER) <= CAST(? AS INTEGER))

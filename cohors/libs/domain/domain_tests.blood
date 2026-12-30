@@ -974,3 +974,94 @@ test "automatic review delivery backs off and rotates persistent failures" {
         finish_review_delivery(mut s, desktop_owner(), later, .None, 180)?
     }
 }
+
+test "dux pending counts, overview, and delivery exclude done and canceled tasks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cohors-pending-filter")?
+        defer close_tmp(move tmp)
+        let s = setup_single_node(tmp.path())?
+        defer cohors_store.Store.close(move s)
+        let ident = cohors_replica.local_identity(mut s)?
+        initialize_review_delivery(mut s, ident.origin)?
+        let _ = dux_login(mut s, "dux-thread", "t3", .None, .Some("Dux"))?
+        let _ = create_project(mut s, desktop_owner(), CreateProjectInput { name: "Home", prefix: "HOM" }, "p1")?
+
+        let t_done = create_task(mut s, desktop_owner(), CreateTaskInput { project: "HOM", title: "Finished task" }, "t-done")?
+        let _ = add_comment(mut s, desktop_owner(), t_done.key, AddCommentInput { body: "Contract:\nRigor: low" }, "c-done")?
+        let _ = update_task(mut s, desktop_owner(), t_done.key, UpdateTaskInput { status: .Some("in_review") }, "u-done-rev")?
+        let _ = update_task(mut s, desktop_owner(), t_done.key, UpdateTaskInput { status: .Some("done") }, "u-done")?
+
+        let t_canc = create_task(mut s, desktop_owner(), CreateTaskInput { project: "HOM", title: "Canceled task" }, "t-canc")?
+        let _ = add_comment(mut s, desktop_owner(), t_canc.key, AddCommentInput { body: "Contract:\nRigor: low" }, "c-canc")?
+        let _ = update_task(mut s, desktop_owner(), t_canc.key, UpdateTaskInput { status: .Some("in_review") }, "u-canc-rev")?
+        let _ = update_task(mut s, desktop_owner(), t_canc.key, UpdateTaskInput { status: .Some("canceled") }, "u-canc")?
+
+        assert s.scalar_i64("SELECT count(*) FROM comments WHERE kind = 'user' AND delivered_at IS NULL")? == .Some(2)
+        assert s.scalar_i64("SELECT count(*) FROM handoff_notices WHERE delivered_at IS NULL")? == .Some(2)
+        assert claim_review_delivery(mut s, "desktop", 100)? is .None
+
+        let st_empty = dux_status_with_probe(mut s) { _tid => (true, .None) }?
+        assert st_empty.pending_comments == 0
+        assert st_empty.pending_handoffs == 0
+
+        let t_todo = create_task(mut s, desktop_owner(), CreateTaskInput { project: "HOM", title: "Todo task", status: "todo" }, "t-todo")?
+        let _ = add_comment(mut s, desktop_owner(), t_todo.key, AddCommentInput { body: "Todo owner note" }, "c-todo-u")?
+        let _ = add_comment(mut s, desktop_agent("thr-todo"), t_todo.key, AddCommentInput { body: "Outcome: blocked" }, "c-todo-a")?
+
+        let t_prog = create_task(mut s, desktop_owner(), CreateTaskInput { project: "HOM", title: "In progress task", status: "todo" }, "t-prog")?
+        let _ = add_comment(mut s, desktop_owner(), t_prog.key, AddCommentInput { body: "Spec: do the thing" }, "c-prog-u")?
+        let _ = update_task(mut s, desktop_owner(), t_prog.key, UpdateTaskInput { status: .Some("in_progress") }, "u-prog")?
+        let _ = add_comment(mut s, desktop_agent("thr-prog"), t_prog.key, AddCommentInput { body: "Outcome: blocked" }, "c-prog-a")?
+
+        let t_rev = create_task(mut s, desktop_owner(), CreateTaskInput { project: "HOM", title: "In review task", status: "todo" }, "t-rev")?
+        let _ = add_comment(mut s, desktop_owner(), t_rev.key, AddCommentInput { body: "Contract:\nRigor: low" }, "c-rev-u")?
+        let _ = update_task(mut s, desktop_owner(), t_rev.key, UpdateTaskInput { status: .Some("in_review") }, "u-rev")?
+
+        assert s.scalar_i64("SELECT count(*) FROM comments WHERE kind = 'user' AND delivered_at IS NULL")? == .Some(5)
+        assert s.scalar_i64("SELECT count(*) FROM handoff_notices WHERE delivered_at IS NULL")? == .Some(5)
+
+        let st_open = dux_status_with_probe(mut s) { _tid => (true, .None) }?
+        assert st_open.pending_comments == 3
+        assert st_open.pending_handoffs == 3
+
+        let ov = build_overview(mut s, .None, ThreadSourceResult { available: false, threads: [], errors: [] })?
+        let ov_comments: u64 = 0
+        let ov_handoffs: u64 = 0
+        for item in ov.awaiting_dux {
+            if item.task is .Some(t) {
+                assert t.key != t_done.key
+                assert t.key != t_canc.key
+            }
+            if item.comment is .Some(_) {
+                ov_comments += 1
+            }
+            if item.handoff is .Some(_) {
+                ov_handoffs += 1
+            }
+        }
+        assert ov_comments == 3
+        assert ov_handoffs == 3
+
+        let cu = dux_catch_up_with_sender(
+            mut s,
+            desktop_owner(),
+            "cu-filter",
+            { _tid => (true, .None) },
+            { _tid, _msg => .Ok(()) },
+        )?
+        assert cu.pending == 6
+        assert cu.comments == 3
+        assert cu.handoffs == 3
+        assert cu.delivered == 6
+        for entry in cu.results {
+            assert entry.task_key != t_done.key
+            assert entry.task_key != t_canc.key
+        }
+
+        let st_after = dux_status_with_probe(mut s) { _tid => (true, .None) }?
+        assert st_after.pending_comments == 0
+        assert st_after.pending_handoffs == 0
+        assert s.scalar_i64("SELECT count(*) FROM comments WHERE kind = 'user' AND delivered_at IS NULL")? == .Some(2)
+        assert s.scalar_i64("SELECT count(*) FROM handoff_notices WHERE delivered_at IS NULL")? == .Some(2)
+    }
+}

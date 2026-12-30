@@ -175,12 +175,14 @@ pub fn statuses_for_section(sec: Section) -> Vec<str> {
 
 priv fn filter_tasks(s: State, group_status: str) -> Vec<u64> {
     let out: Vec<u64> = []
-    let q = ascii_lower(s.search.trim())
+    let q_trim = s.search.trim()
+    let has_q = !q_trim.is_empty()
+    let q = if has_q { ascii_lower(q_trim) } else { "" }
     for i in 0..s.tasks.len() {
         let t = s.tasks[i]
         if t.status != group_status { continue }
         if s.selected_project is .Some(proj) && t.project != proj { continue }
-        if !q.is_empty() {
+        if has_q {
             let hay = ascii_lower("${t.key} ${t.title}")
             if !hay.contains(q) { continue }
         }
@@ -247,11 +249,13 @@ priv fn nav_item(
         color: .Some(p.subtle)
         font: ui.Font.sized(11.5, ui.FACE_REGULAR)
     })
-    v.row(key, ui.Box { h: .Fixed(30.0), align: .Center, style: st }) { mut v =>
-        v.text("lbl", label, lbl_st)
-        v.space()
-        if !count.is_empty() {
-            v.text("cnt", count, cnt_st)
+    v.stack(key, ui.Box { h: .Fixed(30.0), style: st }) { mut v =>
+        v.row("in", ui.Box { h: .Fill, align: .Center }) { mut v =>
+            v.text("lbl", label, lbl_st)
+            v.space()
+            if !count.is_empty() {
+                v.text("cnt", count, cnt_st)
+            }
         }
         v.button_box("hit", "", .Fill, .Fill, ui.StyleId.none(), move msg)
     }
@@ -382,31 +386,65 @@ priv fn draw_new_task_form(s: State, p: Palette, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn draw_issue_row(s: State, p: Palette, task_idx: u64, mut v: ui.View<Msg>) {
+priv struct RowStyles {
+    row_idle: ui.StyleId
+    row_sel: ui.StyleId
+    key_st: ui.StyleId
+    title_st: ui.StyleId
+    meta_st: ui.StyleId
+    dot_review: ui.StyleId
+    dot_prog: ui.StyleId
+    dot_todo: ui.StyleId
+    dot_done: ui.StyleId
+    dot_cancel: ui.StyleId
+    dot_other: ui.StyleId
+}
+
+priv fn make_row_styles(p: Palette, mut v: ui.View<Msg>) -> RowStyles {
+    RowStyles {
+        row_idle: v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(12.0, 0.0), radius: 6.0 })
+        row_sel: v.style(ui.Style { bg: .Some(p.active_bg), pad: ui.Insets.xy(12.0, 0.0), radius: 6.0 })
+        key_st: v.style(ui.Style { color: .Some(p.subtle), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
+        title_st: v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+        meta_st: v.style(ui.Style { color: .Some(p.subtle), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+        dot_review: v.style(ui.Style { bg: .Some(status_color(p, "in_review")), radius: 4.5 })
+        dot_prog: v.style(ui.Style { bg: .Some(status_color(p, "in_progress")), radius: 4.5 })
+        dot_todo: v.style(ui.Style { bg: .Some(status_color(p, "todo")), radius: 4.5 })
+        dot_done: v.style(ui.Style { bg: .Some(status_color(p, "done")), radius: 4.5 })
+        dot_cancel: v.style(ui.Style { bg: .Some(status_color(p, "canceled")), radius: 4.5 })
+        dot_other: v.style(ui.Style { bg: .Some(p.subtle), radius: 4.5 })
+    }
+}
+
+priv fn row_dot_style(rs: RowStyles, status: str) -> ui.StyleId {
+    if status == "in_review" { return rs.dot_review }
+    if status == "in_progress" { return rs.dot_prog }
+    if status == "todo" { return rs.dot_todo }
+    if status == "done" { return rs.dot_done }
+    if status == "canceled" { return rs.dot_cancel }
+    rs.dot_other
+}
+
+priv fn draw_issue_row(s: State, rs: RowStyles, task_idx: u64, mut v: ui.View<Msg>) {
     let t = s.tasks[task_idx]
     let is_sel = match s.selected_key {
         .Some(k) => k == t.key
         .None => false
     }
-    let row_st = v.style(ui.Style {
-        bg: .Some(if is_sel { p.active_bg } else { ui.Color.clear() })
-        pad: ui.Insets.xy(12.0, 0.0)
-        radius: 6.0
-    })
-    let key_st = v.style(ui.Style { color: .Some(p.subtle), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
-    let title_st = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
-    let meta_st = v.style(ui.Style { color: .Some(p.subtle), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
-    let dot_st = v.style(ui.Style { bg: .Some(status_color(p, t.status)), radius: 4.5 })
+    let row_st = if is_sel { rs.row_sel } else { rs.row_idle }
+    let dot_st = row_dot_style(rs, t.status)
 
-    v.row("row_${t.key}", ui.Box { h: .Fixed(38.0), align: .Center, gap: 10.0, style: row_st }) { mut v =>
-        v.text_box("key", t.key, .Fixed(72.0), .Fixed(20.0), key_st)
-        v.rect("sdot", ui.Box { w: .Fixed(9.0), h: .Fixed(9.0), style: dot_st })
-        v.text_box("title", t.title, .Fill, .Fixed(20.0), title_st)
-        if t.comment_count > 0 {
-            v.text("cmts", "${t.comment_count} cmt", meta_st)
-        }
-        if t.priority != "none" && !t.priority.is_empty() {
-            ui.kit.badge(mut v, "prio", t.priority, priority_tone(t.priority), s.theme)
+    v.stack("row_${t.key}", ui.Box { h: .Fixed(38.0), style: row_st }) { mut v =>
+        v.row("in", ui.Box { h: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+            v.text_box("key", t.key, .Fixed(72.0), .Fixed(20.0), rs.key_st)
+            v.rect("sdot", ui.Box { w: .Fixed(9.0), h: .Fixed(9.0), style: dot_st })
+            v.text_box("title", t.title, .Fill, .Fixed(20.0), rs.title_st)
+            if t.comment_count > 0 {
+                v.text("cmts", "${t.comment_count} cmt", rs.meta_st)
+            }
+            if t.priority != "none" && !t.priority.is_empty() {
+                ui.kit.badge(mut v, "prio", t.priority, priority_tone(t.priority), s.theme)
+            }
         }
         v.button_box("open", "", .Fill, .Fill, ui.StyleId.none(), .OpenTask(t.key.clone()))
     }
@@ -485,6 +523,7 @@ priv fn draw_issues_view(s: State, p: Palette, mut v: ui.View<Msg>) {
             draw_new_task_form(s, p, mut v)
         }
 
+        let rs = make_row_styles(p, mut v)
         v.scroll("issues_scroll", ui.Box.fill()) { mut v =>
             v.col("groups", ui.Box { gap: 10.0 }) { mut v =>
                 let any_rows = false
@@ -492,15 +531,15 @@ priv fn draw_issues_view(s: State, p: Palette, mut v: ui.View<Msg>) {
                     let idxs = filter_tasks(s, g)
                     if idxs.len() == 0 { continue }
                     any_rows = true
-                    let gdot = v.style(ui.Style { bg: .Some(status_color(p, g)), radius: 4.0 })
+                    let gdot = row_dot_style(rs, g)
                     v.row("gh_$g", ui.Box { h: .Fixed(30.0), align: .Center, gap: 8.0, style: grp_st }) { mut v =>
                         v.rect("gd", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: gdot })
                         v.text("gl", status_label(g), grp_lbl_st)
                         v.text("gc", "${idxs.len()}", grp_cnt_st)
                     }
-                    let cap = if idxs.len() > 80 { 80u64 } else { idxs.len() }
+                    let cap = if idxs.len() > 60 { 60u64 } else { idxs.len() }
                     for j in 0..cap {
-                        draw_issue_row(s, p, idxs[j], mut v)
+                        draw_issue_row(s, rs, idxs[j], mut v)
                     }
                     if idxs.len() > cap {
                         v.text("more_$g", "… and ${idxs.len() - cap} more (use search or project filter)", grp_cnt_st)
